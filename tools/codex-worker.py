@@ -176,6 +176,7 @@ class Server:
         self.listener = None
         self.directory = None
         self.manifest = None
+        self.manifest_fd = None
         self.manifest_inode = None
         self.buffer = b''
         self.counter = 0
@@ -516,10 +517,19 @@ class Server:
         self.listener.listen(4)
         self.doc['socket'] = str(socket_path)
         self.manifest = endpoint(root, worker)
-        fd = os.open(self.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(self.doc, f)
-        _, self.manifest_inode = read_private(self.manifest)
+        # Pin the exclusively created manifest with an open descriptor from
+        # creation until shutdown: an unlinked original can then never be
+        # recycled into a later false ownership match while the adapter still
+        # uses its identity.
+        self.manifest_fd = os.open(self.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        payload = json.dumps(self.doc).encode()
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(self.manifest_fd, view):]
+        st = os.fstat(self.manifest_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refusal('unsafe manifest')
+        self.manifest_inode = (st.st_dev, st.st_ino)
         self.sessions_directory = sessions_dir(root)
         self.output_file = self.sessions_directory / f"{self.session_id}.output.jsonl"
         self.output_fd = os.open(self.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -610,12 +620,27 @@ class Server:
                 self.child.wait()
         if self.listener:
             self.listener.close()
-        if self.manifest_inode:
+        if self.manifest is not None:
             try:
-                if read_private(self.manifest)[1] == self.manifest_inode:
-                    self.manifest.unlink()
+                path = safe_path(self.manifest)
+                if self.manifest_fd is not None:
+                    # Ownership identity is the pinned creation descriptor, so
+                    # only the genuine file's own name is removed; a replacement
+                    # at the same path never matches and always survives.
+                    pinned = os.fstat(self.manifest_fd)
+                    if read_private(path)[1] != (pinned.st_dev, pinned.st_ino):
+                        raise Refusal('replaced manifest')
+                elif not self.manifest_inode or read_private(path)[1] != self.manifest_inode:
+                    raise Refusal('replaced manifest')
+                path.unlink()
             except (OSError, Refusal, ValueError):
                 pass
+        if self.manifest_fd is not None:
+            try:
+                os.close(self.manifest_fd)
+            except OSError:
+                pass
+            self.manifest_fd = None
         if self.directory:
             try:
                 (self.directory / 'control.sock').unlink()

@@ -302,12 +302,20 @@ def main():
             h.manifest.chmod(0o644)
             assert h.effort(code=2)['state']=='stale-or-invalid'
             h.manifest.chmod(0o600)
+            # The genuine manifest's inode, captured before its name is removed.
+            genuine=h.manifest.stat()
             h.manifest.unlink();h.manifest.symlink_to(saved)
             assert h.effort(code=2)['state']=='stale-or-invalid'
             h.manifest.unlink()
-            # Restore ownership inode for cleanup.
-            saved.write_bytes(original);saved.chmod(0o600);saved.rename(h.manifest)
-            # This newly created manifest is deliberately replaced: backend must not unlink it.
+            # The backend pins the unlinked original with an open descriptor, so
+            # this identical-JSON replacement can never recycle the original's
+            # inode (the unpinned backend observed exactly that recycling on ext4).
+            saved.write_bytes(original);saved.chmod(0o600)
+            assert saved.stat().st_ino != genuine.st_ino
+            saved.rename(h.manifest)
+            assert h.effort('high',code=2)['state']=='rejected'
+            # The pinned original keeps no name; only the replacement remains at
+            # the endpoint and the backend must preserve it across shutdown.
             h.process.terminate();h.process.communicate(timeout=20)
             assert h.process.returncode==143
             assert h.manifest.exists()
@@ -319,7 +327,9 @@ def main():
             result=h.effort('high',code=2)
             assert result['state']=='rejected' and not result['pending_next_turn']
             assert 'private provider error' not in json.dumps(result)
-            h.terminate()
+            # Genuine manifest still owned at its created name: normal cleanup.
+            assert h.manifest.exists()
+            h.terminate()  # finish() asserts the owned manifest is unlinked
             print('ok provider RPC rejection preserved without raw payload or pending acknowledgement',flush=True)
             h.start(extra={'FAKE_DELAY_UPDATE':'1'})
             before=len([m for m in h.messages() if m.get('method')=='thread/settings/update'])
