@@ -6,8 +6,9 @@
 # See LICENSE and NOTICE; distributed without warranty.
 """Bounded, offline save-performance probe for an installed Unio engine.
 
-Builds a tiny private Git fixture (two workers, one known task, hooks and
-template injection disabled) inside a caller-owned scratch directory and
+Builds a tiny private Git fixture (two workers, one known task, user and
+system Git configuration isolated, the engine's own guard hooks installed by
+`init`) inside a caller-owned scratch directory and
 measures `save create`, worker `save inspect`, `save usage` and
 `watch --once --json` with monotonic clocks, hard subprocess deadlines and
 byte-capped output. It never touches the real project's saves, tasks,
@@ -135,6 +136,7 @@ class Probe:
         self.args = args
         self.failures = []
         self.steps = []
+        self.guard_hooks_installed = False
         self.started = time.monotonic()
         self.deadline = self.started + args.total_timeout
 
@@ -167,12 +169,19 @@ class Probe:
         conf = child / 'conf'
         (conf / 'templates').mkdir(parents=True)
         (conf / 'off').mkdir()
+        # Generic stubs for every stock template the current engine's `init`
+        # copies from its configured template directory. The user's real
+        # templates are never read and nothing is imported from the network.
         for name, text in (('board.md', '# Board\n'), ('TASK.md', '# Task\n'),
                            ('PROTOCOL.md', '# Protocol\n'), ('MASTER.md', '# Master\n'),
                            ('WORKER.md', '# Worker {{WORKER}}\n'), ('WORK-MODES.md', '# Work Modes\n'),
+                           ('WORK-WIP.md', '# Work WIP\n'),
+                           ('LEAD-BUDGET-CONSENT.md', '# Lead Budget Consent\n'),
                            ('LEAD-ESCALATION.md', '# Lead Escalation\n'),
                            ('MODEL-SCOREBOARD.md', '# Model Scoreboard\n'),
-                           ('AGENT-FLEET.md', '# Agent Fleet\n')):
+                           ('AGENT-FLEET.md', '# Agent Fleet\n'),
+                           ('WORKER-STARTUP-CARD.md', '# Worker Startup Card\n'),
+                           ('REVIEWER-STARTUP-CARD.md', '# Reviewer Startup Card\n')):
             (conf / 'templates' / name).write_text(text)
         project = child / 'project'
         repo = project / 'repo'
@@ -186,10 +195,9 @@ class Probe:
                         UNIO_CONF_DIR=str(conf), UNIO_AUTO_OFF='0', UNIO_AUTO_SYNC='0',
                         UNIO_AUTO_VERIFY='0', TMPDIR=str(child), GIT_TERMINAL_PROMPT='0',
                         GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null',
-                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='3',
-                        GIT_CONFIG_KEY_0='core.hooksPath', GIT_CONFIG_VALUE_0='/dev/null',
-                        GIT_CONFIG_KEY_1='commit.gpgsign', GIT_CONFIG_VALUE_1='false',
-                        GIT_CONFIG_KEY_2='core.fsmonitor', GIT_CONFIG_VALUE_2='false',
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='2',
+                        GIT_CONFIG_KEY_0='commit.gpgsign', GIT_CONFIG_VALUE_0='false',
+                        GIT_CONFIG_KEY_1='core.fsmonitor', GIT_CONFIG_VALUE_1='false',
                         GIT_AUTHOR_NAME='bench', GIT_COMMITTER_NAME='bench',
                         GIT_AUTHOR_EMAIL='bench@example.invalid',
                         GIT_COMMITTER_EMAIL='bench@example.invalid',
@@ -199,9 +207,11 @@ class Probe:
         if r.returncode:
             return 'git init failed: %s' % r.stderr.decode(errors='replace').strip()
         (repo / '.git' / 'info').mkdir(exist_ok=True)
-        # Hooks never run (including the guard hooks `init` writes) and no
-        # git sample templates are injected into the fixture.
-        for key, value in (('core.hooksPath', '/dev/null'), ('core.fsmonitor', 'false'),
+        # User and system Git configuration files are /dev/null, so no
+        # externally installed hooks leak into the fixture. core.hooksPath
+        # stays unset: the engine refuses that override and installs its
+        # own guard in the repository's default hooks directory.
+        for key, value in (('core.fsmonitor', 'false'),
                            ('commit.gpgsign', 'false')):
             r = self.git(repo, 'config', key, value)
             if r.returncode:
@@ -228,6 +238,11 @@ class Probe:
         # a real enclosing Unio project. Refuse before anything else runs.
         if not (project / 'coord').is_dir() or not (project / 'wt').is_dir():
             return 'engine init did not create the fixture coord/ and wt/ directories'
+        # Observation, not a requirement: the current engine installs its
+        # worker-branch guard into the fixture repository's default hooks
+        # directory during `init`.
+        guard = repo / '.git' / 'hooks' / 'pre-commit'
+        self.guard_hooks_installed = guard.is_file() and not guard.is_symlink()
         tasks = project / 'coord' / 'tasks'
         tasks.mkdir(exist_ok=True)
         (tasks / (TASK + '.md')).write_text(
@@ -471,7 +486,10 @@ class Probe:
                         'workspace': args.workspace,
                         'filesystem': self.filesystem(child)},
             'fixture': {'workers': list(WORKERS), 'task': TASK,
-                        'hooks_disabled': True, 'template_injection_disabled': True,
+                        # The engine's own guard hooks run inside the
+                        # fixture; Git sample templates stay suppressed.
+                        'hooks_disabled': False, 'template_injection_disabled': True,
+                        'guard_hooks_installed': self.guard_hooks_installed,
                         'provider_calls_recorded': provider_calls},
             'workload': self.workload_counts(child / 'project') if not fixture_error else None,
             'measurements': measurements,

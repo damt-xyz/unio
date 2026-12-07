@@ -110,6 +110,236 @@ class Fixture(unittest.TestCase):
 
 
 class CacheCase(Fixture):
+    def test_local_cargo_config_targets_and_boundaries(self):
+        work = self.worker('cargo-settings', cache_bytes=None)
+        (work / 'Cargo.toml').write_text('[package]\nname = "fixture"\n')
+        run_git(work, 'add', '--', 'Cargo.toml')
+        default = work / 'target'
+        default.mkdir()
+        (default / 'compiled').write_bytes(b'default')
+        expected_paths = ['wt/cargo-settings/target']
+        alternates = {
+            'Build Output/target': b'local config',
+            'Legacy/target': b'legacy config',
+            'Environment/target': b'explicit environment',
+        }
+        for name, blob in alternates.items():
+            output = work / name
+            output.mkdir(parents=True)
+            (output / 'compiled').write_bytes(blob)
+        external = Path(self.temp.name) / 'outside cargo config'
+        external.mkdir()
+        (external / 'preserved').write_bytes(b'outside')
+        unused_source = external / 'borrowed.toml'
+        unused_source.write_text('[build]\ntarget-dir = "Legacy/target"\n')
+        config_dir = work / '.cargo'
+        config_dir.mkdir()
+        config = config_dir / 'config.toml'
+        legacy = config_dir / 'config'
+        config.write_text('[build]\ntarget-dir = "Build Output/target"\n')
+
+        def observe(**override):
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR')}
+            before = snapshot(self.root), snapshot(external)
+            with patch.dict(os.environ, dict(env, **override), clear=True):
+                result = self.inventory()
+            self.assertEqual((snapshot(self.root), snapshot(external)), before)
+            return result
+
+        result = observe()
+        if os.sys.version_info >= (3, 11):
+            candidates = {item['path']: item for item in result['candidates']}
+            local_path = 'wt/cargo-settings/Build Output/target'
+            self.assertIn(local_path, candidates)
+            candidate = candidates[local_path]
+            self.assertEqual(candidate['logical_bytes'], 12)
+            self.assertEqual(candidate['kind'], 'cargo-target')
+            self.assertEqual(candidate['status'], 'inactive_observed')
+            self.assertIn('config.toml', candidate['source'])
+            self.assertIn(expected_paths[0], self.paths(result))
+            with patch.object(cache, 'tomllib', None):
+                unavailable = observe()
+            self.assertEqual(self.paths(unavailable), expected_paths)
+            self.assertEqual(self.reasons(unavailable, 'wt/cargo-settings/.cargo/config.toml'),
+                             ['cargo_config_unavailable'])
+            legacy.write_text('[build]\ntarget-dir = "Legacy/target"\n')
+            self.assertEqual(self.paths(observe()),
+                             ['wt/cargo-settings/Legacy/target', *expected_paths])
+            override = str(work / 'Environment/target')
+            self.assertEqual(self.paths(observe(CARGO_TARGET_DIR=override)),
+                             ['wt/cargo-settings/Environment/target', *expected_paths])
+            legacy.write_text('[malformed')
+            refused = observe()
+            self.assertEqual(self.paths(refused), expected_paths)
+            self.assertEqual(self.reasons(refused, 'wt/cargo-settings/.cargo/config'),
+                             ['cargo_config_malformed'])
+            legacy.unlink()
+        else:
+            self.assertEqual(self.paths(result), expected_paths)
+
+        for text in ('[invalid', '[build]\ntarget-dir = "../outside cargo config"\n',
+                     '[build]\ntarget-dir = ' + json.dumps(str(external)) + '\n'):
+            with self.subTest(config=text):
+                config.write_text(text)
+                self.assertEqual(self.paths(observe()), expected_paths)
+
+        config.unlink()
+        config.symlink_to(unused_source)
+        result = observe()
+        self.assertEqual(self.paths(result), expected_paths)
+        self.assertTrue(any(item['worker'] == 'cargo-settings' and
+                            item['path'].endswith('/.cargo/config.toml')
+                            for item in result['excluded']))
+
+    def test_local_cargo_config_same_size_edit_refused(self):
+        if os.sys.version_info < (3, 11):
+            self.skipTest('local Cargo config requires the standard TOML parser')
+        work = self.worker('cargo-changing', cache_bytes=None)
+        (work / 'Cargo.toml').write_text('[package]\nname = "fixture"\n')
+        run_git(work, 'add', '--', 'Cargo.toml')
+        alternate = work / 'a-cache'
+        alternate.mkdir()
+        (alternate / 'compiled').write_bytes(b'artifact')
+        config_dir = work / '.cargo'
+        config_dir.mkdir()
+        config = config_dir / 'config.toml'
+        original = b'[build]\ntarget-dir = "a-cache"\n'
+        config.write_bytes(original)
+        before = config.stat()
+        real_read = os.read
+        changed = False
+
+        def read_then_edit(fd, size):
+            nonlocal changed
+            data = real_read(fd, size)
+            if data and not changed and os.readlink('/proc/self/fd/%d' % fd) == str(config):
+                config.write_bytes(original.replace(b'a-cache', b'b-cache'))
+                os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+                changed = True
+            return data
+
+        env = {key: value for key, value in os.environ.items()
+               if key not in ('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR')}
+        with patch.dict(os.environ, env, clear=True), patch.object(cache.os, 'read', read_then_edit):
+            result = self.inventory()
+        self.assertTrue(changed)
+        self.assertEqual(self.paths(result), [])
+        self.assertEqual(self.reasons(result, 'wt/cargo-changing/.cargo/config.toml'),
+                         ['changing_entries'])
+
+    def test_explicit_cargo_alternate_is_bounded_and_attributed(self):
+        work = self.worker('cargo-configured', cache_bytes=None)
+        (work / 'Cargo.toml').write_text('[package]\nname = "fixture"\n')
+        run_git(work, 'add', '--', 'Cargo.toml')
+        alternate = work / 'Build Output' / 'target'
+        alternate.mkdir(parents=True)
+        (alternate / 'compiled').write_bytes(b'configured target')
+        outside = Path(self.temp.name) / 'outside target'
+        outside.mkdir()
+        (outside / 'preserved').write_bytes(b'outside')
+        (work / 'escape').symlink_to(outside, target_is_directory=True)
+
+        def observe(value):
+            variables = dict(os.environ, CARGO_TARGET_DIR=str(value),
+                             UNIO_DISK_MIN_FREE_BYTES='2147483648')
+            variables.pop('UNIO_DISK_WARN_FREE_BYTES', None)
+            with patch.dict(os.environ, variables, clear=True):
+                return self.inventory()
+
+        before = snapshot(self.root), snapshot(outside)
+        observed = observe(alternate)
+        self.assertEqual(self.paths(observed), ['wt/cargo-configured/Build Output/target'])
+        self.assertEqual(observed['configured']['disk_thresholds'],
+                         {'UNIO_DISK_MIN_FREE_BYTES': 2147483648})
+        self.assertEqual(observed['configured']['cargo_target']['state'], 'absolute_configured')
+        self.assertEqual(observe('Build Output/target')['configured']['cargo_target']['state'],
+                         'relative_cwd_unknown')
+        candidate = observed['candidates'][0]
+        self.assertEqual(candidate['logical_bytes'], 17)
+        self.assertEqual(candidate['kind'], 'cargo-target')
+        self.assertEqual(candidate['source'], 'CARGO_TARGET_DIR')
+        self.assertEqual(candidate['status'], 'inactive_observed')
+
+        self.assertEqual(observe(outside)['configured']['cargo_target']['state'], 'out_of_scope')
+        with patch.object(cache, 'mount_points', return_value={str(alternate.parent)}):
+            mounted = observe(alternate)
+            self.assertEqual(mounted['candidates'], [])
+            self.assertEqual(self.reasons(mounted, 'wt/cargo-configured/Build Output/target'),
+                             ['mount_escape'])
+
+        for value in (outside, work / 'escape', 'Build Output/target',
+                      str(work / 'Build Output') + '/../escape'):
+            with self.subTest(value=value):
+                self.assertEqual(observe(value)['candidates'], [])
+        self.assertEqual((snapshot(self.root), snapshot(outside)), before)
+        temporary = alternate.with_name('temporary')
+        alternate.rename(temporary)
+        temporary.rename(alternate.with_name('Target'))
+        before = snapshot(self.root), snapshot(outside)
+        collided = observe(alternate)
+        self.assertEqual(collided['candidates'], [])
+        self.assertEqual(self.reasons(collided, 'wt/cargo-configured/Build Output/target'),
+                         ['case_mismatch'])
+        self.assertEqual((snapshot(self.root), snapshot(outside)), before)
+
+    def test_cargo_target_reports_bytes_and_inactivity(self):
+        name = 'cargo-normal'
+        work = self.worker(name, cache_bytes=100)
+        (work / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+        run_git(work, 'add', 'Cargo.toml')
+        run_git(work, 'commit', '-qm', 'add tracked Cargo manifest')
+
+        target = work / 'target'
+        artifact = target / 'debug/fixture'
+        artifact.parent.mkdir(parents=True)
+        expected_bytes = 137
+        artifact.write_bytes(b'x' * expected_bytes)
+        (work / 'NotDotNet/target').mkdir()
+        (work / 'NotDotNet/target/not-generated').write_text('kept')
+        (work / 'Lib/Cargo.toml').write_text('[package]\nname = "nested"\n')
+        run_git(work, 'add', '--', 'Lib/Cargo.toml')
+        (work / 'Lib/target').mkdir()
+        (work / 'Lib/target/nested-artifact').write_bytes(b'nested')
+        result = self.inventory()
+
+        cargo = next((item for item in result['candidates']
+                      if item['kind'] == 'cargo-target'
+                      and item['path'] == 'wt/cargo-normal/target'), None)
+        self.assertIsNotNone(cargo)
+        self.assertEqual(cargo['logical_bytes'], expected_bytes)
+        self.assertEqual(cargo['status'], 'inactive_observed')
+        self.assertEqual(cargo['worker'], name)
+        self.assertNotIn('wt/cargo-normal/NotDotNet/target', self.paths(result))
+        self.assertEqual(next(item['logical_bytes'] for item in result['candidates']
+                              if item['path'] == 'wt/cargo-normal/Lib/target'), 6)
+        self.result(name, 'running')
+        active = self.inventory()
+        self.assertNotIn('wt/cargo-normal/target', self.paths(active))
+        self.assertEqual(self.reasons(active, 'wt/cargo-normal'), ['running_orphan_uncertain'])
+        self.assertTrue(any(Path(path).parts[-2:] == ('App', 'bin')
+                            for path in self.paths(result)))
+
+    def test_symlinked_cargo_target_is_omitted_unchanged(self):
+        name = 'cargo-symlink'
+        work = self.worker(name)
+        (work / 'Cargo.toml').write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+        run_git(work, 'add', 'Cargo.toml')
+        run_git(work, 'commit', '-qm', 'add tracked Cargo manifest')
+
+        outside = Path(self.temp.name) / 'outside target'
+        outside.mkdir()
+        (outside / 'populated').write_bytes(b'outside cache')
+        (work / 'target').symlink_to(outside, target_is_directory=True)
+        before = snapshot(outside)
+
+        result = self.inventory()
+
+        self.assertFalse(any(item['kind'] == 'cargo-target'
+                             for item in result['candidates']))
+        self.assertEqual(self.reasons(result, 'wt/cargo-symlink/target'), ['symlink'])
+        self.assertEqual(snapshot(outside), before)
+
     def test_cache_entry_case_and_tracked_aliases(self):
         path = self.worker('idle', cache_bytes=None)
         # No case-only test is skipped: rename through a distinct intermediate

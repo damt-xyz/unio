@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
-"""Bounded read-only inventory of likely .NET build caches in inactive workers.
+"""Bounded read-only inventory of likely build caches in inactive workers.
 
 Dry-run only: nothing here deletes, compacts, creates or writes anything, calls
 a provider or reads a file's contents inside a cache. Standard library only.
@@ -24,6 +24,11 @@ import subprocess
 import sys
 import time
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
 SCHEMA_VERSION = 1
 MAX_WORKTREES = 1024
 MAX_CANDIDATES = 4096
@@ -38,13 +43,17 @@ MAX_SLOT_FILES = 1024
 MAX_SLOT_GROUPS = 64
 MAX_CLONE_PROBE = 256
 MAX_MOUNTINFO = 4 * 1024 * 1024
+CARGO_CONFIG_READ_LIMIT = 64 * 1024
 # Keep part of the budget so every candidate can be rechecked before output.
 SCAN_SHARE = 0.85
 
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 TASK = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z')
-PROJECT_PATHSPECS = tuple(':(glob)' + depth + '*.' + kind
-                          for depth in ('', '*/') for kind in ('csproj', 'fsproj', 'vbproj'))
+DOTNET_PROJECT_PATHSPECS = tuple(':(glob)' + depth + '*.' + kind
+                                for depth in ('', '*/')
+                                for kind in ('csproj', 'fsproj', 'vbproj'))
+CARGO_PROJECT_PATHSPECS = (':(glob)Cargo.toml', ':(glob)*/Cargo.toml')
+PROJECT_PATHSPECS = DOTNET_PROJECT_PATHSPECS + CARGO_PROJECT_PATHSPECS
 KINDS = ('bin', 'obj')
 GIT_OPTIONS = ('-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
                '-c', 'core.untrackedCache=false')
@@ -661,25 +670,34 @@ def git_identity(record, common):
 
 
 def tracked_projects(worktree, budget):
-    """Return (project directories, unsafe-record reason) from the worker index."""
+    """Return (project directories and types, unsafe-record reason) from the worker index."""
     raw = git(worktree, budget, 'ls-files', '-z', '--stage', '--', *PROJECT_PATHSPECS)
-    projects = set()
+    projects = {}
     for record in split_nul(raw):
         meta, _, name = record.partition(b'\t')
         fields = meta.split(b' ')
         if len(fields) != 3 or fields[2] != b'0' or fields[0] not in (b'100644', b'100755'):
-            return set(), 'ambiguous_project_index_entry'
+            return {}, 'ambiguous_project_index_entry'
         parts = os.fsdecode(name).split('/')
         if len(parts) > 2:
-            return set(), 'ambiguous_project_index_entry'
-        projects.add('' if len(parts) == 1 else parts[0])
+            return {}, 'ambiguous_project_index_entry'
+        filename = parts[-1]
+        if filename == 'Cargo.toml':
+            project_type = 'cargo'
+        elif filename.endswith(('.csproj', '.fsproj', '.vbproj')):
+            project_type = 'dotnet'
+        else:
+            return {}, 'ambiguous_project_index_entry'
+        project = '' if len(parts) == 1 else parts[0]
+        projects.setdefault(project, set()).add(project_type)
     return projects, None
 
 
-def project_file_present(worktree, project, budget):
+def project_file_present(worktree, project, project_type, budget):
     """A candidate project must still hold a regular tracked project file."""
-    raw = git(worktree, budget, 'ls-files', '-z', '--', *(spec for spec in PROJECT_PATHSPECS
-                                                          if spec.count('/') == (1 if project else 0)))
+    specs = CARGO_PROJECT_PATHSPECS if project_type == 'cargo' else DOTNET_PROJECT_PATHSPECS
+    raw = git(worktree, budget, 'ls-files', '-z', '--',
+              *(spec for spec in specs if spec.count('/') == (1 if project else 0)))
     for name in split_nul(raw):
         text = os.fsdecode(name)
         if (project and text.startswith(project + '/')) or (not project and '/' not in text):
@@ -700,11 +718,345 @@ def exact_cache_entry(parent, kind, budget):
             budget.entry()
             if entry.name == kind:
                 exact = True
-            elif entry.name.casefold() == kind:
+            elif entry.name.casefold() == kind.casefold():
                 alias = True
     if alias:
         raise Refused('case_mismatch')
     return exact
+
+
+def cache_settings():
+    settings = {"cargo_target": None, "disk_thresholds": {}}
+    for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+        value = os.environ.get(name)
+        if value:
+            entry = {"source": name, "value": None, "state": "invalid"}
+            if len(value) <= 1024 and value.isprintable():
+                entry["value"] = value
+                entry["state"] = (
+                    "absolute_configured"
+                    if os.path.isabs(value)
+                    else "relative_cwd_unknown"
+                )
+            settings["cargo_target"] = entry
+            break
+
+    for name in ("UNIO_DISK_MIN_FREE_BYTES", "UNIO_DISK_WARN_FREE_BYTES"):
+        if name in os.environ:
+            value = os.environ[name]
+            parsed = None
+            if re.fullmatch(r"[0-9]{1,16}", value):
+                number = int(value)
+                if 1 << 20 <= number <= 1 << 50:
+                    parsed = number
+            settings["disk_thresholds"][name] = parsed
+    return settings
+
+
+def configured_cargo_path(worktree, value):
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise Refused('alternate_out_of_scope')
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise Refused('alternate_out_of_scope')
+
+    prefix = worktree + '/'
+    if not value.startswith(prefix):
+        return None
+    parts = value[len(prefix):].split('/')
+    if len(parts) > 16 or any(part in ('', '.', '..') for part in parts):
+        raise Refused('alternate_out_of_scope')
+
+    if not parts or any(
+            part.casefold() == '.cargo' or protected(part)
+            for part in parts):
+        raise Refused('alternate_out_of_scope')
+    return tuple(parts)
+
+
+def cargo_config_target(data, source):
+    """Return a target dict for [build].target-dir in config bytes, else
+    None. Refuses includes and any non-literal-string target-dir."""
+    if tomllib is None:
+        # Python 3.9/3.10 without tomllib: no TOML support available.
+        raise Refused('cargo_config_unavailable')
+    try:
+        parsed = tomllib.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # UnicodeDecodeError and tomllib.TOMLDecodeError are ValueErrors;
+        # RecursionError covers excessive nesting depth.
+        raise Refused('cargo_config_malformed') from None
+    if 'include' in parsed:
+        raise Refused('cargo_config_include')
+    build = parsed.get('build')
+    if build is None:
+        return None
+    if not isinstance(build, dict):
+        raise Refused('cargo_config_invalid')
+    value = build.get('target-dir')
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Refused('cargo_config_invalid')
+    return {'state': 'worktree_config', 'value': value, 'source': source}
+
+
+def local_cargo_target(fd, worker, worktree, device, budget, report, points):
+    """Read [build].target-dir from the worktree-local .cargo directory.
+    Cargo's legacy .cargo/config file wins when both config and
+    config.toml exist; config.toml is consulted only when the legacy
+    file is absent. A preferred file that exists but is unsafe or
+    malformed is refused, never silently replaced by the fallback.
+    Local config is read only while the root Cargo.toml at the worker
+    fd is still a regular file; the downstream tracked check stays in
+    the unchanged traversal. Returns a target dict or None; unsupported
+    shapes are recorded as typed exclusions at the worker-relative
+    config path and leave the default scan usable. A missing config is
+    ordinary."""
+    config_label = 'wt/' + worker + '/.cargo'
+    label = config_label
+    child = None
+
+    def stamp(entry):
+        return (entry.st_ino, entry.st_dev, entry.st_mode,
+                entry.st_nlink, entry.st_size, entry.st_mtime_ns,
+                entry.st_ctime_ns)
+
+    try:
+        budget.tick()
+        try:
+            root_info = os.stat('Cargo.toml', dir_fd=fd,
+                                follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(root_info.st_mode):
+            return None
+        budget.tick()
+        try:
+            info = os.stat('.cargo', dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise Refused('symlink')
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused('unsupported_file_type')
+        if info.st_dev != device:
+            raise Refused('mount_escape')
+        if points is None:
+            raise Refused('mount_table_unknown')
+        if os.path.join(worktree, '.cargo') in points:
+            raise Refused('mount_escape')
+        if not exact_cache_entry(fd, '.cargo', budget):
+            raise Refused('alias')
+        child = open_child(fd, '.cargo', info)
+        if mount_inside(points, os.path.join(worktree, '.cargo')):
+            raise Refused('mount_escape')
+        for leaf in ('config', 'config.toml'):
+            # The legacy extensionless file is preferred; an existing
+            # preferred leaf is refused, never silently swapped.
+            label = config_label + '/' + leaf
+            budget.tick()
+            # Run before the stat so casefold aliases with no exact
+            # entry are caught even where a stat would miss them.
+            if not exact_cache_entry(child, leaf, budget):
+                continue
+            try:
+                leaf_info = os.stat(leaf, dir_fd=child,
+                                    follow_symlinks=False)
+            except FileNotFoundError:
+                raise Refused('changing_entries') from None
+            if stat.S_ISLNK(leaf_info.st_mode):
+                raise Refused('symlink')
+            if not stat.S_ISREG(leaf_info.st_mode):
+                raise Refused('unsupported_file_type')
+            if leaf_info.st_nlink != 1:
+                raise Refused('hardlink')
+            if leaf_info.st_dev != device:
+                raise Refused('mount_escape')
+            if os.path.join(worktree, '.cargo', leaf) in points:
+                raise Refused('mount_escape')
+            leaf_fd = None
+            try:
+                try:
+                    leaf_fd = os.open(leaf, FILE_FLAGS, dir_fd=child)
+                except FileNotFoundError:
+                    raise Refused('changing_entries') from None
+                except OSError as error:
+                    if error.errno == errno.ELOOP:
+                        raise Refused('symlink') from None
+                    raise Refused('cargo_config_unreadable') from None
+                opened_info = os.fstat(leaf_fd)
+                if (not stat.S_ISREG(opened_info.st_mode) or
+                        stamp(opened_info) != stamp(leaf_info)):
+                    raise Refused('changing_entries')
+                if opened_info.st_size > CARGO_CONFIG_READ_LIMIT:
+                    raise Refused('cargo_config_oversize')
+                data = b''
+                while len(data) < CARGO_CONFIG_READ_LIMIT:
+                    budget.tick()
+                    chunk = os.read(leaf_fd, min(8192, CARGO_CONFIG_READ_LIMIT - len(data)))
+                    if not chunk:
+                        break
+                    data += chunk
+                if (len(data) == CARGO_CONFIG_READ_LIMIT and
+                        os.read(leaf_fd, 1)):
+                    raise Refused('cargo_config_oversize')
+                budget.tick()
+                after = os.fstat(leaf_fd)
+                try:
+                    final_info = os.stat(leaf, dir_fd=child,
+                                         follow_symlinks=False)
+                except FileNotFoundError:
+                    raise Refused('changing_entries') from None
+                try:
+                    dir_now = os.stat('.cargo', dir_fd=fd,
+                                      follow_symlinks=False)
+                except FileNotFoundError:
+                    raise Refused('changing_entries') from None
+                if (stamp(after) != stamp(opened_info) or
+                        stamp(final_info) != stamp(leaf_info) or
+                        len(data) != opened_info.st_size or
+                        not stat.S_ISDIR(dir_now.st_mode) or
+                        (dir_now.st_ino, dir_now.st_dev) !=
+                        (info.st_ino, info.st_dev)):
+                    raise Refused('changing_entries')
+                return cargo_config_target(data, 'cargo_config:' + leaf)
+            finally:
+                if leaf_fd is not None:
+                    os.close(leaf_fd)
+        return None
+    except Refused as refusal:
+        report.exclude(label, worker, refusal.reason)
+        return None
+    except Exhausted as error:
+        report.mark_partial(error.reason)
+        raise
+    except (Unreadable, OSError):
+        report.exclude(label, worker, 'cargo_config_unreadable')
+        return None
+    finally:
+        if child is not None:
+            os.close(child)
+
+
+def scan_configured_cargo_target(fd, worker, worktree, device, budget,
+                                 limits, report, points, hook, wanted):
+    target = cache_settings()['cargo_target']
+    parts = None
+    if target is not None and target['state'] == 'absolute_configured':
+        try:
+            parts = configured_cargo_path(worktree, target['value'])
+        except Refused as refusal:
+            report.exclude('wt/' + worker + '/cargo-target', worker,
+                           refusal.reason)
+            return
+    if parts is None:
+        # Local config is only read inside the existing pipeline for a
+        # registered idle worker with a tracked root Cargo.toml; an
+        # explicit absolute environment override of this worker wins.
+        target = local_cargo_target(fd, worker, worktree, device,
+                                    budget, report, points)
+        if target is None:
+            return
+        value = target['value']
+        candidate = (value if os.path.isabs(value)
+                     else worktree + '/' + value)
+        config_label = ('wt/' + worker + '/.cargo/' +
+                        target['source'].rsplit(':', 1)[-1])
+        try:
+            parts = configured_cargo_path(worktree, candidate)
+        except Refused as refusal:
+            # Refusals caused by the config value, including
+            # alternate_out_of_scope for absolute paths outside this
+            # worker, are reported at the config's own worker-relative
+            # label; the external path is never echoed.
+            report.exclude(config_label, worker, refusal.reason)
+            return
+        if parts is None:
+            report.exclude(config_label, worker, 'alternate_out_of_scope')
+            return
+
+    label = 'wt/' + worker + '/' + '/'.join(parts)
+    cache = os.path.join(worktree, *parts)
+    if not project_file_present(worktree, '', 'cargo', budget):
+        report.exclude(label, worker, 'project_file_not_regular')
+        return
+    known_paths = {
+        tuple(part.casefold() for part in
+              cache_path('', project, 'target' if kind == 'cargo-target' else kind).split('/'))
+        for project, kind, _ in wanted
+    }
+    folded = tuple(part.casefold() for part in parts)
+    for known in known_paths:
+        if folded == known:
+            return
+        if (folded[:len(known)] == known or
+                known[:len(folded)] == folded):
+            report.exclude(label, worker, 'alternate_overlaps_known_candidate')
+            return
+
+    if report.seen_candidates >= limits.candidates:
+        report.exclude(label, worker, 'candidate_limit')
+        report.mark_partial('candidate_limit')
+        return
+
+    opened = []
+    parent = fd
+    prefix = worktree
+    try:
+        for index, component in enumerate(parts):
+            budget.tick()
+            if not exact_cache_entry(parent, component, budget):
+                return
+            try:
+                info = os.stat(component, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(info.st_mode):
+                raise Refused('symlink')
+            if not stat.S_ISDIR(info.st_mode):
+                raise Refused('unsupported_file_type')
+            if info.st_dev != device:
+                raise Refused('mount_escape')
+            prefix = os.path.join(prefix, component)
+            if points is None:
+                raise Refused('mount_table_unknown')
+            if prefix in points:
+                raise Refused('mount_escape')
+            if index < len(parts) - 1:
+                child = open_child(parent, component, info)
+                opened.append(child)
+                parent = child
+
+        if mount_inside(points, cache):
+            raise Refused('mount_escape')
+        if git(worktree, budget, 'ls-files', '-z', '--',
+               ':(icase,literal)' + '/'.join(parts)):
+            raise Refused('tracked_files')
+
+        report.seen_candidates += 1
+        measured = measure(parent, parts[-1], device, budget, hook, label)
+        if measured is None:
+            return
+        totals, identity = measured
+        report.candidate(label, worker, 'cargo-target', totals, identity, cache)
+        report.candidates[-1]['source'] = target['source']
+    except Refused as refusal:
+        report.exclude(label, worker, refusal.reason)
+    except Unreadable as error:
+        report.partial_candidate(
+            label, worker, 'cargo-target', 'read_error', error, cache)
+        report.mark_partial('read_error')
+    except Exhausted as error:
+        report.mark_partial(error.reason)
+        if hasattr(error, 'partial_logical'):
+            report.partial_candidate(
+                label, worker, 'cargo-target', error.reason, error, cache)
+        else:
+            report.exclude(label, worker, error.reason)
+        raise
+    finally:
+        for child in reversed(opened):
+            os.close(child)
 
 
 def scan_worker(root, worker, worktree, budget, limits, report, points, hook):
@@ -715,16 +1067,23 @@ def scan_worker(root, worker, worktree, budget, limits, report, points, hook):
         return
     wanted = []
     for project in sorted(projects):
-        for kind in KINDS:
-            wanted.append((project, kind))
+        project_types = projects[project]
+        if 'dotnet' in project_types:
+            for kind in KINDS:
+                wanted.append((project, kind, 'dotnet'))
+        if ('cargo' in project_types and
+                not (project and (protected(project) or project in KINDS or project == 'target'))):
+            wanted.append((project, 'cargo-target', 'cargo'))
     fd = os.open(worktree, DIR_FLAGS)
     try:
         device = os.fstat(fd).st_dev
-        for project, kind in wanted:
+        for project, kind, project_type in wanted:
+            leaf = 'target' if kind == 'cargo-target' else kind
             budget.tick()
-            label = (relative + '/' + project if project else relative) + '/' + kind
-            cache = cache_path(worktree, project, kind)
-            if project and (protected(project) or project in KINDS):
+            label = (relative + '/' + project if project else relative) + '/' + leaf
+            cache = cache_path(worktree, project, leaf)
+            if (project and project_type == 'dotnet' and
+                    (protected(project) or project in KINDS)):
                 report.exclude(label, worker, 'protected_project_directory')
                 continue
             if report.seen_candidates >= limits.candidates:
@@ -746,17 +1105,17 @@ def scan_worker(root, worker, worktree, budget, limits, report, points, hook):
                         raise Refused('mount_escape')
                     parent = open_child(fd, project, project_info)
                 try:
-                    if not exact_cache_entry(parent, kind, budget):
+                    if not exact_cache_entry(parent, leaf, budget):
                         continue
                     report.seen_candidates += 1
-                    if not project_file_present(worktree, project, budget):
+                    if not project_file_present(worktree, project, project_type, budget):
                         raise Refused('project_file_not_regular')
                     if mount_inside(points, cache):
                         raise Refused('mount_escape' if points is not None else 'mount_table_unknown')
                     if git(worktree, budget, 'ls-files', '-z', '--',
-                           ':(icase,literal)' + ((project + '/' + kind) if project else kind)):
+                           ':(icase,literal)' + ((project + '/' + leaf) if project else leaf)):
                         raise Refused('tracked_files')
-                    measured = measure(parent, kind, device, budget, hook, label)
+                    measured = measure(parent, leaf, device, budget, hook, label)
                     if measured is None:
                         continue
                     totals, identity = measured
@@ -776,6 +1135,9 @@ def scan_worker(root, worker, worktree, budget, limits, report, points, hook):
                 else:
                     report.exclude(label, worker, error.reason)
                 raise
+        if 'cargo' in projects.get('', ()):
+            scan_configured_cargo_target(fd, worker, worktree, device, budget,
+                                         limits, report, points, hook, wanted)
     finally:
         os.close(fd)
 
@@ -947,10 +1309,16 @@ def document(root, report):
         candidates.append({key: value for key, value in item.items() if not key.startswith('_')})
     complete = [item for item in candidates if item['status'] == 'inactive_observed']
     known_allocated = [item['allocated_bytes'] for item in complete]
+    configured = cache_settings()
+    cargo_target = configured['cargo_target']
+    if (cargo_target is not None and cargo_target['state'] == 'absolute_configured'
+            and not cargo_target['value'].startswith(os.path.join(root, 'wt') + '/')):
+        cargo_target['state'] = 'out_of_scope'
     return dict(
         schema_version=SCHEMA_VERSION,
         observed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         dry_run=True,
+        configured=configured,
         scope='current_workspace',
         stop_active=stop_observation(root),
         partial=bool(report.partial_reasons),
@@ -989,6 +1357,13 @@ def human(result):
         lines.append('STOP: Unknown')
     else:
         lines.append('STOP: ' + ('active' if result['stop_active'] else 'clear'))
+    configured = result['configured']
+    cargo_target = configured['cargo_target']
+    if cargo_target is not None:
+        lines.append('Cargo target setting: %s=%s (%s; current command environment)' % (
+            cargo_target['source'], printable(cargo_target['value']), cargo_target['state']))
+    for name, value in configured['disk_thresholds'].items():
+        lines.append('Disk threshold %s: %s' % (name, size_text(value)))
     totals = result['totals']
     lines.append('Candidates: %d; probable generated: %s logical, %s allocated%s' % (
         len(result['candidates']), size_text(totals['logical_bytes']), size_text(totals['allocated_bytes']),
@@ -1012,7 +1387,7 @@ def human(result):
 def parser():
     build = argparse.ArgumentParser(
         prog='unio cache', allow_abbrev=False,
-        description='Read-only inventory of likely generated .NET bin/obj directories in inactive '
+        description='Read-only inventory of likely generated .NET and Cargo output in inactive '
                     'registered worker worktrees of this workspace. Never deletes; no provider calls.')
     build.add_argument('--project', metavar='PATH', help='Unio workspace (default: current workspace)')
     build.add_argument('--json', action='store_true', help='print the schema_version 1 JSON document')

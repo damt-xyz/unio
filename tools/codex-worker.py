@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
-"""Owned native Codex app-server Source and bounded local effort client."""
+"""Owned native managed app-server Source (Codex and opt-in Vibe) and control client."""
 import argparse
 import fcntl
 import hashlib
@@ -18,9 +18,29 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 import uuid
 
 LEVELS = ('low', 'medium', 'high', 'xhigh')
+VIBE_LEVELS = ('off', 'low', 'medium', 'high', 'xhigh', 'max')
+BACKENDS = ('codex', 'vibe')
+ROUTE_FOR_BACKEND = {'codex': 'codex-app-server', 'vibe': 'vibe-app-server'}
+ROUTE_LEVELS = {'codex-app-server': LEVELS, 'vibe-app-server': VIBE_LEVELS}
+ROUTE_CAPABILITIES = {
+    'codex-app-server': ('status', 'output', 'steer_now', 'worker_effort'),
+    'vibe-app-server': ('status', 'output', 'steer_now'),
+}
+VIBE_MISTRAL_HOSTS = frozenset({'api.mistral.ai', 'api.eu.mistral.ai', 'api.us.mistral.ai'})
+VIBE_CREDENTIAL_KINDS = frozenset({'process_env', 'vibe_home_env_file', 'os_keyring', 'cli_oidc'})
+VIBE_CREDENTIAL_STATES = frozenset({'in_use', 'available', 'unavailable'})
+VIBE_REJECT_CODES = frozenset({
+    'invalid_request', 'invalid_params', 'not_initialized', 'not_found',
+    'conflict', 'stale_turn', 'not_steerable', 'unauthorized', 'forbidden',
+    'method_not_found', 'not_implemented',
+})
+VIBE_TURN_STATUSES = frozenset({'in_progress', 'completed', 'failed', 'interrupted'})
+VIBE_STOP_REASONS = frozenset({'limit', 'length'})
+VIBE_MAX_ENTRIES = 512
 BOUND = 16384
 MAX_STEER_TEXT = 8192
 WIRE_BOUND = 65536
@@ -169,9 +189,91 @@ def endpoint(root, worker):
     return safe_path(Path(root) / 'coord/.locks' / ('codex-worker-' + worker + '.json'))
 
 
+def validate_vibe_provider_auth(result):
+    """Require a typed first-party Mistral provider with active CLI OIDC."""
+    if not isinstance(result, dict):
+        raise Refusal('invalid providerAuth/read response')
+    auth = result.get('auth')
+    if not isinstance(auth, dict):
+        raise Refusal('missing Vibe provider auth snapshot')
+    if (auth.get('providerName') != 'mistral'
+            or auth.get('authKind') != 'api_key'
+            or auth.get('apiKeyEnvVar') != 'MISTRAL_API_KEY'):
+        raise Refusal('Vibe first-party Mistral subscription source required')
+    api_base = auth.get('apiBase')
+    if not isinstance(api_base, str) or not api_base:
+        raise Refusal('Vibe first-party Mistral API base required')
+    try:
+        parsed = urlsplit(api_base)
+        port = parsed.port
+    except ValueError:
+        raise Refusal('invalid Vibe API base')
+    host = (parsed.hostname or '').rstrip('.').lower()
+    if (parsed.scheme != 'https' or parsed.username is not None or parsed.password is not None
+            or port is not None or parsed.query or parsed.fragment
+            or host not in VIBE_MISTRAL_HOSTS):
+        raise Refusal('Vibe first-party Mistral API host required')
+    sources = auth.get('sources')
+    if not isinstance(sources, list) or not sources:
+        raise Refusal('Vibe CLI OIDC credential required')
+    in_use = []
+    for source in sources:
+        if (not isinstance(source, dict)
+                or source.get('kind') not in VIBE_CREDENTIAL_KINDS
+                or source.get('state') not in VIBE_CREDENTIAL_STATES):
+            raise Refusal('invalid Vibe credential source snapshot')
+        if source['state'] == 'unavailable':
+            raise Refusal('Vibe credential source unavailable')
+        if source['state'] == 'in_use':
+            in_use.append(source['kind'])
+    if in_use != ['cli_oidc']:
+        raise Refusal('Vibe active CLI OIDC subscription required')
+
+
+class TextCursor:
+    """Bounded cursor tracking character length and incremental UTF-8 SHA-256."""
+
+    def __init__(self, initial=''):
+        self.length = 0
+        self._hash = self._sha256()
+        if initial:
+            self.append(initial)
+
+    @staticmethod
+    def _sha256(value=''):
+        return hashlib.sha256(value.encode('utf-8'))
+
+    def hexdigest(self):
+        return self._hash.hexdigest()
+
+    def append(self, value):
+        if value:
+            self._hash.update(value.encode('utf-8'))
+            self.length += len(value)
+        return value
+
+    def replace(self, value):
+        if self.length == 0:
+            return self.append(value)
+        if len(value) >= self.length:
+            prefix = value[:self.length]
+            if self._sha256(prefix).digest() == self._hash.digest():
+                suffix = value[self.length:]
+                return self.append(suffix)
+        self.length = len(value)
+        self._hash = self._sha256(value)
+        return ''
+
+
 class Server:
     def __init__(self, args):
         self.args = args
+        self.backend = getattr(args, 'backend', 'codex')
+        if self.backend not in ROUTE_FOR_BACKEND:
+            raise Refusal('unsupported backend')
+        self.route = ROUTE_FOR_BACKEND[self.backend]
+        self.capabilities = list(ROUTE_CAPABILITIES[self.route])
+        self.binary = getattr(args, 'binary', None) or ('vibe-app-server' if self.backend == 'vibe' else 'codex')
         self.child = None
         self.listener = None
         self.directory = None
@@ -196,6 +298,8 @@ class Server:
         self.steer_history = {}
         self.output_bytes = 0
         self.archive_limited = False
+        self.vibe_entries = {}
+        self.vibe_completed_turns = {}
 
     def stop(self, number, frame):
         # Native supervision and timeout can both forward cancellation. A
@@ -220,7 +324,8 @@ class Server:
             'session_id': self.session_id,
             'worker': self.doc['worker'],
             'task': self.doc['task'],
-            'route': 'codex-app-server',
+            'route': self.route,
+            'capabilities': list(self.capabilities),
             'model': self.args.model,
             'requested': self.requested,
             'configured': self.configured,
@@ -274,11 +379,165 @@ class Server:
         except OSError:
             self.archive_limited = True
 
+    def _emit_delta(self, kind, delta):
+        if isinstance(delta, str) and delta:
+            print(delta, end='', flush=True)
+            self.record_output(kind, {'delta': delta})
+
+    def _vibe_turn_completion(self, turn):
+        status = turn.get('status')
+        stop_reason = turn.get('stopReason')
+        clean_completed = (
+            status == 'completed'
+            and stop_reason is None
+            and turn.get('rejectReason') is None
+            and turn.get('skipReason') is None
+            and turn.get('error') is None
+        )
+        if clean_completed:
+            code = 0
+        elif status == 'interrupted':
+            code = 130
+        else:
+            code = 1
+        data = {'event': 'turn_completed', 'status': status if isinstance(status, str) else 'unknown'}
+        if stop_reason in VIBE_STOP_REASONS:
+            data['stop_reason'] = stop_reason
+        return code, data
+
+    def _vibe_event(self, method, p):
+        if not method or self.thread is None or p.get('sessionId') != self.thread:
+            return
+
+        def parse_index(raw):
+            if raw and len(raw) <= 6 and raw.isascii() and raw.isdigit():
+                return int(raw)
+            return None
+
+        def track_entry(entry_id, record):
+            if entry_id not in self.vibe_entries and len(self.vibe_entries) >= VIBE_MAX_ENTRIES:
+                self.vibe_entries.pop(next(iter(self.vibe_entries)))
+            self.vibe_entries[entry_id] = record
+
+        if method == 'session/snapshot':
+            state = p.get('state')
+            session = state.get('session') if isinstance(state, dict) else None
+            if isinstance(session, dict) and session.get('id') == self.thread:
+                effort = session.get('reasoningEffort')
+                if effort in VIBE_LEVELS and effort != self.configured:
+                    self.configured = effort
+                    self.write_meta()
+        elif method == 'session/updated':
+            patch = p.get('patch')
+            if isinstance(patch, list):
+                for op in patch:
+                    if (isinstance(op, dict) and op.get('op') in ('add', 'replace')
+                            and op.get('path') == '/reasoningEffort'
+                            and op.get('value') in VIBE_LEVELS):
+                        self.configured = op['value']
+                        self.write_meta()
+        elif method == 'history/entryAdded':
+            entry = p.get('entry')
+            if not isinstance(entry, dict):
+                return
+            entry_id = entry.get('id')
+            if not isinstance(entry_id, str) or not entry_id:
+                return
+            if entry.get('type') == 'message' and entry.get('role') == 'assistant':
+                texts = {}
+                content = entry.get('content')
+                if isinstance(content, list):
+                    for idx, block in enumerate(content):
+                        if (isinstance(block, dict) and block.get('type') == 'text'
+                                and isinstance(block.get('text'), str)):
+                            if len(texts) >= 128:
+                                break
+                            texts[idx] = TextCursor(block['text'])
+                            self._emit_delta('agent_message', block['text'])
+                if entry.get('generationStatus') != 'completed':
+                    track_entry(entry_id, {'kind': 'agent_message', 'texts': texts})
+            elif entry.get('type') == 'effect':
+                state = entry.get('state')
+                output = state.get('outputText') if isinstance(state, dict) and isinstance(state.get('outputText'), str) else ''
+                if output:
+                    self._emit_delta('command_output', output)
+                if entry.get('generationStatus') != 'completed':
+                    track_entry(entry_id, {'kind': 'command_output', 'output': TextCursor(output)})
+        elif method == 'history/entryUpdated':
+            entry_id = p.get('entryId')
+            patch = p.get('patch')
+            tracked = self.vibe_entries.get(entry_id) if isinstance(entry_id, str) else None
+            if tracked is None or not isinstance(patch, list):
+                return
+            for op in patch:
+                if not isinstance(op, dict):
+                    continue
+                kind_op, path, value = op.get('op'), op.get('path'), op.get('value')
+                if not isinstance(path, str):
+                    continue
+                if tracked['kind'] == 'agent_message':
+                    if path.startswith('/content/') and path.endswith('/text'):
+                        idx = parse_index(path[len('/content/'):-len('/text')])
+                        if idx is not None and isinstance(value, str) and kind_op in ('append', 'add', 'replace'):
+                            cursor = tracked['texts'].get(idx)
+                            if cursor is None:
+                                if len(tracked['texts']) >= 128:
+                                    continue
+                                cursor = TextCursor()
+                                tracked['texts'][idx] = cursor
+                            delta = cursor.append(value) if kind_op == 'append' else cursor.replace(value)
+                            self._emit_delta('agent_message', delta)
+                    elif path.startswith('/content/') and path.count('/') == 2 and kind_op in ('add', 'replace'):
+                        idx_raw = path[len('/content/'):]
+                        if isinstance(value, dict) and value.get('type') == 'text' and isinstance(value.get('text'), str):
+                            idx = (max(tracked['texts'], default=-1) + 1) if idx_raw == '-' else parse_index(idx_raw)
+                            if idx is not None and (idx in tracked['texts'] or len(tracked['texts']) < 128):
+                                text = value['text']
+                                tracked['texts'][idx] = TextCursor(text)
+                                self._emit_delta('agent_message', text)
+                elif tracked['kind'] == 'command_output':
+                    if path == '/state/outputText' and isinstance(value, str):
+                        if kind_op == 'append':
+                            self._emit_delta('command_output', tracked['output'].append(value))
+                        elif kind_op in ('add', 'replace'):
+                            self._emit_delta('command_output', tracked['output'].replace(value))
+                    elif path == '/state' and kind_op in ('add', 'replace') and isinstance(value, dict):
+                        text = value.get('outputText')
+                        if isinstance(text, str):
+                            self._emit_delta('command_output', tracked['output'].replace(text))
+                if path == '/generationStatus' and kind_op in ('add', 'replace') and value == 'completed':
+                    self.vibe_entries.pop(entry_id, None)
+                    break
+        elif method == 'turn/completed':
+            turn = p.get('turn')
+            if not isinstance(turn, dict):
+                return
+            if turn.get('sessionId') not in (None, self.thread):
+                return
+            if turn.get('status') == 'in_progress':
+                return
+            turn_id = turn.get('id')
+            code, data = self._vibe_turn_completion(turn)
+            if self.turn is None:
+                if isinstance(turn_id, str) and turn_id and len(self.vibe_completed_turns) < 16:
+                    self.vibe_completed_turns[turn_id] = (code, data)
+            elif turn_id == self.turn:
+                self.done = code
+                self.record_output('lifecycle', data)
+
     def event(self, msg):
         method, p = msg.get('method'), msg.get('params', {})
         if 'id' in msg and method:
             # Noninteractive Source never auto-approves requests from provider.
-            self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Noninteractive Source request unsupported'}})
+            if self.backend == 'vibe':
+                self.send({'jsonrpc': '2.0', 'id': msg['id'],
+                           'error': {'code': 'method_not_found', 'message': 'Noninteractive Source request unsupported'}})
+            else:
+                self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Noninteractive Source request unsupported'}})
+            return
+        if self.backend == 'vibe':
+            self._vibe_event(method, p)
+            return
         if p.get('threadId') != self.thread:
             return
         if method == 'thread/settings/updated':
@@ -329,20 +588,53 @@ class Server:
 
     def rpc(self, method, params):
         self.counter += 1
-        request_id = self.counter
-        self.send({'id': request_id, 'method': method, 'params': params})
+        if self.backend == 'vibe':
+            request_id = f'unio-{self.counter}'
+            self.send({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
+        else:
+            request_id = self.counter
+            self.send({'id': request_id, 'method': method, 'params': params})
         deadline = time.monotonic() + 8
         while True:
             msg = self.message(deadline)
-            if msg.get('id') == request_id and 'method' not in msg:
+            if type(msg.get('id')) is type(request_id) and msg.get('id') == request_id and 'method' not in msg:
+                if self.backend == 'vibe':
+                    if msg.get('jsonrpc') != '2.0' or ('error' in msg and 'result' in msg):
+                        raise Refusal('invalid provider response envelope')
+                    if 'error' in msg:
+                        err = msg['error']
+                        if isinstance(err, dict) and err.get('code') in VIBE_REJECT_CODES:
+                            raise RPCRejected('provider rejected RPC')
+                        raise Refusal('provider RPC error')
+                    result = msg.get('result')
+                    if not isinstance(result, dict):
+                        raise Refusal('invalid provider response result')
+                    return result
                 if 'error' in msg:
                     raise RPCRejected('provider rejected RPC')
                 return msg.get('result', {})
             self.event(msg)
 
+    def _steer_turn(self, text):
+        if self.backend == 'vibe':
+            ack = self.rpc('turn/steer', {
+                'sessionId': self.thread, 'expectedTurnId': self.turn,
+                'message': [{'type': 'text', 'text': text}]
+            })
+            if (not isinstance(ack, dict) or ack.get('accepted') is not True
+                    or ('lastEventId' in ack and (type(ack['lastEventId']) is not int or ack['lastEventId'] < 0))):
+                raise Refusal('unverified steering acknowledgement')
+            return
+        ack = self.rpc('turn/steer', {
+            'threadId': self.thread, 'expectedTurnId': self.turn,
+            'input': [{'type': 'text', 'text': text}]
+        })
+        if not isinstance(ack, dict) or ack.get('turnId') != self.turn:
+            raise Refusal('unverified steering acknowledgement')
+
     def view(self, state='observed'):
         return {'worker': self.doc['worker'], 'task': self.doc['task'],
-                'route': 'codex-app-server', 'model': self.args.model,
+                'route': self.route, 'model': self.args.model,
                 'requested': self.requested, 'configured': self.configured,
                 'pending_next_turn': self.pending, 'effective': 'Unknown',
                 'supported': self.supported, 'state': state}
@@ -405,12 +697,7 @@ class Server:
                             result['state'] = 'rejected'
                             raise
                         try:
-                            ack = self.rpc('turn/steer', {
-                                'threadId': self.thread, 'expectedTurnId': self.turn,
-                                'input': [{'type': 'text', 'text': text}]
-                            })
-                            if not isinstance(ack, dict) or ack.get('turnId') != self.turn:
-                                raise Refusal('unverified steering acknowledgement')
+                            self._steer_turn(text)
                         except RPCRejected:
                             result['state'] = 'rejected'
                         except (Refusal, OSError, ValueError, TypeError, KeyError):
@@ -423,29 +710,34 @@ class Server:
                             pass  # An acknowledged delivery stays acknowledged.
 
                 else:
-                    state = 'observed'
-                    if 'effort' in req:
-                        effort = req['effort']
-                        if effort not in self.supported:
+                    if self.backend == 'vibe':
+                        if 'effort' in req:
                             raise Refusal('unsupported effort')
-                        if self.done is not None:
-                            raise Refusal('turn already finished')
-                        self.requested = effort
-                        self.rpc('thread/settings/update', {'threadId': self.thread, 'effort': effort})
-                        self.pending = True
-                        # Empty response is only RPC success; readback establishes configuration.
-                        state = 'unverified'
-                    try:
-                        thread = self.rpc('thread/read', {'threadId': self.thread, 'includeTurns': False}).get('thread', {})
-                        if thread.get('reasoningEffort') in LEVELS:
-                            self.configured = thread['reasoningEffort']
-                            self.write_meta()
-                    except Refusal:
-                        if self.done is not None:
-                            raise
-                    if 'effort' in req and self.configured == req['effort']:
-                        state = 'acknowledged'
-                    result = self.view(state)
+                        result = self.view('unsupported')
+                    else:
+                        state = 'observed'
+                        if 'effort' in req:
+                            effort = req['effort']
+                            if effort not in self.supported:
+                                raise Refusal('unsupported effort')
+                            if self.done is not None:
+                                raise Refusal('turn already finished')
+                            self.requested = effort
+                            self.rpc('thread/settings/update', {'threadId': self.thread, 'effort': effort})
+                            self.pending = True
+                            # Empty response is only RPC success; readback establishes configuration.
+                            state = 'unverified'
+                        try:
+                            thread = self.rpc('thread/read', {'threadId': self.thread, 'includeTurns': False}).get('thread', {})
+                            if thread.get('reasoningEffort') in LEVELS:
+                                self.configured = thread['reasoningEffort']
+                                self.write_meta()
+                        except Refusal:
+                            if self.done is not None:
+                                raise
+                        if 'effort' in req and self.configured == req['effort']:
+                            state = 'acknowledged'
+                        result = self.view(state)
             except (Refusal, OSError, ValueError, KeyError, TypeError, RecursionError):
                 if is_steer:
                     result = {
@@ -461,13 +753,134 @@ class Server:
                 receipt = dict(result, recorded_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
                 print('unio session receipt: ' + json.dumps(receipt), file=sys.stderr, flush=True)
             else:
+                cli_name = 'Vibe app-server' if self.backend == 'vibe' else 'Codex app-server'
                 receipt = dict(result, recorded_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                               cli='Codex app-server', cli_version='Unknown', effective_model='Unknown')
+                               cli=cli_name, cli_version='Unknown', effective_model='Unknown')
                 print('unio worker-effort receipt: ' + json.dumps(receipt), file=sys.stderr, flush=True)
             try:
                 conn.sendall((json.dumps(result) + '\n').encode())
             except OSError:
                 pass  # Client disappearance cannot cancel the assigned provider turn.
+
+    def _check_provider_env(self, env):
+        if self.backend == 'vibe':
+            if env.get('MISTRAL_API_KEY'):
+                raise Refusal('subscription Source refuses API-key environment')
+            return
+        if env.get('OPENAI_API_KEY') or env.get('CODEX_API_KEY'):
+            raise Refusal('subscription Source refuses API-key environment')
+
+    def _start_codex(self, prompt_text):
+        self.child = subprocess.Popen([self.binary, 'app-server', '--listen', 'stdio://'],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        self.rpc('initialize', {'clientInfo': {'name': 'unio-managed-source', 'version': '1'},
+                                'capabilities': {'experimentalApi': True}})
+        self.send({'method': 'initialized', 'params': {}})
+        account = self.rpc('account/read', {'refreshToken': False}).get('account')
+        if not isinstance(account, dict) or account.get('type') != 'chatgpt':
+            raise Refusal('ChatGPT subscription login required')
+        cursor = None
+        for _ in range(16):
+            catalog = self.rpc('model/list', {'cursor': cursor, 'limit': 100})
+            for model in catalog.get('data', []):
+                if model.get('model') == self.args.model or model.get('id') == self.args.model:
+                    self.supported = list(dict.fromkeys(x['reasoningEffort'] for x in model.get('supportedReasoningEfforts', [])
+                                      if x.get('reasoningEffort') in LEVELS))
+            cursor = catalog.get('nextCursor')
+            if self.supported or not cursor:
+                break
+        if self.args.effort not in self.supported:
+            raise Refusal('initial effort unsupported by model catalog')
+        startup = {'model': self.args.model, 'modelProvider': 'openai', 'cwd': str(Path.cwd()),
+                   'allowProviderModelFallback': False, 'experimentalRawEvents': False}
+        # Omission inherits CLI permissions; only explicit startup choices override them.
+        if self.args.sandbox is not None:
+            startup['sandbox'] = self.args.sandbox
+        if self.args.approval_policy is not None:
+            startup['approvalPolicy'] = self.args.approval_policy
+        started = self.rpc('thread/start', startup)
+        self.thread = started['thread']['id']
+        configured = started['thread'].get('reasoningEffort')
+        self.configured = configured if configured in LEVELS else None
+        turn = self.rpc('turn/start', {'threadId': self.thread, 'effort': self.args.effort,
+                                     'input': [{'type': 'text', 'text': prompt_text}]})
+        self.turn = turn['turn']['id']
+        self.record_output('lifecycle', {'event': 'turn_started', 'model': self.args.model, 'effort': self.args.effort})
+
+    def _start_vibe(self, prompt_text):
+        self.child = subprocess.Popen([self.binary],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        init = self.rpc('initialize', {
+            'clientInfo': {
+                'name': 'unio-managed-source',
+                'version': '1',
+                'entrypoint': 'programmatic',
+            },
+            'capabilities': {},
+        })
+        server_info = init.get('serverInfo')
+        if (not isinstance(server_info, dict)
+                or server_info.get('name') != 'vibe-app-server'
+                or not isinstance(server_info.get('version'), str)
+                or not server_info['version']):
+            raise Refusal('invalid Vibe app-server initialize response')
+        self.send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+        cwd = str(Path.cwd())
+        started = self.rpc('session/start', {
+            'agentConfig': {'cwd': cwd, 'headless': True},
+            'model': self.args.model,
+            'reasoningEffort': self.args.effort,
+            'sessionOnly': True,
+        })
+        state = started.get('state')
+        session = state.get('session') if isinstance(state, dict) else None
+        if not isinstance(session, dict):
+            raise Refusal('invalid Vibe session/start response')
+        provider_sid = session.get('id')
+        if not isinstance(provider_sid, str) or not provider_sid:
+            raise Refusal('missing Vibe session identity')
+        if session.get('cwd') != cwd:
+            raise Refusal('Vibe session cwd mismatch')
+        if session.get('model') is not None and session.get('model') != self.args.model:
+            raise Refusal('Vibe session model mismatch')
+        configured = session.get('reasoningEffort')
+        if configured is not None:
+            if configured not in VIBE_LEVELS or configured != self.args.effort:
+                raise Refusal('Vibe session startup effort mismatch')
+            self.configured = configured
+        else:
+            self.configured = None
+        self.thread = provider_sid
+        self.supported = []
+        self.write_meta('active')
+        validate_vibe_provider_auth(self.rpc('providerAuth/read', {'sessionId': self.thread}))
+        turn_resp = self.rpc('turn/start', {
+            'sessionId': self.thread,
+            'message': [{'type': 'text', 'text': prompt_text}],
+        })
+        turn = turn_resp.get('turn')
+        if (not isinstance(turn, dict)
+                or not isinstance(turn.get('id'), str) or not turn['id']
+                or turn.get('sessionId') != self.thread
+                or turn.get('status') not in VIBE_TURN_STATUSES):
+            raise Refusal('invalid Vibe turn/start response')
+        self.turn = turn['id']
+        self.record_output('lifecycle', {'event': 'turn_started', 'model': self.args.model, 'effort': self.args.effort})
+        early = self.vibe_completed_turns.pop(self.turn, None)
+        if early is not None:
+            self.done, early_data = early
+            self.record_output('lifecycle', early_data)
+        elif turn['status'] != 'in_progress':
+            self.done, turn_data = self._vibe_turn_completion(turn)
+            self.record_output('lifecycle', turn_data)
+
+    def _start_provider(self, prompt_text):
+        if self.backend == 'vibe':
+            self._start_vibe(prompt_text)
+        else:
+            self._start_codex(prompt_text)
 
     def publish_manifest(self):
         payload = json.dumps(self.doc).encode()
@@ -524,8 +937,7 @@ class Server:
             prompt = f.read(2 * 1024 * 1024 + 1)
         if len(prompt) > 2 * 1024 * 1024:
             raise Refusal('task too large')
-        if env.get('OPENAI_API_KEY') or env.get('CODEX_API_KEY'):
-            raise Refusal('subscription Source refuses API-key environment')
+        self._check_provider_env(env)
         # Explicitly retain child zombies even if the launcher ignored SIGCHLD.
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         signal.signal(signal.SIGTERM, self.stop)
@@ -549,42 +961,7 @@ class Server:
         self.output_fd = os.open(self.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         self.doc['session_id'] = self.session_id
         self.write_meta('active')
-        self.child = subprocess.Popen([self.args.binary, 'app-server', '--listen', 'stdio://'],
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                      start_new_session=True)
-        self.rpc('initialize', {'clientInfo': {'name': 'unio-managed-source', 'version': '1'},
-                                'capabilities': {'experimentalApi': True}})
-        self.send({'method': 'initialized', 'params': {}})
-        account = self.rpc('account/read', {'refreshToken': False}).get('account')
-        if not isinstance(account, dict) or account.get('type') != 'chatgpt':
-            raise Refusal('ChatGPT subscription login required')
-        cursor = None
-        for _ in range(16):
-            catalog = self.rpc('model/list', {'cursor': cursor, 'limit': 100})
-            for model in catalog.get('data', []):
-                if model.get('model') == self.args.model or model.get('id') == self.args.model:
-                    self.supported = list(dict.fromkeys(x['reasoningEffort'] for x in model.get('supportedReasoningEfforts', [])
-                                      if x.get('reasoningEffort') in LEVELS))
-            cursor = catalog.get('nextCursor')
-            if self.supported or not cursor:
-                break
-        if self.args.effort not in self.supported:
-            raise Refusal('initial effort unsupported by model catalog')
-        startup = {'model': self.args.model, 'modelProvider': 'openai', 'cwd': str(Path.cwd()),
-                   'allowProviderModelFallback': False, 'experimentalRawEvents': False}
-        # Omission inherits CLI permissions; only explicit startup choices override them.
-        if self.args.sandbox is not None:
-            startup['sandbox'] = self.args.sandbox
-        if self.args.approval_policy is not None:
-            startup['approvalPolicy'] = self.args.approval_policy
-        started = self.rpc('thread/start', startup)
-        self.thread = started['thread']['id']
-        configured = started['thread'].get('reasoningEffort')
-        self.configured = configured if configured in LEVELS else None
-        turn = self.rpc('turn/start', {'threadId': self.thread, 'effort': self.args.effort,
-                                     'input': [{'type': 'text', 'text': prompt.decode('utf-8')}]})
-        self.turn = turn['turn']['id']
-        self.record_output('lifecycle', {'event': 'turn_started', 'model': self.args.model, 'effort': self.args.effort})
+        self._start_provider(prompt.decode('utf-8'))
         while self.done is None:
             if b'\n' in self.buffer:
                 self.event(self.message(time.monotonic() + 8))
@@ -813,11 +1190,17 @@ def client(args):
     allowed = {'worker', 'task', 'route', 'model', 'requested', 'configured', 'pending_next_turn', 'effective', 'supported', 'state'}
     if not isinstance(result, dict) or set(result) != allowed or result['worker'] != args.worker or result['task'] != doc['task']:
         raise Refusal('invalid response')
-    if (result['state'] not in ('observed', 'acknowledged', 'unverified', 'rejected')
-            or result['route'] != 'codex-app-server' or result['effective'] != 'Unknown'
-            or result['requested'] not in LEVELS or result['configured'] not in (*LEVELS, None)
+    route = result.get('route')
+    if route not in ROUTE_LEVELS:
+        raise Refusal('invalid response settings')
+    valid_levels = ROUTE_LEVELS[route]
+    allowed_states = ('unsupported', 'rejected') if route == 'vibe-app-server' else ('observed', 'acknowledged', 'unverified', 'rejected')
+    if (result['state'] not in allowed_states
+            or result['effective'] != 'Unknown'
+            or result['requested'] not in valid_levels or result['configured'] not in (*valid_levels, None)
             or type(result['pending_next_turn']) is not bool
-            or not isinstance(result['supported'], list) or any(v not in LEVELS for v in result['supported'])
+            or not isinstance(result['supported'], list) or any(v not in valid_levels for v in result['supported'])
+            or (route == 'vibe-app-server' and result['supported'])
             or not isinstance(result['model'], str)
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', result['model'])):
         raise Refusal('invalid response settings')
@@ -843,17 +1226,21 @@ def session_binding(args, manifest):
         raise Refusal('invalid latest binding')
     sid = latest['session_id']
     meta, _ = read_private(safe_path(latest_path.parent / f'{sid}.json'))
+    base_keys = {'session_id', 'worker', 'task', 'route', 'model', 'requested',
+                 'configured', 'effective', 'state', 'exit_code', 'output_cursor'}
+    route = meta.get('route') if isinstance(meta, dict) else None
+    valid_levels = ROUTE_LEVELS.get(route)
     if (not isinstance(meta, dict)
-            or set(meta) != {'session_id', 'worker', 'task', 'route', 'model', 'requested',
-                             'configured', 'effective', 'state', 'exit_code', 'output_cursor'}
+            or set(meta) not in (base_keys, base_keys | {'capabilities'})
+            or valid_levels is None
+            or ('capabilities' in meta and meta['capabilities'] != list(ROUTE_CAPABILITIES[route]))
             or meta.get('effective') != 'Unknown'
             or latest['active'] != (meta.get('state') == 'active')
             or latest['exit_code'] != meta.get('exit_code')
             or any(meta.get(k) != latest[k] for k in ('session_id', 'worker', 'task'))
-            or meta.get('route') != 'codex-app-server'
             or meta.get('state') not in ('active', 'completed', 'failed', 'interrupted')
             or type(meta.get('output_cursor')) is not int or meta['output_cursor'] < 0
-            or meta.get('requested') not in LEVELS or meta.get('configured') not in (*LEVELS, None)
+            or meta.get('requested') not in valid_levels or meta.get('configured') not in (*valid_levels, None)
             or not isinstance(meta.get('model'), str)
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', meta['model'])
             or (meta.get('exit_code') is not None and type(meta['exit_code']) is not int)
@@ -875,6 +1262,11 @@ def session_client(args):
     manifest = endpoint(args.project, args.worker)
 
     meta = session_binding(args, manifest)
+    if args.session_action == 'send' and getattr(args, 'expect_session_id', None) is not None:
+        if meta is None:
+            return {'worker': args.worker, 'state': 'unsupported', 'effective': 'Unknown'}
+        if meta['session_id'] != args.expect_session_id:
+            return {'worker': args.worker, 'state': 'stale', 'effective': 'Unknown'}
     if args.session_action == 'status':
         if meta is None:
             return {'worker': args.worker, 'state': 'unsupported', 'effective': 'Unknown'}
@@ -1018,14 +1410,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
     run = sub.add_parser('run')
+    run.add_argument('--backend', default='codex', choices=BACKENDS)
     run.add_argument('--model', required=True)
-    run.add_argument('--effort', required=True, choices=LEVELS)
+    run.add_argument('--effort', required=True, choices=VIBE_LEVELS)
     # Fixed string variants from Codex CLI 0.162.1 ThreadStartParams.
     run.add_argument('--sandbox', choices=('read-only', 'workspace-write', 'danger-full-access'),
                      help='explicit startup sandbox; omitted inherits CLI settings')
     run.add_argument('--approval-policy', choices=('untrusted', 'on-request', 'never'),
                      help='explicit startup approval policy; omitted inherits CLI settings')
-    run.add_argument('--binary', default='codex')
+    run.add_argument('--binary', default=None)
     get = sub.add_parser('effort')
     get.add_argument('worker')
     get.add_argument('effort', nargs='?', choices=LEVELS)
@@ -1051,20 +1444,29 @@ def main():
     snd.add_argument('worker')
     snd.add_argument('--file', required=True)
     snd.add_argument('--request-id', required=True)
+    snd.add_argument('--expect-session-id')
+    snd.add_argument('--now', action='store_true', help='Send immediately')
     snd.add_argument('--json', action='store_true')
 
     args = parser.parse_args()
+    if args.action == 'session' and args.session_action == 'send' and args.now and not args.expect_session_id:
+        parser.error('--now requires an explicit session ID; use: unio steer WORKER SESSION_ID --now')
     if args.action == 'effort' and args.audit_json is not None:
         parser.error('--audit-json is not accepted from callers')
     if args.action == 'run' and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', args.model):
         parser.error('invalid model label')
+    if args.action == 'run' and args.backend == 'codex' and args.effort not in LEVELS:
+        parser.error('codex backend effort must be one of: ' + ', '.join(LEVELS))
+    if args.action == 'run' and args.backend == 'vibe' and (args.sandbox is not None or args.approval_policy is not None):
+        parser.error('--sandbox and --approval-policy are not supported for the vibe backend')
     if args.action == 'run':
         server = Server(args)
         try:
             return server.run()
         except (Cancelled, Refusal, OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             reason = str(error) if isinstance(error, (Cancelled, Refusal)) else 'invalid or unavailable provider transport'
-            print('unio codex Source: failed (no replay): ' + reason, file=sys.stderr)
+            label = 'vibe' if args.backend == 'vibe' else 'codex'
+            print(f'unio {label} Source: failed (no replay): ' + reason, file=sys.stderr)
             return server.stop_code or server.done or 2
         finally:
             server.close()

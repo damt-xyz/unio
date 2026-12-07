@@ -1,0 +1,10 @@
+[package]
+name = "unio-worker-supervisor"
+version = "0.1.0"
+edition = "2021"
+description = "Offline child-process supervision pilot for the Unio CLI (synthetic scenarios only)"
+license = "Apache-2.0"
+
+# Dependency-free on purpose: Rust standard library only.
+
+[dependencies]

@@ -579,6 +579,46 @@ def run_suite(base):
     print('  ok    inspect completes the proven websocket transport '
           'read-only (includeTurns false)', flush=True)
 
+    member_cwd = str(ws.root)
+    saved_behavior = json.loads(ws.behavior_path.read_text())
+    try:
+        ws.set_stop(True)
+        with tempfile.TemporaryDirectory() as foreign_dir:
+            unresolved_cwd = os.path.join(foreign_dir, 'missing-cwd')
+            cases = [
+                (member_cwd, 'member', True),
+                (foreign_dir, 'outside', False),
+                (None, 'unknown', False),
+                (unresolved_cwd, 'unknown', False),
+            ]
+            for cwd_value, expected_membership, expect_none_note in cases:
+                ws.behavior({'read_cwd': cwd_value})
+                before = len(ws.wire())
+                diag_payload, _, diag_code = ws.inspect()
+                assert diag_code == 0 and diag_payload['loaded'] is True
+                assert diag_payload['stop_active'] is True
+                assert diag_payload['native_cwd'] == cwd_value
+                assert diag_payload['workspace_membership'] == expected_membership
+                if expect_none_note:
+                    assert diag_payload['workspace_note'] is None
+                else:
+                    assert isinstance(diag_payload['workspace_note'], str)
+                    assert diag_payload['workspace_note']
+                assert ws.rpc_names(ws.wire(after=before)) == [
+                    'initialize', 'thread/loaded/list', 'thread/read'
+                ]
+                assert ws.record_files() == []
+            _, human, code = invoke(ws.argv('inspect', '--thread-id', THREAD,
+                                              '--rpc-timeout', '3'))
+            assert code == 0 and unresolved_cwd in human
+            assert 'does not resolve to an existing directory' in human
+            assert 'no control admission' in human
+        print('  ok    inspect reports workspace membership diagnostics '
+              'read-only under STOP', flush=True)
+    finally:
+        ws.behavior(saved_behavior)
+        ws.set_stop(False)
+
     ws.behavior({'handshake_reject': True})
     message = refuses(ws.argv('inspect', '--thread-id', THREAD,
                               '--rpc-timeout', '3', '--json'))
@@ -623,6 +663,8 @@ def run_suite(base):
     payload, _, code = ws.inspect()
     assert code == 0 and payload['loaded'] is False
     assert 'never resumes' in payload['note']
+    assert payload['native_cwd'] is None
+    assert payload['workspace_membership'] == 'unknown'
     delta = ws.rpc_names(ws.wire(after=before))
     assert set(delta) <= {'initialize', 'thread/loaded/list'}
     ws.behavior({})

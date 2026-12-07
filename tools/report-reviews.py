@@ -11,6 +11,13 @@ separate --reports observation. Attaching and viewing report reviews has
 ZERO effect on canonical native review receipts, findings, result
 readiness, owner acceptance or any approval state.
 
+Context packets (`unio review-packet ... --include-context`, material
+protocol 3) extend the same bounded packet machinery with the surrounding
+committed-source section, but they are manual evidence only: the existing
+external report binding can regenerate and verify only protocol-2 material
+without changing legacy receipts or their consumer shape, so attach refuses
+protocol-3 packets explicitly and they can never confer native acceptance.
+
 This module is embedded into the standalone installer by
 tools/embed-report-reviews.py and exec'd into a namespace pre-populated
 with the engine's existing validators (fail, safe, snapshot, load,
@@ -34,6 +41,7 @@ import uuid
 
 SCHEMA_VERSION = 1
 MATERIAL_PROTOCOL = 2
+CONTEXT_PROTOCOL = 3
 MATERIAL_LIMIT = 300000
 PACKET_FILES_LIMIT = 262144
 PACKET_PATHS_MAX = 16
@@ -215,12 +223,12 @@ def _single_declaration(text, label):
     return declarations[0]
 
 
-def _validate_manifest(doc, packet_id):
+def _validate_manifest(doc, packet_id, protocol=MATERIAL_PROTOCOL):
     if not isinstance(doc, dict) or set(doc) != MANIFEST_FIELDS:
         fail('invalid review packet manifest schema')
     if (not _schema_int(doc['schema_version'], SCHEMA_VERSION) or doc['id'] != packet_id
             or not isinstance(doc['id'], str) or not re.fullmatch('[0-9a-f]{32}', doc['id'])
-            or not _schema_int(doc['material_protocol'], MATERIAL_PROTOCOL)
+            or not _schema_int(doc['material_protocol'], protocol)
             or doc['coverage'] not in COVERAGES
             or not isinstance(doc['material_sha256'], str)
             or not re.fullmatch('[0-9a-f]{64}', doc['material_sha256'])
@@ -274,8 +282,12 @@ def _load_packet(root, declaration):
     manifest_bytes, _ = _read_bounded(os.path.join(directory, 'manifest.json'), RECEIPT_LIMIT)
     if hashlib.sha256(manifest_bytes).hexdigest() != declaration['manifest_sha256']:
         fail('review packet manifest digest does not match the frozen declaration')
-    manifest = _validate_manifest(review_json(manifest_bytes.decode('utf-8')),
-                                  declaration['id'])
+    manifest = review_json(manifest_bytes.decode('utf-8'))
+    if isinstance(manifest, dict) and manifest.get('material_protocol') == CONTEXT_PROTOCOL:
+        fail('context packets (material protocol 3) are manual evidence only: '
+             'they cannot confer native acceptance, so report-review attach '
+             'refuses; read the packet material directly instead')
+    manifest = _validate_manifest(manifest, declaration['id'])
     material, _ = _read_bounded(os.path.join(directory, 'material.txt'), MATERIAL_LIMIT)
     if (hashlib.sha256(material).hexdigest() != manifest['material_sha256']
             or len(material) != manifest['material_bytes']):
@@ -323,25 +335,36 @@ def _explicit_paths(root, worker, task, wt, paths):
     return entries
 
 
-def packet_create(root, worker, task, *paths):
+def packet_create(root, worker, task, *paths, include_context=False):
     """Prepare a bounded local material packet; no provider call, no slots."""
     ident(worker); ident(task)
     locations(root, worker, task)
     locks = _acquire_worker_locks(root, ('target', worker))
     try:
-        return _packet_create_owned(root, worker, task, paths)
+        return _packet_create_owned(root, worker, task, paths, include_context)
     finally:
         _release_worker_locks(locks)
 
 
-def _packet_create_owned(root, worker, task, paths):
+def _packet_create_owned(root, worker, task, paths, include_context):
     _stop_refused(root)
+    if include_context:
+        # The context packet is one exact whole-material artifact: optional
+        # path coverage and report-only targets have no exact meaning here.
+        if paths:
+            fail('--include-context cannot be combined with --path: a context '
+                 'packet binds exactly the whole task material, not a subset')
+        if task_mode(root, worker, task) == 'report-only':
+            fail('--include-context refuses report-only tasks: their material '
+                 'has no committed diff for the surrounding source to bound')
     rev = snapshot(root, worker, task)
     d = load(root, worker, task)
     if (d['validation']['state'] != 'passed'
             or d['validation']['revision'] != rev):
         fail('review packets require a current verify PASS at the live revision')
-    material = material_bytes_v2(root, worker, task)
+    protocol = CONTEXT_PROTOCOL if include_context else MATERIAL_PROTOCOL
+    material_generator = material_bytes_v3 if include_context else material_bytes_v2
+    material = material_generator(root, worker, task)
     wt = locations(root, worker, task)[0]
     entries = _explicit_paths(root, worker, task, wt, paths)
     coverage = 'paths' if entries else 'task_material'
@@ -379,7 +402,7 @@ def _packet_create_owned(root, worker, task, paths):
                     os.path.join(parent, pending, 'path-%d.txt' % index),
                     PACKET_FILES_LIMIT)
             manifest = dict(schema_version=SCHEMA_VERSION, id=packet_id, worker=worker,
-                            task=task, revision=rev, material_protocol=MATERIAL_PROTOCOL,
+                            task=task, revision=rev, material_protocol=protocol,
                             material_sha256=hashlib.sha256(material).hexdigest(),
                             material_bytes=len(material), coverage=coverage,
                             paths=entries, created_at=stamp())
@@ -392,12 +415,13 @@ def _packet_create_owned(root, worker, task, paths):
                                                RECEIPT_LIMIT)
             if stored_material != material or stored_manifest != manifest_bytes:
                 fail('review packet staged bytes do not match the captured material')
-            _validate_manifest(review_json(stored_manifest.decode('utf-8')), packet_id)
+            _validate_manifest(review_json(stored_manifest.decode('utf-8')),
+                               packet_id, protocol)
             _stop_refused(root)
             live_rev = snapshot(root, worker, task)
             if live_rev != rev:
                 fail('target revision changed before packet publication')
-            live_material = material_bytes_v2(root, worker, task)
+            live_material = material_generator(root, worker, task)
             if live_material != material:
                 fail('target material changed before packet publication')
             for index, entry in enumerate(entries):
@@ -421,10 +445,19 @@ def _packet_create_owned(root, worker, task, paths):
     text = (DECLARATION_HEADER + '\n```json\n'
             + json.dumps(declaration, sort_keys=True, separators=(',', ':'))
             + '\n```\n')
-    return dict(schema_version=SCHEMA_VERSION, id=packet_id,
-                manifest_sha256=declaration['manifest_sha256'], worker=worker,
-                task=task, revision=rev, coverage=coverage,
-                declared_paths=[e['path'] for e in entries], declaration=text)
+    result = dict(schema_version=SCHEMA_VERSION, id=packet_id,
+                  manifest_sha256=declaration['manifest_sha256'], worker=worker,
+                  task=task, revision=rev, coverage=coverage,
+                  declared_paths=[e['path'] for e in entries], declaration=text)
+    if include_context:
+        # Manual-evidence packet: the distinct version and the SHA-256 of
+        # exactly the supplied bytes are surfaced explicitly, and the packet
+        # can never be attached through reviews-bind.
+        result.update(material_protocol=CONTEXT_PROTOCOL,
+                      material_sha256=hashlib.sha256(material).hexdigest(),
+                      material_bytes=len(material),
+                      native_acceptance='refused: manual evidence only')
+    return result
 
 
 def _source_report(root, source_worker, source_task):

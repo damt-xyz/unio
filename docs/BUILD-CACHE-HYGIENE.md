@@ -1,6 +1,6 @@
 # Build-cache hygiene
 
-`unio cache` is a read-only inventory of likely generated .NET build output in
+`unio cache` is a read-only inventory of likely generated .NET and Cargo build output in
 this workspace's inactive worker worktrees. It works while STOP is set, calls no
 provider, and reads metadata only. It has no delete, apply, compact or retention
 mode. `--dry-run` is accepted and is always the behavior.
@@ -15,6 +15,37 @@ A candidate is an immediate `bin` or `obj` directory of a project whose `.csproj
 `.fsproj` or `.vbproj` is tracked, either in a top-level directory of the worker
 or at its root. Arbitrary directories with those names are not discovered. Being
 ignored by Git is not treated as evidence that something is disposable.
+
+The conventional Cargo cache is an exact lowercase target directory beside a
+tracked, regular Cargo.toml at the worktree root or one project directory
+below it. Its JSON kind is cargo-target. It uses the same activity, ownership,
+mount, tracked-file and content checks as .NET output. This observation
+identifies existing conventional output rather than the effective destination
+of a past Cargo command.
+
+An explicitly configured absolute Cargo target can also be inspected. Set
+CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR in the inventory command's
+environment to a path inside a registered worker with a tracked, regular
+root Cargo.toml. The inventory labels that candidate with the setting name.
+Relative settings show unknown working directory. Targets outside the
+worktrees, protected paths, tracked contents, overlapping candidates and
+symlink or mount escapes are excluded. Each configured value describes the current inventory invocation.
+
+For a registered worker with a regular tracked root Cargo.toml, the inventory
+can also read a literal build.target-dir from the worktree's .cargo/config.toml.
+The older .cargo/config name wins if both exist, following Cargo's
+[configuration rules](https://doc.rust-lang.org/cargo/reference/config.html).
+A matching absolute environment override takes precedence for that worker.
+Local config inspection requires the standard TOML parser in Python 3.11 or
+newer. Unreadable, unstable, oversized and unsupported configurations appear
+as exclusions. The conventional target inventory remains available. The
+worktree-local declaration is a storage observation; inherited config files,
+includes and prior build environments are outside its scope.
+
+The configured JSON object also shows explicitly configured
+UNIO_DISK_MIN_FREE_BYTES and UNIO_DISK_WARN_FREE_BYTES values. Invalid
+thresholds appear as unknown. These are command environment observations
+and do not reserve disk space.
 
 ## What is excluded
 
@@ -33,7 +64,7 @@ credential or private artifact names, or VHD/VHDX files.
   with no process is reported as `running_orphan_uncertain`, never as inactive.
   A missing lock, missing result, unreadable record or unknown state is reported
   as `activity_unknown_*`.
-- **Cache names:** only exact lowercase `bin`/`obj` directory entries qualify.
+- **Cache names:** only exact lowercase `bin`, `obj` and `target` directory entries qualify.
   Case aliases such as `Bin`/`Obj` are refused as `case_mismatch`, including on
   Windows/WSL storage. Tracked-path checks use case-insensitive literal matching
   on every platform, regardless of `core.ignorecase`; conservative exclusions

@@ -241,17 +241,13 @@ def terminal_record(value):
     return status, error
 
 
-def parse_stream(raw):
-    """Strict bounded NDJSON verdict; returns (state, status, error_present).
-
-    state is "valid" only when every nonempty line is a distinct JSON object
-    and exactly one terminal result record is present.
-    """
+def parse_stream_detail(raw):
+    """Strict bounded NDJSON verdict; returns (state, status, error_text)."""
     terminals = []
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeError:
-        return "invalid_stream_encoding", None, False
+        return "invalid_stream_encoding", None, None
     for line in text.split("\n"):
         line = line.strip()
         if not line:
@@ -259,20 +255,93 @@ def parse_stream(raw):
         try:
             value = strict_json(line)
         except (ValueError, UnicodeError, RecursionError):
-            return "invalid_stream_record", None, False
+            return "invalid_stream_record", None, None
         try:
             classified = terminal_record(value)
         except Refusal as refusal:
-            return str(refusal), None, False
+            return str(refusal), None, None
         if classified is not None:
             terminals.append(classified)
     if not terminals:
-        return "missing_terminal_result", None, False
+        return "missing_terminal_result", None, None
     if len(terminals) != 1:
-        return "ambiguous_terminal_result", None, False
+        return "ambiguous_terminal_result", None, None
     status, error = terminals[0]
     normalized_status = status if status in ("SUCCESS", "ERROR") else None
-    return "valid", normalized_status, error is not None and error != ""
+    error_text = error if isinstance(error, str) and error != "" else None
+    return "valid", normalized_status, error_text
+
+
+def parse_stream(raw):
+    """Strict bounded NDJSON verdict; returns (state, status, error_present)."""
+    state, normalized_status, error_text = parse_stream_detail(raw)
+    return state, normalized_status, error_text is not None
+
+
+def read_bounded_optional(path, limit):
+    """Read bounded regular non-empty file bytes, or return None on absence/refusal."""
+    try:
+        return read_raw(path, limit)
+    except (Refusal, OSError):
+        return None
+
+
+def parse_agy_error(raw):
+    """Parse one strict AGY_ERROR JSON diagnostic from bounded stderr bytes."""
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeError:
+        return None
+    matches = [line for line in text.splitlines() if line.startswith("AGY_ERROR:")]
+    if len(matches) != 1:
+        return None
+    payload = matches[0][len("AGY_ERROR:"):]
+    try:
+        diag = strict_json(payload)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(diag, dict):
+        return None
+    status = diag.get("status")
+    error_code = diag.get("error_code")
+    code_kind = diag.get("code_kind")
+    retryable = diag.get("retryable")
+    error_id = diag.get("error_id")
+    short_error = diag.get("short_error")
+    if (
+        status != "RESOURCE_EXHAUSTED"
+        or type(error_code) is not int
+        or error_code != 429
+        or code_kind != "http"
+        or not isinstance(retryable, bool)
+        or not isinstance(error_id, str)
+        or not error_id
+        or not isinstance(short_error, str)
+        or not short_error
+    ):
+        return None
+    return diag
+
+
+def confirm_quota_stop(stdout_path, stderr_path):
+    """Confirm attempt-bound provider quota stop from bounded stdout and stderr."""
+    stdout_raw = read_bounded_optional(stdout_path, OUTPUT_BYTES)
+    stderr_raw = read_bounded_optional(stderr_path, META_BYTES)
+    if stdout_raw is None or stderr_raw is None:
+        return None
+    state, status, error_text = parse_stream_detail(stdout_raw)
+    if state != "valid" or status != "ERROR" or not error_text:
+        return None
+    diag = parse_agy_error(stderr_raw)
+    if diag is None:
+        return None
+    short_error = diag["short_error"]
+    if not short_error.endswith(error_text):
+        return None
+    prefix = short_error[:len(short_error) - len(error_text)]
+    if not prefix or diag["status"] not in prefix or str(diag["error_code"]) not in prefix:
+        return None
+    return "provider_limit"
 
 
 def contract_module():
@@ -426,6 +495,9 @@ def main():
             # Preserve the real native exit regardless of missing terminal data.
             record["outcome"] = "native_failed"
             exit_code = code
+            stop_reason = confirm_quota_stop(stdout_path, stderr_path)
+            if stop_reason is not None:
+                record["stop_reason"] = stop_reason
         else:
             state, status, error_present = parse_stream(read_raw(stdout_path, OUTPUT_BYTES))
             record["terminal_status"] = status

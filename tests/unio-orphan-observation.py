@@ -85,6 +85,8 @@ def unit(base):
     check('observing creates no lock file', not lock.exists())
     check('human form says Source exit Unknown', 'Source exit: Unknown' in ro.human_lines(o))
     owner()
+    check('output activity without a live provider is Unknown',
+          ro._output_activity(root, {'worker': worker, 'task': task, 'recorded_at': old()}) == 'output activity Unknown')
     o = see()
     check('dead recorded owner after grace is interrupted', o['state'] == 'completion_unknown' and o['interrupted'] is True and o['owner'] == 'absent')
     owner(boot_id='00000000-0000-4000-8000-000000000000')
@@ -520,6 +522,21 @@ if mode in('hang','commit-hang'):
         running = call('result', 'mock', name)
         live = json.loads(running.stdout)['runtime_observation']
         check(mode + ': genuinely live run stays running', live['state'] == 'running')
+        log = root / 'coord/reports' / (name + '.log')
+        log.write_text('harmless sample output\n')
+        status = '\n'.join(ro.status_lines(str(root)))
+        check(mode + ': fresh log activity is shown with the tail hint',
+              'last log update:' in status and 'quiet' not in status and 'tail: unio tail -f ' + name in status)
+        now = time.time()
+        recorded = now - 300
+        result_path = root / 'coord/results/mock' / (name + '.json')
+        result_doc = json.loads(result_path.read_text())
+        result_doc['updated_at'] = datetime.datetime.fromtimestamp(recorded, datetime.timezone.utc).isoformat()
+        result_path.write_text(json.dumps(result_doc))
+        log_time = now - 180
+        os.utime(log, (log_time, log_time))
+        status = '\n'.join(ro.status_lines(str(root)))
+        check(mode + ': old log activity is marked quiet', 'quiet' in status and 'tail: unio tail -f ' + name in status)
         for sid in (proc.pid, doc['provider_sid']):
             try:
                 os.killpg(sid, signal.SIGKILL)
@@ -544,6 +561,11 @@ if mode in('hang','commit-hang'):
         keep = digests(root)
         result = json.loads(call('result', 'mock', name).stdout)
         o = result['runtime_observation']
+        check(mode + ': canonical start result binds attempt_id and boot_id',
+              isinstance(result.get('attempt_id'), str) and len(result['attempt_id']) == 32
+              and result.get('boot_id') == ro.current_boot()
+              and o['recorded_attempt_id'] == result['attempt_id']
+              and o['recorded_boot_id'] == ro.current_boot())
         check(mode + ': result exposes completion_unknown', o['state'] == 'completion_unknown' and o['interrupted'] is True and o['source_exit'] is None)
         check(mode + ': raw recorded process is not relabelled', result['process']['state'] == 'running' and result['process']['exit_code'] is None)
         check(mode + ': never ready', result['ready_for_human_review'] is False)
@@ -629,9 +651,327 @@ if mode in('hang','commit-hang'):
         refused = exc
     check('VEC152 reproduced: moved tree after exit 124 has no current binding', refused is not None and refused.code == 2 and moved['process']['exit_code'] == 124 and moved['revision'] != moved['current_revision'])
 
+    # Issue #10: unio close-run end-to-end CLI regression (previous boot,
+    # live/same-boot/ambiguous refusal, replay, and inspection surfacing).
+    res_path = root / 'coord/results/mock/CRASHCOMMIT.json'
+    own_path = root / 'coord/reports/.owners/mock/CRASHCOMMIT.own'
+    retry_path = root / 'coord/retries/CRASHCOMMIT/state.json'
+    lock_path = root / 'coord/.locks/mock.lock'
+    doc_cc = json.loads(res_path.read_text())
+    aid = doc_cc['attempt_id']
+    prev_boot = '00000000-0000-4000-8000-000000000000'
+    # Same-boot refusal on untouched crashed attempt
+    keep_same = digests(root)
+    same_res = call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', 'same boot', code=2)
+    check('close-run CLI refuses same-boot crashed attempt',
+          'current boot' in same_res.stderr and digests(root) == keep_same)
+    # CLI usage refusals
+    check('close-run CLI refuses missing --reason',
+          call('close-run', 'mock', 'CRASHCOMMIT', aid, code=2).returncode == 2)
+    check('close-run CLI refuses duplicate --reason',
+          call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', 'a', '--reason', 'b', code=2).returncode == 2)
+    check('close-run CLI refuses empty reason',
+          call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', '   ', code=2).returncode == 2)
+    # Simulate reboot: both canonical start result and owner file carry previous boot_id
+    doc_cc['boot_id'] = prev_boot
+    res_path.write_text(json.dumps(doc_cc, indent=2) + '\n')
+    own_cc = json.loads(own_path.read_text())
+    own_cc['boot_id'] = prev_boot
+    own_path.write_text(json.dumps(own_cc))
+    own_path.chmod(0o600)
+    # Refusal while worker lock is held (live worker activity)
+    keep_prev = digests(root)
+    with lock_path.open('rb') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        held_res = call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', 'while locked', code=2)
+        check('close-run CLI refuses while worker lock is held',
+              'worker lock is held' in held_res.stderr and digests(root) == keep_prev)
+    # Admit deliberate close for the exact still-recorded previous-boot attempt
+    reason_text = 'host rebooted during CRASHCOMMIT'
+    ok_res = call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', reason_text, code=0)
+    audit_path = root / 'coord/closures/mock/CRASHCOMMIT' / (aid + '.json')
+    check('close-run CLI writes separate private atomic audit record',
+          audit_path.is_file() and not audit_path.is_symlink()
+          and (audit_path.stat().st_mode & 0o077) == 0
+          and 'Source exit: Unknown' in ok_res.stdout)
+    audit_bytes = audit_path.read_bytes()
+    audit_doc = json.loads(audit_bytes)
+    check('close-run audit preserves Source exit Unknown and binds result digest',
+          audit_doc['source_exit'] is None and audit_doc['recorded_boot_id'] == prev_boot
+          and audit_doc['closed_boot_id'] == ro.current_boot()
+          and audit_doc['attempt_id'] == aid and audit_doc['reason'] == reason_text
+          and audit_doc['recorded_result_sha256'] == hashlib.sha256(res_path.read_bytes()).hexdigest())
+    after_close = digests(root)
+    check('close-run preserves original results, receipts, locks, owners, ledger and retry counts',
+          all(after_close.get(k) == v for k, v in keep_prev.items())
+          and set(after_close) - set(keep_prev) == {'coord/closures/mock/CRASHCOMMIT/' + aid + '.json'}
+          and retry_path.read_bytes() is not None)
+    # Replay with different reason refuses and preserves original audit bytes
+    diff_res = call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', 'different reason', code=2)
+    check('close-run replay with different reason refuses without altering audit bytes',
+          'different reason' in diff_res.stderr and audit_path.read_bytes() == audit_bytes)
+    # Replay with identical reason succeeds and preserves original audit bytes
+    replay_res = call('close-run', 'mock', 'CRASHCOMMIT', aid, '--reason', reason_text, code=0)
+    check('close-run identical replay succeeds and preserves original audit bytes',
+          'Already closed' in replay_res.stdout and audit_path.read_bytes() == audit_bytes)
+    # Surface closure on every inspection path while keeping Source exit Unknown
+    closed_result = json.loads(call('result', 'mock', 'CRASHCOMMIT').stdout)
+    co = closed_result['runtime_observation']
+    check('result surfaces operator_closed with Source exit Unknown and non-ready',
+          co['state'] == 'operator_closed' and co['source_exit'] is None
+          and co['interrupted'] is True and co['blocks_readiness'] is True
+          and isinstance(co['closure'], dict) and co['closure']['reason'] == reason_text
+          and co['closure']['attempt_id'] == aid
+          and closed_result['process']['state'] == 'running'
+          and closed_result['process']['exit_code'] is None
+          and closed_result['ready_for_human_review'] is False)
+    closed_report = call('report', 'CRASHCOMMIT').stdout
+    check('report surfaces operator closure with Source exit Unknown and no fabricated .md',
+          'operator_closed' in closed_report and 'Source exit: Unknown' in closed_report
+          and reason_text in closed_report
+          and not (root / 'coord/reports/CRASHCOMMIT.md').exists())
+    closed_watch = json.loads(call('watch', '--once', '--json').stdout)
+    cw = next(x for x in closed_watch['results'] if x['task'] == 'CRASHCOMMIT')
+    check('watch JSON surfaces operator_closed while preserving completion_unknown activity',
+          cw['activity'] == 'completion_unknown'
+          and cw['runtime_observation']['state'] == 'operator_closed'
+          and cw['runtime_observation']['closure']['reason'] == reason_text
+          and cw['process']['exit_code'] is None)
+    closed_watch_txt = call('watch', '--once').stdout
+    check('watch text surfaces operator closure and Source exit Unknown',
+          'Operator-closed attempt ' + aid in closed_watch_txt and reason_text in closed_watch_txt)
+    closed_status = call('status').stdout
+    check('status surfaces Operator-closed section and removes CRASHCOMMIT from open orphans',
+          'Operator-closed (previous boot; Source exit Unknown): 1' in closed_status
+          and 'mock / CRASHCOMMIT (attempt ' + aid + ')' in closed_status
+          and 'mock / CRASHCOMMIT — inspect' not in closed_status)
+    closed_handoff = Path(call('handoff', 'mock', 'CRASHCOMMIT').stdout.strip().splitlines()[0])
+    htext = (closed_handoff / 'HANDOFF.md').read_text()
+    check('handoff surfaces operator_closed with Source exit Unknown and non-acceptance',
+          'Current observation: operator_closed; Source exit: Unknown.' in htext
+          and 'Operator closure: attempt ' + aid in htext
+          and reason_text in htext
+          and 'not a successful delivery or acceptance' in htext)
+    check('all inspections left original evidence and closure audit byte-identical',
+          all(digests(root).get(k) == v for k, v in after_close.items()))
+
+
+def close_run_unit(base):
+    """Focused unit regression: previous boot, live/ambiguous/unbound refusal, and replay."""
+    root = str(base / 'close_unit')
+    rp = Path(root)
+    worker, task = 'w', 'T1'
+    for part in ('coord/results/w', 'coord/.locks', 'coord/reports/.owners/w', 'coord/retries/T1'):
+        (rp / part).mkdir(parents=True)
+    result = rp / 'coord/results/w/T1.json'
+    own = rp / 'coord/reports/.owners/w/T1.own'
+    pub_own = rp / 'coord/reports/T1.own'
+    lock = rp / 'coord/.locks/w.lock'
+    retry_file = rp / 'coord/retries/T1/state.json'
+    rev = dict(candidate_commit='a' * 40, base_commit='b' * 40, task_sha256='c' * 64, worktree_sha256='d' * 64)
+    aid1 = '1' * 32
+    aid2 = '2' * 32
+    boot_prev = '11111111-1111-4111-8111-111111111111'
+    boot_other_prev = '22222222-2222-4222-8222-222222222222'
+    boot_cur = '33333333-3333-4333-8333-333333333333'
+    boot_third = '44444444-4444-4444-8444-444444444444'
+
+    fake_proc = rp / 'fake_proc'
+    (fake_proc / 'sys/kernel/random').mkdir(parents=True)
+    boot_file = fake_proc / 'sys/kernel/random/boot_id'
+
+    def set_boot(val):
+        if val is None:
+            boot_file.unlink(missing_ok=True)
+        else:
+            boot_file.write_text(val + '\n')
+
+    def write_result(state='running', code=None, attempt_id=aid1, boot_id=boot_prev, at=None, include_boot=True):
+        doc = dict(schema_version=1, worker=worker, task=task, updated_at=at if at is not None else old(),
+                   revision=rev, process=dict(state=state, exit_code=code, revision=rev))
+        if attempt_id is not None:
+            doc['attempt_id'] = attempt_id
+        if include_boot:
+            doc['boot_id'] = boot_id
+        result.write_text(json.dumps(doc))
+
+    def write_retry(attempt_id=aid1, pending=True, failed=False, failed_attempts=0, include_worker=True):
+        latest = {worker: dict(id=attempt_id, pending=pending, failed=failed)} if include_worker else {}
+        doc = dict(schema_version=1, task=task, failed_attempts=failed_attempts,
+                   retry_granted=False, latest=latest, updated_at=old())
+        retry_file.write_text(json.dumps(doc))
+
+    def write_own(path, boot_id=boot_prev, w=worker, t=task, pid=999999990, start=1, sid=999999990):
+        doc = dict(schema_version=1, boot_id=boot_id, worker=w, task=t,
+                   shell_pid=pid, shell_start=start, shell_sid=sid,
+                   provider_pid=None, provider_sid=None, provider_start=None)
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        path.write_text(json.dumps(doc))
+        path.chmod(0o600)
+
+    def expect_refused(label, *args):
+        refused = None
+        try:
+            ro.close_run(*args)
+        except ro.CloseRefused as exc:
+            refused = str(exc)
+        check('close_run refuses: ' + label, refused is not None)
+        return refused
+
+    old_proc_root = ro.PROC_ROOT
+    ro.PROC_ROOT = str(fake_proc)
+    try:
+        set_boot(boot_cur)
+        lock.write_bytes(b'')
+        write_retry()
+
+        # 1. Unbound evidence: owner file alone (keyed by task, not attempt) CANNOT prove boot binding.
+        write_result(include_boot=False)
+        write_own(own, boot_id=boot_prev)
+        keep = digests(rp)
+        expect_refused('missing boot_id in canonical start result even with previous-boot .own',
+                       root, worker, task, aid1, 'rebooted')
+        check('unbound refusal leaves all evidence untouched', digests(rp) == keep)
+
+        # 2. Unbound attempt_id / wrong attempt_id
+        write_result(attempt_id=None, boot_id=boot_prev)
+        expect_refused('missing attempt_id in result', root, worker, task, aid1, 'rebooted')
+        write_result(attempt_id=aid2, boot_id=boot_prev)
+        expect_refused('attempt_id mismatch against still-recorded attempt', root, worker, task, aid1, 'rebooted')
+
+        # 3. Same-boot refusal and unavailable current boot_id refusal
+        write_result(attempt_id=aid1, boot_id=boot_cur)
+        write_own(own, boot_id=boot_cur)
+        expect_refused('same current boot', root, worker, task, aid1, 'same boot')
+        set_boot(None)
+        write_result(attempt_id=aid1, boot_id=boot_prev)
+        expect_refused('unavailable current boot_id', root, worker, task, aid1, 'no boot')
+        set_boot(boot_cur)
+
+        # 4. Live worker lock refusal
+        write_result(attempt_id=aid1, boot_id=boot_prev)
+        write_own(own, boot_id=boot_prev)
+        with lock.open('rb') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            expect_refused('held worker lock', root, worker, task, aid1, 'busy lock')
+
+        # 5. Live / conflicting / unsafe owner evidence refusal
+        # Conflicting previous-boot .own
+        write_own(own, boot_id=boot_other_prev)
+        expect_refused('conflicting previous-boot per-worker .own', root, worker, task, aid1, 'conflict')
+        # Current-boot .own (even if pid absent) conflicts with previous-boot start result
+        write_own(own, boot_id=boot_cur)
+        expect_refused('current-boot per-worker .own', root, worker, task, aid1, 'cur boot own')
+        # Public .own from current boot while per-worker .own matches previous boot
+        write_own(own, boot_id=boot_prev)
+        dp = fake_proc / '250'
+        dp.mkdir(parents=True, exist_ok=True)
+        (dp / 'stat').write_text('250 (fake) S 1 1 250 ' + ' '.join(['0'] * 15) + ' 88\n')
+        write_own(pub_own, boot_id=boot_cur, pid=250, start=88, sid=250)
+        expect_refused('live public .own despite previous-boot per-worker .own',
+                       root, worker, task, aid1, 'live public own')
+        pub_own.unlink()
+        # Malformed / non-private .own
+        own.chmod(0o644)
+        expect_refused('non-private per-worker .own', root, worker, task, aid1, 'bad mode')
+        own.unlink()
+
+        # 6. Terminal receipt and terminal result refusals
+        att_dir = rp / 'coord/results/w/T1.attempts'
+        att_dir.mkdir()
+        rcpt = att_dir / (aid1 + '.json')
+        rcpt.write_text(json.dumps(dict(schema_version=1, worker=worker, task=task,
+                                        attempt_id=aid1, state='failed', exit_code=1, updated_at=old())))
+        expect_refused('immutable terminal receipt already exists', root, worker, task, aid1, 'has receipt')
+        rcpt.unlink()
+        att_dir.rmdir()
+        write_result(state='succeeded', code=0, attempt_id=aid1, boot_id=boot_prev)
+        expect_refused('terminal succeeded result', root, worker, task, aid1, 'succeeded')
+        write_result(state='not_run', code=None, attempt_id=aid1, boot_id=boot_prev)
+        expect_refused('not_run result', root, worker, task, aid1, 'not_run')
+        write_result(attempt_id=aid1, boot_id=boot_prev)
+
+        # 7. Retry state conflicts
+        write_retry(attempt_id=aid2, pending=True, failed=False)
+        expect_refused('retry state names a different attempt', root, worker, task, aid1, 'retry mismatch')
+        write_retry(attempt_id=aid1, pending=False, failed=False)
+        expect_refused('retry state indicates clean end', root, worker, task, aid1, 'retry clean end')
+        write_retry(include_worker=False)
+        expect_refused('retry state missing worker entry', root, worker, task, aid1, 'retry no worker')
+        write_retry(attempt_id=aid1, pending=True, failed=False, failed_attempts=1)
+
+        # 8. Unsafe paths and invalid arguments
+        lock.unlink()
+        lock.symlink_to(base / 'elsewhere')
+        expect_refused('symlinked worker lock', root, worker, task, aid1, 'symlink lock')
+        lock.unlink()
+        lock.write_bytes(b'')
+        expect_refused('malformed attempt id', root, worker, task, 'not-32-hex', 'bad id')
+        expect_refused('empty reason', root, worker, task, aid1, '   ')
+        expect_refused('control char in reason', root, worker, task, aid1, 'line1\nline2')
+        expect_refused('oversized reason', root, worker, task, aid1, 'x' * 1001)
+
+        # 9. Valid previous-boot close WITHOUT .own (crashed before owner_bind)
+        #    even when updated_at is fresh (fast reboot within grace window)
+        write_result(attempt_id=aid1, boot_id=boot_prev, at=old(1))
+        keep_before = digests(rp)
+        outcome = ro.close_run(root, worker, task, aid1, 'kernel panic during run')
+        audit = rp / 'coord/closures/w/T1' / (aid1 + '.json')
+        check('previous-boot close without .own succeeds and writes audit file',
+              outcome['status'] == 'closed' and audit.is_file()
+              and outcome['closure']['source_exit'] is None)
+        first_bytes = audit.read_bytes()
+        after = digests(rp)
+        check('unit close preserves result, retry counts and lock byte-identically',
+              all(after.get(k) == v for k, v in keep_before.items()))
+        obs = ro.observe(root, worker, task)
+        check('observe surfaces operator_closed immediately after reboot with Source exit Unknown',
+              obs['state'] == 'operator_closed' and obs['source_exit'] is None
+              and obs['interrupted'] is True and obs['blocks_readiness'] is True
+              and obs['closure']['reason'] == 'kernel panic during run')
+        check('human_lines surfaces Operator closure and Source exit Unknown',
+              any('Operator closure:' in line and 'kernel panic during run' in line for line in ro.human_lines(obs))
+              and 'Source exit: Unknown' in ro.human_lines(obs))
+        st_lines = ro.status_lines(root)
+        check('status_lines shows Operator-closed and 0 open Completion unknown',
+              any('Completion unknown (possibly interrupted; Source exit Unknown): 0' in l for l in st_lines)
+              and any('Operator-closed (previous boot; Source exit Unknown): 1' in l for l in st_lines))
+
+        # 10. Replay: different reason refuses; identical replay in same boot and third boot preserves bytes
+        expect_refused('replay with different reason', root, worker, task, aid1, 'changed reason')
+        check('different-reason replay keeps original audit bytes', audit.read_bytes() == first_bytes)
+        r1 = ro.close_run(root, worker, task, aid1, 'kernel panic during run')
+        check('identical replay in same boot succeeds and preserves original bytes',
+              r1['status'] == 'already_closed' and audit.read_bytes() == first_bytes)
+        set_boot(boot_third)
+        r2 = ro.close_run(root, worker, task, aid1, 'kernel panic during run')
+        check('identical replay in later boot succeeds and preserves original bytes',
+              r2['status'] == 'already_closed' and audit.read_bytes() == first_bytes)
+
+        # 11. Tampered canonical start result invalidates closure on inspection and replay
+        write_result(attempt_id=aid1, boot_id=boot_prev, at=old(50))
+        check('tampered result bytes after close make observe return unknown',
+              ro.observe(root, worker, task)['state'] == 'unknown')
+        expect_refused('replay refuses when result bytes diverged from audit digest',
+                       root, worker, task, aid1, 'kernel panic during run')
+
+        # 12. Newer attempt A2 supersedes A1: observe ignores A1 closure and close_run(A1) refuses
+        write_result(attempt_id=aid2, boot_id=boot_third, at=old(120))
+        write_retry(attempt_id=aid2, pending=True, failed=False, failed_attempts=2)
+        obs2 = ro.observe(root, worker, task)
+        check('newer attempt A2 is not falsely closed by historical A1 audit',
+              obs2['state'] == 'completion_unknown' and obs2['closure'] is None
+              and obs2['recorded_attempt_id'] == aid2)
+        expect_refused('closing superseded attempt A1 after A2 started',
+                       root, worker, task, aid1, 'kernel panic during run')
+    finally:
+        ro.PROC_ROOT = old_proc_root
+
 
 with tempfile.TemporaryDirectory(prefix='orphan-') as directory:
     base = Path(directory)
     unit(base)
+    close_run_unit(base)
     native(base)
 print('orphan observation: %d checks passed' % checks)

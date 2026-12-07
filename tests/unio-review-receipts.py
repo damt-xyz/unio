@@ -97,6 +97,27 @@ class ReviewReceipts(unittest.TestCase):
     def receipts(self):
         return sorted((self.coord/'reports').glob('evidence.review.*/receipt.json'))
 
+    def test_legacy_pass_requires_fresh_verify_before_review(self):
+        result_path=self.coord/'results/mock/evidence.json'
+        record=json.loads(result_path.read_text())
+        self.assertIs(record['validation'].pop('history_scope_checked',None),True)
+        result_path.write_text(json.dumps(record)+'\n')
+        original=result_path.read_bytes()
+        observed=self.unio('result','mock','evidence')
+        result=json.loads(observed.stdout)
+        self.assertEqual(result['validation']['state'],'passed')
+        self.assertEqual(result['validation_observation']['state'],'verification_required')
+        self.assertEqual(result_path.read_bytes(),original)
+        before_calls=self.calls()
+        refusal=self.unio('review','mock','evidence','revone',code=2)
+        self.assertIn('unio verify',refusal.stderr)
+        self.assertEqual(self.calls(),before_calls)
+        self.assertEqual(result_path.read_bytes(),original)
+        self.unio('verify','mock','evidence')
+        before_calls=self.calls()
+        self.unio('review','mock','evidence','revone')
+        self.assertNotEqual(self.calls(),before_calls)
+
     def test_approvals_expectations_duplicates_and_current_changes(self):
         self.assertEqual(self.summary(code=2)['decision'],'not_run')
         self.unio('review','mock','evidence','revone')

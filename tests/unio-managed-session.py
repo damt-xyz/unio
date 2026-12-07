@@ -69,6 +69,165 @@ for line in sys.stdin:
     emit({'id':msg['id'],'result':result})
 '''
 
+FAKE_VIBE_APP_SERVER = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1:] == [], f'unexpected args: {sys.argv[1:]}'
+receipt = Path(os.environ['FAKE_VIBE_RECEIPT'])
+with receipt.open('a') as f: f.write(json.dumps({'launch': os.getpid()})+'\n')
+started = False
+initialized = False
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    with receipt.open('a') as f: f.write(json.dumps(msg)+'\n')
+    assert msg.get('jsonrpc') == '2.0', msg
+    if 'method' not in msg:
+        # Response to a server-initiated request (e.g. callback/call).
+        continue
+    method = msg['method']
+    if method == 'initialized':
+        assert msg.get('params') == {}
+        initialized = True
+        continue
+    req_id = msg['id']
+    assert isinstance(req_id, str) and req_id
+    if method == 'initialize':
+        p = msg['params']
+        assert p['clientInfo']['entrypoint'] == 'programmatic'
+        assert p.get('capabilities') == {}
+        result = {'serverInfo': {'name': 'vibe-app-server', 'version': '3.1.5'}, 'processId': os.getpid(), 'platformCredentials': False}
+    elif method == 'session/start':
+        assert initialized
+        p = msg['params']
+        assert 'firstTurn' not in p
+        assert p.get('sessionOnly') is True
+        assert p.get('model') == os.environ.get('FAKE_VIBE_MODEL', 'mistral-large-4-0')
+        assert p.get('reasoningEffort') == os.environ.get('FAKE_VIBE_EFFORT', 'high')
+        ac = p.get('agentConfig', {})
+        assert ac.get('cwd') == str(Path.cwd())
+        assert 'autoApprove' not in ac and 'approvalPolicy' not in ac and 'trustWorkspace' not in ac
+        result = {
+            'lastEventId': 0,
+            'state': {
+                'format': 'vibe.public-session-state/v1',
+                'eventId': 0,
+                'session': {
+                    'id': 'private-vibe-session',
+                    'cwd': str(Path.cwd()),
+                    'model': None if os.environ.get('FAKE_VIBE_UNPINNED_START') else p['model'],
+                    'reasoningEffort': None if os.environ.get('FAKE_VIBE_UNPINNED_START') else p['reasoningEffort'],
+                    'status': {'type': 'idle'},
+                    'createdAt': 1,
+                    'updatedAt': 1,
+                },
+            },
+        }
+    elif method == 'providerAuth/read':
+        assert msg['params'] == {'sessionId': 'private-vibe-session'}
+        auth_mode = os.environ.get('FAKE_VIBE_AUTH', 'cli_oidc')
+        if auth_mode == 'unsupported':
+            emit({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': 'method_not_found', 'message': 'unsupported'}})
+            continue
+        auth = {
+            'modelDisplayName': 'Mistral Large 4',
+            'providerName': 'mistral',
+            'apiBase': 'https://api.mistral.ai/v1',
+            'authKind': 'api_key',
+            'apiKeyEnvVar': 'MISTRAL_API_KEY',
+            'envFilePath': '/private/.vibe/.env',
+            'sources': [{'kind': 'cli_oidc', 'state': 'in_use'}],
+        }
+        if auth_mode == 'api_key':
+            auth['sources'] = [{'kind': 'process_env', 'state': 'in_use'}]
+        elif auth_mode == 'unavailable':
+            auth['sources'] = [{'kind': 'cli_oidc', 'state': 'unavailable'}]
+        elif auth_mode == 'absent':
+            auth['sources'] = []
+        elif auth_mode == 'third_party':
+            auth['apiBase'] = 'https://proxy.example.invalid/v1'
+        result = {'auth': auth}
+    elif method == 'turn/start':
+        assert not started
+        started = True
+        p = msg['params']
+        assert set(p) == {'sessionId', 'message'}
+        assert p['sessionId'] == 'private-vibe-session'
+        assert 'NATIVE-TASK-SENTINEL' in p['message'][0]['text']
+        Path('task-output.txt').write_text('vibe useful edit\n')
+        emit({'jsonrpc': '2.0', 'id': req_id, 'result': {
+            'lastEventId': 1,
+            'turn': {'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'in_progress', 'startedAt': 1},
+        }})
+        if os.environ.get('FAKE_VIBE_CALLBACK'):
+            emit({'jsonrpc': '2.0', 'id': 1, 'method': 'callback/call', 'params': {
+                'callback': {'id': 'cb-1', 'callbackId': 'cb-1', 'sessionId': 'private-vibe-session',
+                             'type': 'callback', 'title': 'Approve tool',
+                             'detail': {'kind': 'approval'}, 'state': {'status': 'open'}}
+            }})
+        emit({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
+            'eventId': 2, 'sessionId': 'private-vibe-session', 'emittedAt': 2, 'turnId': 'vibe-turn-1',
+            'entry': {'id': 'msg-1', 'sessionId': 'private-vibe-session', 'type': 'message', 'role': 'assistant',
+                      'generationStatus': 'in_progress', 'content': [{'type': 'text', 'text': 'vibe '}]}
+        }})
+        emit({'jsonrpc': '2.0', 'method': 'history/entryUpdated', 'params': {
+            'eventId': 3, 'sessionId': 'private-vibe-session', 'emittedAt': 3, 'turnId': 'vibe-turn-1',
+            'entryId': 'msg-1', 'patch': [{'op': 'append', 'path': '/content/0/text', 'value': 'streamed output\n'}]
+        }})
+        mode = os.environ.get('FAKE_VIBE_MODE', 'hold')
+        if mode == 'exit': sys.exit(7)
+        if mode == 'silent_zero': sys.exit(0)
+        if mode == 'failed':
+            emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {
+                'eventId': 4, 'sessionId': 'private-vibe-session', 'emittedAt': 4,
+                'turn': {'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'failed',
+                         'error': {'code': 'backend_error', 'message': 'private backend error'}}
+            }})
+        elif mode == 'limit':
+            emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {
+                'eventId': 4, 'sessionId': 'private-vibe-session', 'emittedAt': 4,
+                'turn': {'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed',
+                         'stopReason': 'limit'}
+            }})
+        elif mode == 'success':
+            emit({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {
+                'eventId': 4, 'sessionId': 'private-vibe-session', 'emittedAt': 4,
+                'turn': {'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed'}
+            }})
+        continue
+    elif method == 'turn/steer':
+        p = msg['params']
+        assert set(p) == {'sessionId', 'expectedTurnId', 'message'}
+        assert p['sessionId'] == 'private-vibe-session'
+        assert p['expectedTurnId'] == 'vibe-turn-1'
+        assert len(p['message']) == 1 and p['message'][0]['type'] == 'text'
+        steer_mode = os.environ.get('FAKE_VIBE_STEER_MODE', 'accept')
+        if steer_mode == 'stale_turn':
+            emit({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': 'stale_turn', 'message': 'turn mismatch'}})
+            continue
+        if steer_mode == 'method_not_found':
+            emit({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': 'method_not_found', 'message': 'unsupported'}})
+            continue
+        if steer_mode == 'wrong_id':
+            emit({'jsonrpc': '2.0', 'id': 'uncorrelated-id', 'result': {'accepted': True, 'lastEventId': 9}})
+            continue
+        if steer_mode == 'bad_ack':
+            emit({'jsonrpc': '2.0', 'id': req_id, 'result': {'accepted': False, 'lastEventId': 9}})
+            continue
+        emit({'jsonrpc': '2.0', 'id': req_id, 'result': {'accepted': True, 'lastEventId': 9}})
+        # Echo user steer entry only: acceptance is distinct from an assistant reply.
+        emit({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
+            'eventId': 10, 'sessionId': 'private-vibe-session', 'emittedAt': 10, 'turnId': 'vibe-turn-1',
+            'entry': {'id': 'usr-' + req_id, 'sessionId': 'private-vibe-session', 'type': 'message', 'role': 'user',
+                      'source': 'turn_steer', 'generationStatus': 'completed',
+                      'content': [{'type': 'text', 'text': p['message'][0]['text']}]}
+        }})
+        continue
+    else:
+        raise AssertionError(method)
+    emit({'jsonrpc': '2.0', 'id': req_id, 'result': result})
+'''
+
 
 class SessionHarness:
     def __init__(self, directory):
@@ -78,32 +237,40 @@ class SessionHarness:
         self.repo = self.root / 'repo'
         self.repo.mkdir(parents=True)
         self.receipt = self.base / 'rpc.jsonl'
+        self.vibe_receipt = self.base / 'vibe-rpc.jsonl'
         fake = self.base / 'fake-bin'
         fake.mkdir()
         (fake / 'codex').write_text(FAKE_APP_SERVER)
         (fake / 'codex').chmod(0o755)
+        (fake / 'vibe-app-server').write_text(FAKE_VIBE_APP_SERVER)
+        (fake / 'vibe-app-server').chmod(0o755)
         self.env = dict(os.environ, UNIO_BIN_DIR=str(self.base/'bin'), UNIO_CONF_DIR=str(self.base/'conf'),
             UNIO_COMPLETION_DIR=str(self.base/'completion'), UNIO_AUTO_VERIFY='0', UNIO_AUTO_OFF='0',
             UNIO_AUTO_SYNC='0', UNIO_TIMEOUT='180', FAKE_RECEIPT=str(self.receipt),
+            FAKE_VIBE_RECEIPT=str(self.vibe_receipt),
             GIT_AUTHOR_NAME='mock', GIT_COMMITTER_NAME='mock', GIT_AUTHOR_EMAIL='mock@example.invalid',
             GIT_COMMITTER_EMAIL='mock@example.invalid', PATH=str(fake)+os.pathsep+os.environ['PATH'])
         for key in list(self.env):
             if key.startswith('UNIO_CODEX_'):
                 self.env.pop(key)
-        for key in ('OPENAI_API_KEY', 'CODEX_API_KEY'):
+        for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'MISTRAL_API_KEY'):
             self.env.pop(key, None)
         subprocess.run(['bash', str(SOURCE/'unio-install.sh')], env=self.env, check=True, capture_output=True)
         self.unio = str(self.base / 'bin/unio')
         (self.base/'conf/agents.conf').write_text(
-            'mock=python3 -I -S -B "$UNIO_CONF_DIR/lib/codex-worker.py" run --model test-sol --effort low\nlegacy=true\ncodex=true\n')
+            'mock=python3 -I -S -B "$UNIO_CONF_DIR/lib/codex-worker.py" run --model test-sol --effort low\n'
+            'vibemgd=python3 -I -S -B "$UNIO_CONF_DIR/lib/codex-worker.py" run --backend vibe --model mistral-large-4-0 --effort high\n'
+            'vibestock=true\nlegacy=true\ncodex=true\nvibe=true\n')
         for args in [('init','-q','-b','main'), ('config','user.name','mock'), ('config','user.email','mock@example.invalid')]:
             subprocess.run(['git', *args], cwd=self.repo, env=self.env, check=True, capture_output=True)
         (self.repo / 'seed').write_text('seed')
         for args in [('add', 'seed'), ('commit', '-qm', 'seed')]:
             subprocess.run(['git', *args], cwd=self.repo, env=self.env, check=True, capture_output=True)
-        self.call('init', self.worker, 'legacy')
+        self.call('init', self.worker, 'legacy', 'vibemgd', 'vibestock')
         self.call('account', self.worker, 'codex')
         self.call('account', 'legacy', 'codex')
+        self.call('account', 'vibemgd', 'vibe')
+        self.call('account', 'vibestock', 'vibe')
         self.call('tier', 'medium')
         self.call('lead', 'codex')
         self.manifest = self.root / ('coord/.locks/codex-worker-' + self.worker + '.json')
@@ -115,26 +282,28 @@ class SessionHarness:
         assert result.returncode == code, (args, result.returncode, result.stdout[-2500:], result.stderr[-2500:])
         return result
 
-    def start(self, mode='hold', extra=None, timeout='180'):
+    def start_worker(self, worker, mode='hold', extra=None, timeout='180', mode_env='FAKE_MODE', grant=False):
         self.task += 1
         name = 'TASK-' + str(self.task)
         (self.root / 'coord/tasks' / (name + '.md')).write_text(
             '# Task\nNATIVE-TASK-SENTINEL\n## Allowed scope\n- task-output.txt\n## Validate\n$ test -f task-output.txt\n')
-        self.call('lead-budget', 'grant', self.worker, self.worker, name, 'run')
-        self.process = subprocess.Popen([self.unio, 'run', self.worker, name], cwd=self.repo,
-            env=dict(self.env, FAKE_MODE=mode, UNIO_TIMEOUT=timeout, **(extra or {})),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if grant:
+            self.call('lead-budget', 'grant', worker, worker, name, 'run')
+        run_env = dict(self.env, UNIO_TIMEOUT=timeout, **(extra or {}))
+        run_env[mode_env] = mode
+        self.process = subprocess.Popen([self.unio, 'run', worker, name], cwd=self.repo,
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        manifest = self.root / ('coord/.locks/codex-worker-' + worker + '.json')
         if mode == 'hold':
             deadline = time.monotonic() + 12
-            while not self.manifest.exists() and time.monotonic() < deadline and self.process.poll() is None:
+            while not manifest.exists() and time.monotonic() < deadline and self.process.poll() is None:
                 time.sleep(.05)
-            assert self.manifest.exists(), self.process.communicate(timeout=5)
-            # Wait for socket to be ready
+            assert manifest.exists(), self.process.communicate(timeout=5)
             deadline = time.monotonic() + 5
             ready = False
             while time.monotonic() < deadline:
                 try:
-                    res = json.loads(self.call('session', 'status', self.worker, '--json').stdout)
+                    res = json.loads(self.call('session', 'status', worker, '--json').stdout)
                     if res.get('state') == 'active':
                         ready = True
                         break
@@ -144,21 +313,30 @@ class SessionHarness:
             assert ready, 'session status did not become active'
         return name
 
-    def finish(self, code=None):
+    def start(self, mode='hold', extra=None, timeout='180'):
+        return self.start_worker(self.worker, mode=mode, extra=extra, timeout=timeout, mode_env='FAKE_MODE', grant=True)
+
+    def finish(self, code=None, worker=None):
         out, err = self.process.communicate(timeout=25)
         if code is not None:
             assert self.process.returncode == code, (self.process.returncode, out[-3000:], err[-3000:])
-        assert not self.manifest.exists(), 'owned manifest left behind'
+        manifest = self.root / ('coord/.locks/codex-worker-' + (worker or self.worker) + '.json')
+        assert not manifest.exists(), 'owned manifest left behind'
         return out, err
 
-    def terminate(self):
+    def terminate(self, worker=None):
         self.process.send_signal(signal.SIGTERM)
-        self.finish(143)
+        self.finish(143, worker=worker)
 
     def messages(self):
         if not self.receipt.exists():
             return []
         return [json.loads(line) for line in self.receipt.read_text().splitlines()]
+
+    def vibe_messages(self):
+        if not self.vibe_receipt.exists():
+            return []
+        return [json.loads(line) for line in self.vibe_receipt.read_text().splitlines()]
 
 
 def regressions():
@@ -442,6 +620,211 @@ def regressions():
                 with patch.object(g['signal'], 'signal'): s.close()
             self.assertEqual(before, {p.name: p.read_bytes() for p in d.iterdir()})
 
+        def vibe_server(self):
+            s = Server(SimpleNamespace(backend='vibe', effort='high', model='mistral-large-4-0', binary='never-invoke'))
+            s.doc = {'worker': 'vibemgd', 'task': 'TASK-1', 'nonce': 'nonce'}
+            s.session_id, s.turn, s.thread = 'sess-vibe', 'vibe-turn-1', 'private-vibe-session'
+            s.manifest_inode, s.manifest = (1, 2), self.root / 'manifest'
+            s.output_fd = os.open(self.root / 'vibe-output', os.O_CREAT | os.O_WRONLY, 0o600)
+            self.addCleanup(os.close, s.output_fd)
+            return s
+
+        def test_vibe_provider_auth_gate(self):
+            validate = m['validate_vibe_provider_auth']
+            valid = {
+                'auth': {
+                    'modelDisplayName': 'Mistral Large 4',
+                    'providerName': 'mistral',
+                    'apiBase': 'https://api.mistral.ai/v1',
+                    'authKind': 'api_key',
+                    'apiKeyEnvVar': 'MISTRAL_API_KEY',
+                    'envFilePath': '/private/.vibe/.env',
+                    'sources': [{'kind': 'cli_oidc', 'state': 'in_use'}],
+                }
+            }
+            validate(valid)
+            for host in ('https://api.eu.mistral.ai/v1', 'https://api.us.mistral.ai/v1'):
+                doc = json.loads(json.dumps(valid))
+                doc['auth']['apiBase'] = host
+                validate(doc)
+            bad_cases = [
+                {},
+                {'auth': None},
+                dict(valid, auth=dict(valid['auth'], providerName='llamacpp')),
+                dict(valid, auth=dict(valid['auth'], apiBase='https://proxy.example.invalid/v1')),
+                dict(valid, auth=dict(valid['auth'], apiBase='http://api.mistral.ai/v1')),
+                dict(valid, auth=dict(valid['auth'], apiBase='https://api.mistral.ai:8443/v1')),
+                dict(valid, auth=dict(valid['auth'], apiBase=None)),
+                dict(valid, auth=dict(valid['auth'], authKind='none')),
+                dict(valid, auth=dict(valid['auth'], authKind='google_adc')),
+                dict(valid, auth=dict(valid['auth'], apiKeyEnvVar='OTHER_KEY')),
+                dict(valid, auth=dict(valid['auth'], sources=[])),
+                dict(valid, auth=dict(valid['auth'], sources=[{'kind': 'cli_oidc', 'state': 'unavailable'}])),
+                dict(valid, auth=dict(valid['auth'], sources=[{'kind': 'cli_oidc', 'state': 'available'}])),
+                dict(valid, auth=dict(valid['auth'], sources=[{'kind': 'process_env', 'state': 'in_use'}])),
+                dict(valid, auth=dict(valid['auth'], sources=[{'kind': 'vibe_home_env_file', 'state': 'in_use'}])),
+                dict(valid, auth=dict(valid['auth'], sources=[{'kind': 'os_keyring', 'state': 'in_use'}])),
+                dict(valid, auth=dict(valid['auth'], sources=[
+                    {'kind': 'cli_oidc', 'state': 'in_use'},
+                    {'kind': 'os_keyring', 'state': 'unavailable'},
+                ])),
+            ]
+            for payload in bad_cases:
+                with self.subTest(payload=payload), self.assertRaises(Refusal):
+                    validate(payload)
+
+        def test_vibe_steer_correlation_and_schema(self):
+            s = self.vibe_server()
+            sent = []
+            s.send = sent.append
+            replies = iter([
+                {'jsonrpc': '2.0', 'id': 'wrong-id', 'result': {'accepted': True, 'lastEventId': 1}},
+                {'jsonrpc': '2.0', 'id': 'unio-1', 'result': {'accepted': True, 'lastEventId': 2}},
+            ])
+            s.message = lambda deadline: next(replies)
+            res = self.steer(s, text='check tests', request_id='vibe-corr')
+            self.assertEqual(res['state'], 'accepted')
+            self.assertEqual(sent[0]['method'], 'turn/steer')
+            self.assertEqual(sent[0]['jsonrpc'], '2.0')
+            self.assertEqual(sent[0]['id'], 'unio-1')
+            self.assertEqual(sent[0]['params'], {
+                'sessionId': 'private-vibe-session',
+                'expectedTurnId': 'vibe-turn-1',
+                'message': [{'type': 'text', 'text': 'check tests'}],
+            })
+            # Reject explicit protocol error codes cleanly, keep internal_error and bad acks uncertain.
+            for code, expected in (('stale_turn', 'rejected'), ('not_steerable', 'rejected'),
+                                   ('method_not_found', 'rejected'), ('internal_error', 'uncertain')):
+                s2 = self.vibe_server()
+                s2.send = lambda data: None
+                s2.message = lambda deadline, c=code: {'jsonrpc': '2.0', 'id': 'unio-1', 'error': {'code': c, 'message': 'err'}}
+                self.assertEqual(self.steer(s2, request_id='req-' + code)['state'], expected)
+            for bad_result in ({'accepted': False}, {'accepted': 1}, {'lastEventId': 2}, {'accepted': True, 'lastEventId': -1}):
+                s3 = self.vibe_server()
+                s3.send = lambda data: None
+                s3.message = lambda deadline, r=bad_result: {'jsonrpc': '2.0', 'id': 'unio-1', 'result': r}
+                self.assertEqual(self.steer(s3, request_id='req-bad')['state'], 'uncertain')
+
+        def test_vibe_output_uses_bounded_text_cursor(self):
+            import hashlib
+            s = self.vibe_server()
+            s.thread = 'private-vibe-session'
+            events = []
+            s._emit_delta = lambda kind, delta: events.append((kind, delta))
+
+            s._vibe_event('history/entryAdded', {
+                'sessionId': 'private-vibe-session',
+                'entry': {
+                    'id': 'eff-1',
+                    'type': 'effect',
+                    'generationStatus': 'in_progress',
+                    'state': {'outputText': 'boot\n'},
+                },
+            })
+            s._vibe_event('history/entryUpdated', {
+                'sessionId': 'private-vibe-session',
+                'entryId': 'eff-1',
+                'patch': [
+                    {'op': 'append', 'path': '/state/outputText', 'value': 'ok\n'},
+                    {'op': 'replace', 'path': '/state/outputText', 'value': 'boot\nok\ndone\n'},
+                    {'op': 'replace', 'path': '/state/outputText', 'value': 'reset:'},
+                ],
+            })
+
+            self.assertEqual(events, [
+                ('command_output', 'boot\n'),
+                ('command_output', 'ok\n'),
+                ('command_output', 'done\n'),
+                ('command_output', ''),
+            ])
+
+            cursor = s.vibe_entries['eff-1']['output']
+            self.assertEqual(set(vars(cursor)), {'length', '_hash'})
+            self.assertEqual(cursor.length, len('reset:'))
+            self.assertEqual(cursor.hexdigest(), hashlib.sha256(b'reset:').hexdigest())
+
+            chunk = 'x' * (256 * 1024)
+            expected_hash = hashlib.sha256(b'reset:')
+            for _ in range(8):
+                events.clear()
+                s._vibe_event('history/entryUpdated', {
+                    'sessionId': 'private-vibe-session',
+                    'entryId': 'eff-1',
+                    'patch': [{'op': 'append', 'path': '/state/outputText', 'value': chunk}],
+                })
+                expected_hash.update(chunk.encode('utf-8'))
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0][0], 'command_output')
+                self.assertEqual(len(events[0][1]), len(chunk))
+                events.clear()
+
+            self.assertEqual(set(vars(cursor)), {'length', '_hash'})
+            self.assertEqual(cursor.length, len('reset:') + 8 * len(chunk))
+            self.assertEqual(cursor.hexdigest(), expected_hash.hexdigest())
+
+        def test_vibe_events_turn_states_and_callback_refusal(self):
+            for turn, expected in (
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed'}, 0),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed', 'stopReason': 'limit'}, 1),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed', 'stopReason': 'length'}, 1),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed', 'rejectReason': 'hook'}, 1),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'completed', 'skipReason': 'hook'}, 1),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'failed', 'error': {'code': 'backend_error', 'message': 'secret'}}, 1),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'interrupted'}, 130),
+                ({'id': 'vibe-turn-1', 'sessionId': 'private-vibe-session', 'status': 'in_progress'}, None),
+                ({'id': 'other-turn', 'sessionId': 'private-vibe-session', 'status': 'completed'}, None),
+                ({'id': 'vibe-turn-1', 'sessionId': 'other-session', 'status': 'completed'}, None),
+            ):
+                s = self.vibe_server()
+                s.event({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'sessionId': turn['sessionId'], 'turn': turn}})
+                self.assertEqual(s.done, expected, turn)
+            s = self.vibe_server()
+            sent = []
+            s.send = sent.append
+            s.event({'jsonrpc': '2.0', 'id': 7, 'method': 'callback/call', 'params': {'callback': {'callbackId': 'cb-7'}}})
+            self.assertEqual(sent, [{'jsonrpc': '2.0', 'id': 7, 'error': {'code': 'method_not_found', 'message': 'Noninteractive Source request unsupported'}}])
+            # User steer echoes must never be emitted as assistant replies; assistant and effect deltas do emit.
+            records = []
+            s.record_output = lambda kind, data: records.append((kind, data))
+            with patch('sys.stdout', io.StringIO()):
+                s.event({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
+                    'sessionId': 'private-vibe-session',
+                    'entry': {'id': 'u1', 'type': 'message', 'role': 'user', 'source': 'turn_steer',
+                              'content': [{'type': 'text', 'text': 'steer echo'}]}
+                }})
+                s.event({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
+                    'sessionId': 'private-vibe-session',
+                    'entry': {'id': 'a1', 'type': 'message', 'role': 'assistant', 'generationStatus': 'in_progress',
+                              'content': [{'type': 'text', 'text': 'hello '}]}
+                }})
+                s.event({'jsonrpc': '2.0', 'method': 'history/entryUpdated', 'params': {
+                    'sessionId': 'private-vibe-session', 'entryId': 'a1',
+                    'patch': [{'op': 'append', 'path': '/content/0/text', 'value': 'world'}]
+                }})
+                s.event({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
+                    'sessionId': 'private-vibe-session',
+                    'entry': {'id': 'e1', 'type': 'effect', 'generationStatus': 'in_progress',
+                              'state': {'status': 'running', 'outputText': 'cmd1\n'}}
+                }})
+                s.event({'jsonrpc': '2.0', 'method': 'history/entryUpdated', 'params': {
+                    'sessionId': 'private-vibe-session', 'entryId': 'e1',
+                    'patch': [{'op': 'append', 'path': '/state/outputText', 'value': 'cmd2\n'}]
+                }})
+            self.assertEqual(records, [
+                ('agent_message', {'delta': 'hello '}),
+                ('agent_message', {'delta': 'world'}),
+                ('command_output', {'delta': 'cmd1\n'}),
+                ('command_output', {'delta': 'cmd2\n'}),
+            ])
+
+        def test_vibe_cli_flag_guardrails(self):
+            for flag in (['--sandbox', 'workspace-write'], ['--approval-policy', 'never']):
+                proc = subprocess.run(
+                    ['python3', '-I', '-S', '-B', str(helper), 'run', '--backend', 'vibe',
+                     '--model', 'mistral-large-4-0', '--effort', 'high', *flag],
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(proc.returncode, 2)
+
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundaries))
     if not result.wasSuccessful():
         raise AssertionError('managed boundary regressions failed')
@@ -495,6 +878,10 @@ def main():
 
             # Before launch: sending to mock refuses
             h.call('session', 'send', 'mock', '--file', str(dummy_file), '--request-id', 'req1', '--json', code=2)
+            unsupported = h.call('steer', 'legacy', 'no-live-session', '--now',
+                                 '--file', str(dummy_file), '--request-id', 'req-now',
+                                 '--json', code=2)
+            assert json.loads(unsupported.stdout)['state'] == 'unsupported'
             assert len(h.messages()) == 0, 'pre-checks emitted provider calls'
             print('ok unsupported routes, invalid bounds, unsafe files refuse before launch', flush=True)
 
@@ -530,12 +917,22 @@ def main():
             assert len([m for m in h.messages() if 'launch' in m]) == 1
             print('ok duplicate native startup preserves existing archive bytes', flush=True)
 
-            # Send valid steering text
+            # A stale explicit session ID refuses before sending an RPC
             steer_file = h.base / 'steer1.txt'
             steer_file.write_text('focus on test validation first\n')
             steer_file.chmod(0o600)
-            send_res = json.loads(h.call('session', 'send', 'mock', '--file', str(steer_file),
-                                         '--request-id', 'steer-01', '--json').stdout)
+            stale_res = h.call('steer', 'mock', 'stale-session-id', '--file', str(steer_file),
+                               '--request-id', 'steer-stale', '--now', '--json', code=2)
+            assert stale_res.returncode == 2
+            assert json.loads(stale_res.stdout)['state'] == 'stale'
+            assert not [m for m in h.messages() if m.get('method') == 'turn/steer']
+
+            h.call('session', 'send', 'mock', '--now', '--file', str(steer_file), '--request-id', 'steer-no-id', code=2)
+            assert not any(m.get('method') == 'turn/steer' for m in h.messages())
+
+            # Send valid steering text using the common steer command
+            send_res = json.loads(h.call('steer', 'mock', session_id, '--file', str(steer_file),
+                                         '--request-id', 'steer-01', '--now', '--json').stdout)
             assert send_res['state'] == 'accepted'
             assert send_res['session_id'] == session_id
             assert send_res['request_id'] == 'steer-01'
@@ -681,6 +1078,165 @@ def main():
                 assert len([m for m in h.messages() if m.get('method') == 'turn/steer']) == before + 1
                 h.terminate()
             print('ok native timeout and mismatched acknowledgement stay uncertain without replay', flush=True)
+
+            # 6. Opt-in managed Vibe live route through the common unio steer command
+            # Stock headless Vibe route stays untouched and reports unsupported without launching app-server.
+            stock_steer = json.loads(h.call('steer', 'vibestock', 'no-live-session', '--now',
+                                            '--file', str(dummy_file), '--request-id', 'vibe-stock',
+                                            '--json', code=2).stdout)
+            assert stock_steer['state'] == 'unsupported'
+            assert len(h.vibe_messages()) == 0
+
+            # Owner hold blocks managed Vibe admission before launching vibe-app-server.
+            h.call('off', 'vibemgd')
+            h.start_worker('vibemgd', mode='success', mode_env='FAKE_VIBE_MODE')
+            h.finish(code=None, worker='vibemgd')
+            assert h.process.returncode != 0
+            assert len(h.vibe_messages()) == 0
+            h.call('on', 'vibemgd')
+
+            # API-key environment refuses before spawning vibe-app-server and never logs the secret.
+            h.start_worker('vibemgd', mode='success', mode_env='FAKE_VIBE_MODE',
+                           extra={'MISTRAL_API_KEY': 'vibe-secret-never-log'})
+            out, err = h.finish(2, worker='vibemgd')
+            assert 'vibe-secret-never-log' not in out and 'vibe-secret-never-log' not in err
+            assert len(h.vibe_messages()) == 0
+
+            # providerAuth/read refusals happen before turn/start (zero inference).
+            for auth_mode in ('api_key', 'unavailable', 'absent', 'third_party', 'unsupported'):
+                before_vibe = len(h.vibe_messages())
+                h.start_worker('vibemgd', mode='success', mode_env='FAKE_VIBE_MODE',
+                               extra={'FAKE_VIBE_AUTH': auth_mode})
+                h.finish(2, worker='vibemgd')
+                new_msgs = h.vibe_messages()[before_vibe:]
+                assert any(m.get('method') == 'providerAuth/read' for m in new_msgs), auth_mode
+                assert not any(m.get('method') == 'turn/start' for m in new_msgs), auth_mode
+            print('ok Vibe auth gate refuses key, absent, unavailable, third-party and unsupported auth before inference', flush=True)
+
+            # Live managed Vibe run: route/capabilities, privacy, callback refusal, unsupported effort, and steer --now.
+            before_vibe = len(h.vibe_messages())
+            vibe_task = h.start_worker('vibemgd', mode='hold', mode_env='FAKE_VIBE_MODE',
+                                       extra={'FAKE_VIBE_CALLBACK': '1', 'FAKE_VIBE_UNPINNED_START': '1'})
+            vstatus_raw = h.call('session', 'status', 'vibemgd', '--json').stdout
+            vstatus = json.loads(vstatus_raw)
+            assert vstatus['state'] == 'active' and vstatus['exit_code'] is None
+            assert vstatus['worker'] == 'vibemgd' and vstatus['task'] == vibe_task
+            assert vstatus['route'] == 'vibe-app-server' and vstatus['effective'] == 'Unknown'
+            assert vstatus['capabilities'] == ['status', 'output', 'steer_now']
+            assert vstatus['model'] == 'mistral-large-4-0' and vstatus['requested'] == 'high'
+            assert vstatus['configured'] is None
+            for private_val in ('private-vibe-session', 'vibe-turn-1', '/private/.vibe/.env', 'api.mistral.ai'):
+                assert private_val not in vstatus_raw
+            vsid = vstatus['session_id']
+
+            # Unsupported worker-effort control on Vibe reports actual route with empty supported list and zero RPCs.
+            before_effort = len(h.vibe_messages())
+            eff_q = json.loads(h.call('worker-effort', 'vibemgd', '--json', code=2).stdout)
+            assert eff_q['route'] == 'vibe-app-server' and eff_q['supported'] == [] and eff_q['state'] == 'unsupported'
+            eff_set = json.loads(h.call('worker-effort', 'vibemgd', 'low', '--json', code=2).stdout)
+            assert eff_set['route'] == 'vibe-app-server' and eff_set['supported'] == [] and eff_set['state'] == 'rejected'
+            assert len(h.vibe_messages()) == before_effort
+
+            # Stale session ID refuses without sending turn/steer.
+            vibe_steer_file = h.base / 'vibe-steer.txt'
+            vibe_steer_file.write_text('check vibe wire contract first\n')
+            vibe_steer_file.chmod(0o600)
+            vstale = json.loads(h.call('steer', 'vibemgd', 'stale-vibe-session', '--now',
+                                       '--file', str(vibe_steer_file), '--request-id', 'vibe-stale',
+                                       '--json', code=2).stdout)
+            assert vstale['state'] == 'stale'
+            assert not any(m.get('method') == 'turn/steer' for m in h.vibe_messages()[before_vibe:])
+
+            # Steer via common entry point with --now.
+            vsend_raw = h.call('steer', 'vibemgd', vsid, '--now',
+                               '--file', str(vibe_steer_file), '--request-id', 'vibe-steer-01', '--json').stdout
+            vsend = json.loads(vsend_raw)
+            assert vsend == {'session_id': vsid, 'worker': 'vibemgd', 'task': vibe_task,
+                             'request_id': 'vibe-steer-01', 'state': 'accepted'}
+            for private_val in ('private-vibe-session', 'vibe-turn-1'):
+                assert private_val not in vsend_raw
+
+            vsteer_msgs = [m for m in h.vibe_messages()[before_vibe:] if m.get('method') == 'turn/steer']
+            assert len(vsteer_msgs) == 1
+            assert vsteer_msgs[0]['jsonrpc'] == '2.0'
+            assert vsteer_msgs[0]['params'] == {
+                'sessionId': 'private-vibe-session',
+                'expectedTurnId': 'vibe-turn-1',
+                'message': [{'type': 'text', 'text': 'check vibe wire contract first\n'}],
+            }
+
+            # Verify acceptance did not fabricate an assistant reply; only the initial streamed assistant output appears.
+            vout = json.loads(h.call('session', 'output', 'vibemgd', '--json').stdout)
+            agent_text = ''.join(r['data']['delta'] for r in vout['records'] if r['kind'] == 'agent_message')
+            assert agent_text == 'vibe streamed output\n'
+            assert any(r['kind'] == 'steer' and r['data'].get('state') == 'accepted' for r in vout['records'])
+
+            # Idempotent repeat and conflicting content for the same request ID.
+            vrepeat = json.loads(h.call('steer', 'vibemgd', vsid, '--now',
+                                        '--file', str(vibe_steer_file), '--request-id', 'vibe-steer-01', '--json').stdout)
+            assert vrepeat['state'] == 'accepted'
+            assert len([m for m in h.vibe_messages()[before_vibe:] if m.get('method') == 'turn/steer']) == 1
+
+            vconflict = json.loads(h.call('steer', 'vibemgd', vsid, '--now',
+                                          '--file', str(changed_file), '--request-id', 'vibe-steer-01',
+                                          '--json', code=2).stdout)
+            assert vconflict['state'] == 'rejected'
+            assert len([m for m in h.vibe_messages()[before_vibe:] if m.get('method') == 'turn/steer']) == 1
+
+            # Verify startup callback/call was refused with JSON-RPC 2.0 ProtocolError, never approved.
+            cb_replies = [m for m in h.vibe_messages()[before_vibe:] if m.get('id') == 1 and 'error' in m]
+            assert cb_replies and cb_replies[0]['error']['code'] == 'method_not_found'
+
+            # Full 8 KiB UTF-8 steer text delivered unchanged on Vibe.
+            vibe_steer_file.write_text('é' * 4096)
+            vwide = json.loads(h.call('steer', 'vibemgd', vsid, '--now',
+                                      '--file', str(vibe_steer_file), '--request-id', 'vibe-utf8-8k', '--json').stdout)
+            assert vwide['state'] == 'accepted'
+            last_vsteer = [m for m in h.vibe_messages()[before_vibe:] if m.get('method') == 'turn/steer'][-1]
+            assert last_vsteer['params']['message'][0]['text'] == 'é' * 4096
+
+            h.terminate(worker='vibemgd')
+            vhist = json.loads(h.call('session', 'status', 'vibemgd', '--json').stdout)
+            assert vhist['state'] == 'interrupted' and vhist['exit_code'] == 143 and vhist['route'] == 'vibe-app-server'
+            before_late = len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer'])
+            h.call('steer', 'vibemgd', vsid, '--now', '--file', str(vibe_steer_file),
+                   '--request-id', 'vibe-late', '--json', code=2)
+            assert len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer']) == before_late
+            print('ok managed Vibe live steer, capabilities, privacy, callback refusal and idempotency', flush=True)
+
+            # Vibe observed exits: clean completion, limit stopReason, failed turn, crash exit, premature silent zero.
+            for mode, code, expected_state in (
+                ('success', 0, 'completed'),
+                ('limit', 1, 'failed'),
+                ('failed', 1, 'failed'),
+                ('exit', 7, 'failed'),
+                ('silent_zero', 1, 'failed'),
+            ):
+                h.start_worker('vibemgd', mode=mode, mode_env='FAKE_VIBE_MODE')
+                h.finish(code, worker='vibemgd')
+                st = json.loads(h.call('session', 'status', 'vibemgd', '--json').stdout)
+                assert st['state'] == expected_state and st['exit_code'] == code and st['route'] == 'vibe-app-server', (mode, st)
+            print('ok Vibe observed exits and indeterminate exit preserved', flush=True)
+
+            # Vibe wrong-turn, unsupported method, uncorrelated RPC ID and non-accepted ack handling without replay.
+            for steer_mode, expected_state in (
+                ('stale_turn', 'rejected'),
+                ('method_not_found', 'rejected'),
+                ('wrong_id', 'uncertain'),
+                ('bad_ack', 'uncertain'),
+            ):
+                h.start_worker('vibemgd', mode='hold', mode_env='FAKE_VIBE_MODE',
+                               extra={'FAKE_VIBE_STEER_MODE': steer_mode})
+                vsid = json.loads(h.call('session', 'status', 'vibemgd', '--json').stdout)['session_id']
+                before = len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer'])
+                for _ in range(2):
+                    res = json.loads(h.call('steer', 'vibemgd', vsid, '--now',
+                                            '--file', str(reject_file), '--request-id', 'vibe-' + steer_mode,
+                                            '--json', code=2).stdout)
+                    assert res['state'] == expected_state, (steer_mode, res)
+                assert len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer']) == before + 1
+                h.terminate(worker='vibemgd')
+            print('ok Vibe wrong-turn, unsupported method, uncorrelated ID and bad ack handled without replay', flush=True)
 
 
         finally:
