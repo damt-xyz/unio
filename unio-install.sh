@@ -23089,6 +23089,32 @@ class Server:
             except OSError:
                 pass  # Client disappearance cannot cancel the assigned provider turn.
 
+    def publish_manifest(self):
+        payload = json.dumps(self.doc).encode()
+        # Refuse overbound serialized metadata before creating anything, so
+        # the private BOUND is honored without leaving an oversized artifact.
+        if len(payload) > BOUND:
+            raise Refusal('metadata bound exceeded')
+        # Pin the exclusively created manifest with an open descriptor from
+        # creation until shutdown. The descriptor is a lifetime identity: the
+        # owned file is this creation file, so an unlinked original can never
+        # be recycled into a later false ownership match while the adapter
+        # still uses its identity. This is not atomicity against concurrent
+        # path swaps; every endpoint reader revalidates the path itself.
+        self.manifest_fd = os.open(self.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(self.manifest_fd, view):]
+        st = os.fstat(self.manifest_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refusal('unsafe manifest')
+        self.manifest_inode = (st.st_dev, st.st_ino)
+        # Startup validation contract, before the provider launch: the
+        # endpoint path must resolve through read_private's bounded private
+        # metadata checks to this same pinned creation file.
+        if read_private(self.manifest)[1] != self.manifest_inode:
+            raise Refusal('replaced manifest')
+
     def run(self):
         env = os.environ
         root, worker, task, slot, holder = [env.get('UNIO_CODEX_' + k) for k in ('PROJECT', 'WORKER', 'TASK', 'SLOT', 'HOLDER')]
@@ -23137,19 +23163,7 @@ class Server:
         self.listener.listen(4)
         self.doc['socket'] = str(socket_path)
         self.manifest = endpoint(root, worker)
-        # Pin the exclusively created manifest with an open descriptor from
-        # creation until shutdown: an unlinked original can then never be
-        # recycled into a later false ownership match while the adapter still
-        # uses its identity.
-        self.manifest_fd = os.open(self.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        payload = json.dumps(self.doc).encode()
-        view = memoryview(payload)
-        while view:
-            view = view[os.write(self.manifest_fd, view):]
-        st = os.fstat(self.manifest_fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise Refusal('unsafe manifest')
-        self.manifest_inode = (st.st_dev, st.st_ino)
+        self.publish_manifest()
         self.sessions_directory = sessions_dir(root)
         self.output_file = self.sessions_directory / f"{self.session_id}.output.jsonl"
         self.output_fd = os.open(self.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

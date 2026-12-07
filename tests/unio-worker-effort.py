@@ -105,11 +105,51 @@ def isolated_native_home_checks(h):
     print('ok isolated native homes: empty/unset default, project precedence and malformed agents.conf Unknown', flush=True)
 
 
+def startup_manifest_checks(h):
+    """Startup manifest contract: payload bound before creation; pinned revalidation."""
+    check = r'''
+import os, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+backend = runpy.run_path(sys.argv[1])
+server = backend['Server'](SimpleNamespace(effort='low'))
+if not hasattr(server, 'publish_manifest'):
+    raise AssertionError('startup manifest publication is not separately bounded')
+base = Path(sys.argv[2]) / 'startup-manifest'
+base.mkdir(mode=0o700)
+server.manifest = base / 'codex-worker-bound.json'
+# Overbound serialized metadata is refused before the file is created.
+server.doc = {'worker': 'bound', 'pad': 'x' * (backend['BOUND'] + 1)}
+try:
+    server.publish_manifest()
+    raise AssertionError('overbound startup payload accepted')
+except backend['Refusal'] as error:
+    assert str(error) == 'metadata bound exceeded', error
+assert server.manifest_fd is None, 'pinned descriptor kept for refused payload'
+assert not server.manifest.exists(), 'oversized manifest artifact left behind'
+# A genuine payload is created, pinned and revalidated through read_private
+# before the provider would launch; ordinary cleanup then removes its name.
+server.doc = {'worker': 'bound', 'task': 'boundtask', 'nonce': 'n' * 32}
+server.publish_manifest()
+pinned = os.fstat(server.manifest_fd)
+doc, inode = backend['read_private'](server.manifest)
+assert inode == (pinned.st_dev, pinned.st_ino), 'endpoint does not resolve to the pinned creation file'
+assert doc == server.doc
+server.close()
+assert server.manifest_fd is None and not server.manifest.exists(), 'genuine pinned manifest cleanup failed'
+'''
+    result = subprocess.run(['python3', '-I', '-S', '-B', '-c', check, str(h.helper), str(h.base)],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    print('ok startup manifest: overbound payload refused before creation; pinned file revalidated then cleaned', flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='unio-effort-') as directory:
         h=smoke.Harness(directory)
         audit_validator_checks(h.base)
         isolated_native_home_checks(h)
+        startup_manifest_checks(h)
         socket_fd=None
         try:
             result=json.loads(h.call('worker-effort','legacy','--json',code=2).stdout)
@@ -307,13 +347,28 @@ def main():
             h.manifest.unlink();h.manifest.symlink_to(saved)
             assert h.effort(code=2)['state']=='stale-or-invalid'
             h.manifest.unlink()
-            # The backend pins the unlinked original with an open descriptor, so
-            # this identical-JSON replacement can never recycle the original's
-            # inode (the unpinned backend observed exactly that recycling on ext4).
+            # Direct pin invariant, independent of inode allocation luck: the
+            # backend PID recorded in the synthetic manifest must hold exactly
+            # one open descriptor for the now nameless genuine file. The
+            # unpinned published backend held none after this unlink, so this
+            # check fails it deterministically. /proc fd entries are symlinks
+            # that can vanish mid-scan; stat tolerates a racing close.
+            def pinned_manifest_fds():
+                pinned=[]
+                for entry in Path('/proc',str(doc['pid']),'fd').iterdir():
+                    try: st=entry.stat()
+                    except OSError: continue
+                    if (st.st_dev,st.st_ino)==(genuine.st_dev,genuine.st_ino): pinned.append(entry)
+                return pinned
+            assert len(pinned_manifest_fds())==1,'genuine manifest not pinned by backend PID'
+            # The pinned creation file keeps its inode allocated, so this
+            # identical-JSON replacement can never recycle it (the unpinned
+            # backend observed exactly that recycling on ext4).
             saved.write_bytes(original);saved.chmod(0o600)
             assert saved.stat().st_ino != genuine.st_ino
             saved.rename(h.manifest)
             assert h.effort('high',code=2)['state']=='rejected'
+            assert len(pinned_manifest_fds())==1,'pin lost while a replacement holds the path'
             # The pinned original keeps no name; only the replacement remains at
             # the endpoint and the backend must preserve it across shutdown.
             h.process.terminate();h.process.communicate(timeout=20)
