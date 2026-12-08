@@ -604,6 +604,23 @@ def regressions():
                 with self.subTest(action=action), self.assertRaises(Refusal):
                     m['session_client'](self.args(action))
 
+        def test_checkin_marker_must_lead_a_new_output_line(self):
+            status = m['checkin_status_text']
+            marker = 'ci-abc123def456'
+            # An echoed question quotes the marker mid-line: never a reply.
+            echo = 'beginning with the token ' + marker + ' so the reply can be matched.\n'
+            self.assertIsNone(status(echo, marker))
+            self.assertIsNone(status(echo + marker, marker))
+            # The marker leads its own output line, with optional leading whitespace.
+            reply = marker + ' still on the assigned turn\n'
+            self.assertEqual(status(reply, marker), reply)
+            self.assertEqual(status('intro\n  ' + reply, marker), reply)
+            # A marker split across deltas or without substantive status is not yet a reply.
+            self.assertIsNone(status('line\n' + marker, marker))
+            self.assertIsNone(status('line\n' + marker + ' -\n', marker))
+            self.assertIsNone(status('line\n' + marker[:-2] + ' still working\n', marker))
+            self.assertIsNone(status('text', None))
+
         def test_binding_replacement_between_archive_and_control_reads(self):
             _, meta = self.archive('active')
             path = self.root / 'input'
@@ -1072,15 +1089,16 @@ def main():
             ci_kinds = [r['kind'] for r in ci['activity']['records']]
             assert 'agent_message' in ci_kinds and 'steer' in ci_kinds and 'lifecycle' in ci_kinds
             # The built-in status question is used when no file is given, and
-            # only its unique per-request marker correlates the reply.
+            # only its unique per-request marker correlates the reply. The
+            # echoed question quotes the marker mid-line, so the question
+            # itself stays unconfirmed activity, never a claimed reply.
             ci_default = json.loads(h.call('check-in', 'mock', '--wait', '1', '--json').stdout)
             assert ci_default['checkin']['state'] == 'accepted'
             assert ci_default['checkin']['request_id'].startswith('ci-')
             default_text = [m for m in h.messages() if m.get('method') == 'turn/steer'][-1]['params']['input'][0]['text']
             assert 'one short line' in default_text and 'Do not start new work' in default_text
-            assert ci_default['reply']['state'] == 'observed'
-            assert ci_default['reply']['text'].startswith('ci-')
-            assert 'so the reply can be matched' in ci_default['reply']['text']
+            assert ci_default['reply']['state'] == 'unknown' and 'text' not in ci_default['reply']
+            assert 'so the reply can be matched' in ci_default['reply']['activity']['text']
             # Text mode keeps acknowledgement, unconfirmed activity and a copyable follow command distinguishable.
             ci_text = h.call('check-in', 'mock', '--file', str(ci_file),
                              '--request-id', 'ci-02', '--wait', '5').stdout
@@ -1126,6 +1144,20 @@ def main():
             stop_file.unlink()
             print('ok historical inspection survives completion and works under STOP; late input refuses', flush=True)
 
+            # 3a. A corrupt binding keeps the JSON and text states the same:
+            # uncertain/stale-or-invalid is never relabelled unsupported.
+            latest_binding = h.root / 'coord/sessions/latest-mock.json'
+            original_binding = latest_binding.read_text()
+            latest_binding.write_text('{}')
+            corrupt_json = json.loads(h.call('check-in', 'mock', '--wait', '1', '--json', code=2).stdout)
+            assert corrupt_json['state'] == 'stale-or-invalid'
+            corrupt_text = h.call('check-in', 'mock', '--wait', '1', code=2).stdout
+            assert 'state=stale-or-invalid' in corrupt_text
+            assert 'state=unsupported' not in corrupt_text
+            assert 'no readable managed session binding' in corrupt_text
+            latest_binding.write_text(original_binding)
+            print('ok a corrupt binding reports its actual state in JSON and text views', flush=True)
+
             # 3b. Demonstrated negative condition: a custom file saying
             # "continue" is not answered by unrelated assistant output that
             # merely contains those bytes; no substring or echo claims a reply.
@@ -1165,6 +1197,22 @@ def main():
             assert marker_only['reply']['activity']['text'] == mark_marker
             h.terminate()
             print('ok streamed check-in waits for status after the marker; marker alone stays Unknown', flush=True)
+
+            # 3d. An echoed question embeds the marker mid-line, so it is never
+            # itself a reply; only the later marker-led status line is observed.
+            echo_marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:ci-echo').hexdigest()[:12]
+            question = ('Operator live check-in: reply with one short line describing what you are '
+                        'doing right now, beginning with the token ' + echo_marker + ' so the reply '
+                        'can be matched to this check-in. Do not start new work, do not change your '
+                        'plan, and do not treat this as a new task.\n')
+            h.start('hold', extra={'FAKE_STEER_REPLY': question + echo_marker + ' finishing the assigned turn\n'})
+            echoed = json.loads(h.call('check-in', 'mock', '--request-id', 'ci-echo',
+                                       '--wait', '5', '--json').stdout)
+            assert echoed['checkin'] == {'request_id': 'ci-echo', 'state': 'accepted'}
+            assert echoed['reply']['state'] == 'observed'
+            assert echoed['reply']['text'] == echo_marker + ' finishing the assigned turn\n'
+            h.terminate()
+            print('ok an echoed question stays unconfirmed while a later marker-led reply is observed', flush=True)
 
             # 4. Normal success and failure exits preserved in session records
             h.start('success')

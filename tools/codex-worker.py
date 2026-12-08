@@ -1309,14 +1309,17 @@ def checkin_marker(request_id):
 
 
 def checkin_status_text(text, marker):
-    """Marker plus the substantive status after it; a marker-only chunk or
-    punctuation/formatting only is not yet a useful check-in reply."""
+    """Marker-led status text: the marker must begin a new output line (with
+    optional leading whitespace), so a marker quoted mid-line -- an echoed
+    check-in question -- is never a reply. A marker-only chunk, a marker
+    still split across deltas, or punctuation/formatting only is not yet a
+    useful check-in reply."""
     if marker is None:
         return None
-    at = text.find(marker)
-    if at < 0 or not any(ch.isalnum() for ch in text[at + len(marker):]):
+    match = re.search(r'(?:^|\n)[ \t]*' + re.escape(marker), text)
+    if match is None or not any(ch.isalnum() for ch in text[match.end():]):
         return None
-    return text[at:]
+    return text[match.end() - len(marker):]
 
 
 def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
@@ -1603,8 +1606,15 @@ def checkin_present(result):
     reply = result.get('reply')
     lines = []
     if result.get('session_id') is None:
-        lines.append(f"worker={result['worker']} state=unsupported effective=Unknown")
-        lines.append(f"check-in: not delivered ({result.get('note', 'this route cannot receive live input')})")
+        # The binding decides the state, not the view: an unreadable or stale
+        # binding is reported as such, never relabelled as unsupported.
+        state = result.get('state', 'unsupported')
+        note = result.get('note')
+        if note is None:
+            note = ('this route cannot receive live input' if state == 'unsupported'
+                    else 'no readable managed session binding')
+        lines.append(f"worker={result['worker']} state={state} effective=Unknown")
+        lines.append(f"check-in: not delivered ({note})")
     else:
         exit_code = result.get('exit_code')
         lines.append(' '.join((
