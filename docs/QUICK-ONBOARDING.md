@@ -168,6 +168,43 @@ precreated or persisted by this command.
 - Goal text is opaque data: it is copied verbatim into the starter
   prompt and never interpolated into or evaluated as a shell command.
 
+## Guided setup at a managed lead start
+
+`unio onboard` itself stays read-only. The one place confirmed setup
+is applied is an interactive managed lead start: the first
+`unio lead-session start` run on a terminal (TTY stdin and stdout,
+human text output, no existing workspace owner session) offers the
+same guided flow before admission.
+
+- The offer is explicit: run guided setup or skip. Skipping applies
+  nothing, calls no provider, starts no worker and changes neither the
+  requested `--model` nor the lead registration; the start proceeds
+  exactly as before.
+- Accepting reuses this planner's four basic questions verbatim, with
+  the requested goal file offered as the editable goal default (press
+  Enter to keep it). The requested goal file itself is never rewritten.
+- A current-versus-proposed preview is shown before anything can
+  change: pace (with its stored schema-1 mode), tier, lead and budget
+  groups, plus the exact native commands. Coordination pace and tier
+  are presented as separate from the managed lead's requested reasoning
+  effort (`--ceiling`/`--effort` are untouched).
+- Nothing is applied until you explicitly confirm. Declining applies
+  nothing and the start proceeds.
+- On confirmation, only the proposed native `unio mode`, `unio tier`,
+  `unio account` and `unio lead` commands run — through the real
+  native policy engine, so its transaction lock, busy-state guards,
+  real account mappings, owner holds and capacity limits always
+  decide. Every applied and every refused command is reported
+  honestly, including partial applies; the native admission still
+  decides the start afterwards (a managed start needs the registered
+  lead to be `codex`, and a confirmed different lead makes it refuse
+  honestly).
+- Later interactive managed starts show a short current-choices summary
+  and may reopen the same setup.
+- Noninteractive invocations never wait: redirected input, `--json`,
+  an existing started session, attach flows, `--help` and automation
+  behave exactly as before.
+
 ## Exits
 
 | Exit | Meaning |

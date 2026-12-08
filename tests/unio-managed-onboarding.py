@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
+"""Guided setup at managed lead start tests (issue #31).
+
+Offline installed-engine fixtures only: an isolated temp install of the
+real standalone installer, fake agents metadata, a fake owned transport
+and a mock native policy runner. No real provider, codex binary, auth or
+network is ever touched. Proves the managed-start offer contract:
+
+- the first interactive managed start (real pseudo-terminal) offers
+  guided setup, reuses the onboarding planner's four owner-ordered
+  questions with the requested goal file as the editable goal default,
+  previews current versus proposed choices, and applies only confirmed
+  proposals through the real native policy CLI — the resulting
+  coord/work-policy.json is checked natively;
+- declining the preview, skipping the offer or ended input applies
+  nothing, calls no provider, starts no worker and never changes the
+  requested CLI model or lead;
+- later interactive starts show a short summary and may reopen setup;
+- noninteractive invocations (redirected stdin, --json), existing owner
+  sessions, help and automation never wait for answers;
+- real account mappings are preserved and owner holds stay enforced by
+  the native admission after any apply;
+- the native setter shim accepts only the planner's exact bounded
+  command shapes and reports the engine's own verdicts, including
+  refusals and timeouts, honestly.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import time
+import unittest
+import unittest.mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = 'gpt-5.4-codex'
+
+# Test fixtures must live outside any real Unio project: an ambient
+# TMPDIR/TEMP/TMP inside a coord/+wt/ layout would make find_root and the
+# planner's read-only project walk-up find the real project instead of the
+# isolated fixtures.
+for _temp_var in ('TMPDIR', 'TEMP', 'TMP'):
+    os.environ.pop(_temp_var, None)
+
+
+def load_tool(name, relative):
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ManagedStartOnboarding(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix='guided-start install ')
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.install = Path(cls.temp.name)
+        cls.env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(('UNIO_', 'PYTHON', 'GIT_')) and k != 'BASH_ENV'}
+        tmp = cls.install / 'tmp'
+        tmp.mkdir()
+        cls.env.update(UNIO_BIN_DIR=str(cls.install / 'bin'),
+                       UNIO_CONF_DIR=str(cls.install / 'conf'),
+                       UNIO_COMPLETION_DIR=str(cls.install / 'completion'),
+                       UNIO_AUTO_VERIFY='0', UNIO_AUTO_OFF='0', UNIO_AUTO_SYNC='0',
+                       UNIO_CLI_UPDATES_OFFLINE='1',
+                       UNIO_TIMEOUT='30', GIT_CONFIG_GLOBAL='/dev/null',
+                       GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='mock',
+                       GIT_COMMITTER_NAME='mock', GIT_AUTHOR_EMAIL='mock@test.invalid',
+                       GIT_COMMITTER_EMAIL='mock@test.invalid',
+                       PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(tmp),
+                       LC_ALL='C.UTF-8', LANG='C.UTF-8')
+        copy = cls.install / 'copied standalone installer.sh'
+        copy.write_bytes((ROOT / 'unio-install.sh').read_bytes())
+        p = subprocess.run(['bash', str(copy)], cwd=cls.install, env=cls.env,
+                           capture_output=True, text=True, timeout=180)
+        assert p.returncode == 0, p.stderr
+        cls.engine = str(cls.install / 'bin' / 'unio')
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            prefix='guided-start case ', dir=self.__class__.env['TMPDIR'])
+        self.addCleanup(self.temp.cleanup)
+        self.case = Path(self.temp.name)
+        self.env = dict(self.__class__.env)
+        self.env['TMPDIR'] = str(self.case)
+        self.conf_dir = self.case / 'conf'
+        self.conf_dir.mkdir()
+        shutil.copytree(self.install / 'conf' / 'templates',
+                        self.conf_dir / 'templates')
+        shutil.copytree(self.install / 'conf' / 'lib', self.conf_dir / 'lib')
+        self.env['UNIO_CONF_DIR'] = str(self.conf_dir)
+        (self.conf_dir / 'agents.conf').write_text(
+            'mock=bash -c "exit 0"\n'
+            'codex=codex exec x\n'
+            'claude=claude -p\n', encoding='utf-8')
+
+    # ------------------------------------------------------------ helpers
+
+    def workspace(self, policy=None, off_hold=None):
+        """One isolated native workspace: coord/ + wt/ layout only."""
+        ws = self.case / ('workspace-%d' % len(list(self.case.iterdir())))
+        (ws / 'coord').mkdir(parents=True)
+        (ws / 'wt').mkdir()
+        if policy is not None:
+            (ws / 'coord' / 'work-policy.json').write_text(
+                json.dumps(policy) + '\n', encoding='utf-8')
+        if off_hold:
+            (ws / 'coord' / 'off').mkdir()
+            (ws / 'coord' / 'off' / 'codex').write_text(
+                off_hold, encoding='utf-8')
+        return ws
+
+    def goal_file(self, ws, text='deliver the guided setup slice\n'):
+        path = ws / 'goal.txt'
+        path.write_text(text, encoding='utf-8')
+        return str(path)
+
+    def start_args(self, ws, goal, transport='fake'):
+        args = ['lead-session', 'start', '--goal', goal, '--model', MODEL]
+        if transport:
+            args += ['--transport', transport]
+        return args
+
+    def unio(self, *args, code=0, cwd, env=None, timeout=90):
+        p = subprocess.run([self.engine, *args], cwd=str(cwd),
+                           env=env or self.env, capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        if code is not None:
+            self.assertEqual(p.returncode, code,
+                             (args, p.stdout[-4000:], p.stderr[-2000:]))
+        return p
+
+    def policy(self, ws):
+        return json.loads(self.unio('policy', '--json', cwd=ws).stdout)
+
+    def run_pty(self, args, feed, cwd, timeout=90):
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                os.chdir(str(cwd))
+                os.execve(self.engine, ['unio', *args], self.env)
+            except OSError:
+                os._exit(127)
+        try:
+            time.sleep(0.3)
+            for chunk in feed:
+                os.write(fd, chunk.encode('utf-8'))
+                time.sleep(0.15)
+            output = []
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 1.0)
+                if not ready:
+                    try:
+                        done, _ = os.waitpid(pid, os.WNOHANG)
+                        if done:
+                            break
+                    except ChildProcessError:
+                        break
+                    continue
+                try:
+                    piece = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not piece:
+                    break
+                output.append(piece.decode('utf-8', 'replace'))
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            _, status = os.waitpid(pid, 0)
+            return ''.join(output).replace('\r\n', '\n'), status
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def owner_session(self, ws):
+        doc = json.loads((ws / 'coord' / 'lead-effort'
+                          / 'owner.json').read_text())
+        return doc['session_id']
+
+    def session_state(self, ws, sid):
+        return json.loads((ws / 'coord' / 'lead-effort'
+                           / (sid + '.json')).read_text())
+
+    def retire(self, ws, reason='test done'):
+        sid = self.owner_session(ws)
+        self.unio('lead-session', 'stop', '--json', cwd=ws)
+        self.unio('lead-session', 'retire', '--session', sid,
+                  '--reason', reason, '--json', cwd=ws)
+
+    # ------------------------------------------- first interactive start
+
+    def test_first_start_offer_apply_and_preserve_model(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        feed = ['\n',                # offer [Y/n]: Enter = run guided setup
+                'codex claude\n',    # 1. tools/subscriptions
+                'codex\n',           # 2. lead
+                '\n',                # 3. goal: Enter = keep the goal file
+                '1\n',               # 4. pace fast
+                'unknown\n',         # shared subscription follow-up
+                'n\n',               # advanced settings
+                'y\n']               # explicit apply confirmation
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('first managed lead start in this workspace', output)
+        self.assertIn('1. Which AI subscriptions or tools will you use?',
+                      output)
+        self.assertIn('goal (Enter = keep the existing goal: '
+                      'deliver the guided setup slice)', output)
+        self.assertIn('== guided setup: current versus proposed '
+                      '(preview only; nothing applied yet) ==', output)
+        self.assertIn('current  : no coord/work-policy.json yet', output)
+        self.assertIn('proposed : pace Fast (stored mode yolo), tier low',
+                      output)
+        self.assertIn('$ unio mode fast', output)
+        self.assertIn('$ unio tier low', output)
+        self.assertIn('$ unio lead codex', output)
+        self.assertIn('applied: unio mode fast', output)
+        self.assertIn('applied: unio tier low', output)
+        self.assertIn('applied: unio lead codex', output)
+        self.assertIn('guided setup applied 3 of 3 proposed setting(s)',
+                      output)
+        self.assertIn('lead session started', output)
+        self.assertIn(MODEL, output)
+        # The applied settings are the real native policy state.
+        policy = self.policy(ws)
+        self.assertEqual(policy['mode'], 'yolo')
+        self.assertEqual(policy['tier'], 'low')
+        self.assertEqual(policy['lead_agent'], 'codex')
+        # The requested CLI model and the goal are unchanged by the setup.
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['model'], MODEL)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(
+                             Path(goal).read_bytes()).hexdigest())
+
+    def test_first_start_offer_declined_applies_nothing(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        feed = ['\n', 'codex claude\n', 'codex\n', '\n', '2\n',
+                'unknown\n', 'n\n', 'n\n']   # decline the apply
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('$ unio mode balanced', output)
+        self.assertIn('declined; nothing was applied', output)
+        self.assertNotIn('applied: ', output)
+        self.assertIn('lead session started', output)
+        self.assertFalse((ws / 'coord' / 'work-policy.json').exists())
+
+    def test_first_start_skip_and_eof_skip(self):
+        for feed, note in ((['n\n'], 'guided setup skipped; nothing was '
+                          'applied'),
+                           (['\x04'], 'guided setup skipped; nothing was '
+                            'applied')):
+            ws = self.workspace()
+            goal = self.goal_file(ws)
+            output, status = self.run_pty(self.start_args(ws, goal), feed, ws,
+                                          timeout=45)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+            self.assertIn(note, output)
+            self.assertNotIn('1. Which AI subscriptions', output)
+            self.assertIn('lead session started', output)
+            self.assertFalse((ws / 'coord' / 'work-policy.json').exists())
+
+    # ------------------------------------------------- never waits paths
+
+    def test_redirected_stdin_never_offers(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        start = time.monotonic()
+        p = self.unio(*self.start_args(ws, goal), cwd=ws)
+        self.assertLess(time.monotonic() - start, 60)
+        self.assertNotIn('guided setup', p.stdout)
+        self.assertNotIn('first managed lead start', p.stdout)
+        self.assertIn('lead session started', p.stdout)
+        self.assertFalse((ws / 'coord' / 'work-policy.json').exists())
+
+    def test_json_output_never_offers_on_a_tty(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        output, status = self.run_pty(
+            self.start_args(ws, goal) + ['--json'], [], ws, timeout=45)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertNotIn('guided setup', output)
+        payload = json.loads(output[output.index('{'):])
+        self.assertIn('session_id', payload)
+
+    def test_existing_owner_session_never_waits(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        self.unio(*self.start_args(ws, goal), cwd=ws)
+        # An active owner session refuses replacement without any offer,
+        # even on an interactive terminal.
+        output, status = self.run_pty(self.start_args(ws, goal), [], ws,
+                                      timeout=45)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 1, output)
+        self.assertIn('workspace already has an active managed lead '
+                      'session', output)
+        self.assertNotIn('guided setup', output)
+
+    def test_start_help_stays_automation_compatible(self):
+        ws = self.workspace()
+        p = self.unio('lead-session', '--help', cwd=ws)
+        self.assertIn('guided setup', p.stdout)
+        self.assertIn('--project', p.stdout)
+        # The start subcommand's own help stays pure argparse output and
+        # never waits for answers.
+        p = self.unio('lead-session', 'start', '--help', cwd=ws)
+        self.assertIn('--goal GOAL', p.stdout)
+        self.assertNotIn('guided setup?', p.stdout)
+
+    # ---------------------------------------------------- later starts
+
+    def test_later_start_summary_reopen_and_decline(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        self.unio(*self.start_args(ws, goal), cwd=ws)
+        self.retire(ws)
+        # Later interactive start: short summary, reopen offered, declined.
+        output, status = self.run_pty(self.start_args(ws, goal),
+                                      ['n\n'], ws, timeout=45)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('later managed lead start in this workspace', output)
+        self.assertIn('current  : no coord/work-policy.json yet', output)
+        self.assertIn('Reopen guided setup? [y/N]', output)
+        self.assertNotIn('1. Which AI subscriptions', output)
+        self.assertIn('lead session started', output)
+
+    def test_later_start_reopen_runs_the_flow(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        self.unio(*self.start_args(ws, goal), cwd=ws)
+        self.retire(ws)
+        feed = ['y\n',             # reopen
+                'codex\n', 'codex\n', '\n', '3\n', 'n\n', 'n\n']
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('1. Which AI subscriptions or tools will you use?',
+                      output)
+        self.assertIn('$ unio mode thorough', output)
+        self.assertIn('declined; nothing was applied', output)
+        self.assertIn('lead session started', output)
+
+    # --------------------------------------- preserved mappings and holds
+
+    def test_real_account_mapping_preserved(self):
+        ws = self.workspace(policy={'schema_version': 1, 'mode': 'safe',
+                                    'tier': 'low', 'lead_agent': 'codex',
+                                    'accounts': {'codex': 'codex-shared'}})
+        goal = self.goal_file(ws)
+        feed = ['\n', 'codex claude\n', 'codex\n', '\n', '3\n',
+                'unknown\n', 'n\n']
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('groups: claude=Unknown, codex=codex-shared', output)
+        self.assertIn('existing choices already match the proposal; '
+                      'nothing to apply', output)
+        self.assertIn('lead session started', output)
+        # The real account mapping and the registered lead are untouched.
+        self.assertEqual(self.policy(ws)['accounts'],
+                         {'codex': 'codex-shared'})
+
+    def test_owner_hold_still_refuses_after_an_apply(self):
+        ws = self.workspace(policy={'schema_version': 1, 'mode': 'yolo',
+                                    'tier': 'low', 'lead_agent': 'codex',
+                                    'accounts': {'codex': 'codex-shared'}},
+                            off_hold='hold')
+        goal = self.goal_file(ws)
+        feed = ['\n', 'codex\n', 'codex\n', '\n', '2\n', 'n\n', 'y\n']
+        # Owned transport (default): the native admission runs before any
+        # owned process; the missing codex binary is never reached.
+        output, status = self.run_pty(self.start_args(ws, goal, transport=None),
+                                      feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 1, output)
+        self.assertIn('applied: unio mode balanced', output)
+        self.assertIn("registered lead 'codex' is off: hold is active",
+                      output)
+        # The setup never lifts the owner hold or changes the mapping.
+        self.assertEqual((ws / 'coord' / 'off' / 'codex').read_text(),
+                         'hold')
+        self.assertEqual(self.policy(ws)['accounts'],
+                         {'codex': 'codex-shared'})
+
+    def test_confirmed_non_codex_lead_is_honest_not_quiet(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        feed = ['\n', 'claude\n', 'claude\n', '\n', '2\n', 'n\n', 'y\n']
+        output, status = self.run_pty(self.start_args(ws, goal, transport=None),
+                                      feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 1, output)
+        self.assertIn('requires the registered lead to be codex', output)
+        self.assertIn('applied: unio lead claude', output)
+        self.assertIn("registered lead mismatch: policy has 'claude', "
+                      "expected 'codex'", output)
+        self.assertEqual(self.policy(ws)['lead_agent'], 'claude')
+
+    # ---------------------------------------- native setter shim (unit)
+
+    def setter_root(self):
+        root = self.case / 'setter-root'
+        (root / 'coord').mkdir(parents=True)
+        return root
+
+    def mock_runner(self, body):
+        path = self.case / 'mock-runner.sh'
+        path.write_text(textwrap.dedent(body), encoding='utf-8')
+        path.chmod(0o755)
+        return str(path)
+
+    def test_setter_shim_unit(self):
+        lp = load_tool('guided_policy', 'tools/lead-session-policy.py')
+        root = self.setter_root()
+        ok = self.mock_runner('''\
+            #!/bin/sh
+            echo "mode: $2"
+            ''')
+        applied, message = lp.run_guided_setter(root, ok, ['unio', 'mode', 'fast'])
+        self.assertTrue(applied)
+        self.assertEqual(message, 'mode: fast')
+        no = self.mock_runner('''\
+            #!/bin/sh
+            echo "unio: tier refuses: cap" >&2
+            exit 2
+            ''')
+        applied, message = lp.run_guided_setter(root, no, ['unio', 'tier', 'medium'])
+        self.assertFalse(applied)
+        self.assertIn('tier refuses: cap', message)
+        slow = self.mock_runner('#!/bin/sh\nsleep 5\n')
+        applied, message = lp.run_guided_setter(root, slow, ['unio', 'mode', 'fast'],
+                                                timeout=1)
+        self.assertFalse(applied)
+        self.assertIn('timed out', message)
+        for bad in (['unio', 'init', 'codex'], ['unio', 'mode', 'yolo'],
+                    ['unio', 'mode'], ['bash', '-c', 'true'],
+                    ['unio', 'account', 'a'], ['unio', 'grant', 'x']):
+            with self.assertRaises(lp.Refusal):
+                lp.run_guided_setter(root, ok, bad)
+        for bad_runner in (None, '', 'unio', str(self.case / 'missing.sh')):
+            with self.assertRaises(lp.Refusal):
+                lp.run_guided_setter(root, bad_runner, ['unio', 'mode', 'fast'])
+
+    # --------------------------- planner flow reuse (in-process unit)
+
+    def test_planner_flow_reuse_banner_and_goal_default(self):
+        ob = load_tool('guided_onboarding', 'tools/onboarding.py')
+        context = {'root': None,
+                   'agents': {'names': ['codex'], 'source': None,
+                              'error': None},
+                   'current': {'present': False, 'doc': None, 'error': None}}
+        inputs = iter(['codex\n', 'codex\n', '\n', '2\n', 'n\n'])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            with unittest.mock.patch(
+                    'builtins.input',
+                    lambda prompt='': next(inputs)):
+                answers = ob.interactive_answers(
+                    context, banner='BANNER-X', goal_default='keep this goal')
+        self.assertEqual(answers['goal'], 'keep this goal')
+        self.assertIn('BANNER-X', buffer.getvalue())
+        self.assertNotIn('unio onboard: read-only plan', buffer.getvalue())
+        # An unusable goal default (control characters) is dropped, never
+        # trimmed into a different meaning.
+        inputs = iter(['codex\n', 'codex\n', 'typed goal\n', '2\n', 'n\n'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            with unittest.mock.patch(
+                    'builtins.input',
+                    lambda prompt='': next(inputs)):
+                answers = ob.interactive_answers(
+                    context, banner='BANNER-X',
+                    goal_default='multi\nline goal')
+        self.assertEqual(answers['goal'], 'typed goal')
+        # The default banner keeps the plain `unio onboard` notice.
+        inputs = iter(['codex\n', 'codex\n', 'a goal\n', '2\n', 'n\n'])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            with unittest.mock.patch(
+                    'builtins.input',
+                    lambda prompt='': next(inputs)):
+                ob.interactive_answers(context)
+        self.assertIn('unio onboard: read-only plan; nothing will be '
+                      'applied, written or launched.', buffer.getvalue())
+        self.assertNotIn('BANNER-X', buffer.getvalue())
+
+
+if __name__ == '__main__':
+    os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')
+    unittest.main()
