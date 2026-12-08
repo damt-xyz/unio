@@ -23146,10 +23146,12 @@ VIBE_MAX_ENTRIES = 512
 BOUND = 16384
 MAX_STEER_TEXT = 8192
 CHECKIN_TEXT = ('Operator live check-in: reply with one short line describing what you '
-                'are doing right now. Do not start new work, do not change your plan, and '
-                'do not treat this as a new task.\n')
+                'are doing right now, beginning with the token {marker} so the reply can '
+                'be matched to this check-in. Do not start new work, do not change your '
+                'plan, and do not treat this as a new task.\n')
 CHECKIN_WAIT_MAX = 300
 CHECKIN_TAIL_MAX = 100
+CHECKIN_ACTIVITY_BOUND = 512
 WIRE_BOUND = 65536
 ARCHIVE_BOUND = 16 * 1024 * 1024
 RECORD_BOUND = 65536
@@ -24403,11 +24405,18 @@ def session_activity(args, meta, count):
     return records, last, truncated, gap
 
 
-def checkin_reply(args, manifest, session_id, after, request_id, wait):
-    """Observe an assistant reply in the existing output stream after the ack."""
+def checkin_marker(request_id):
+    """Small unique per-request token; only the built-in question asks for it back."""
+    return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
+
+
+def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
+    """Observe a demonstrably correlated reply; unconfirmed output stays activity."""
     output_file = safe_path(Path(args.project) / 'coord/sessions' / f'{session_id}.output.jsonl')
     deadline = time.monotonic() + wait
+    sent_sha = hashlib.sha256(sent_text.encode('utf-8')).hexdigest()
     ack_cursor = None
+    activity = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -24417,16 +24426,30 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait):
             continue
         records, _, _, _, _ = read_session_output(output_file, after=after, limit=500)
         if ack_cursor is None:
+            # The acknowledgement must be the exact native record for these bytes.
+            intent_seen = False
             for rec in records:
-                if (rec['kind'] == 'steer' and rec['data'].get('request_id') == request_id
-                        and rec['data'].get('state') == 'accepted'):
+                if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
+                    continue
+                state = rec['data'].get('state')
+                if state == 'intent' and rec['data'].get('sha256') == sent_sha:
+                    intent_seen = True
+                elif state == 'accepted' and intent_seen:
                     ack_cursor = rec['cursor']
                     break
         if ack_cursor is not None:
-            reply = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
-            if reply:
-                return {'state': 'observed', 'cursor': reply[-1]['cursor'],
-                        'text': ''.join(r['data'].get('delta', '') for r in reply)}
+            deltas = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
+            if deltas:
+                text = ''.join(r['data'].get('delta', '') for r in deltas)
+                if marker is not None and marker in text:
+                    return {'state': 'observed', 'cursor': deltas[-1]['cursor'],
+                            'text': text[text.index(marker):]}
+                # Caller-owned --file bytes stay intact, and the transport
+                # attaches no response to this request, so assistant text --
+                # even an exact echo inside unrelated output -- is unconfirmed
+                # activity, never a claimed reply.
+                activity = {'cursor': deltas[-1]['cursor'],
+                            'text': text[-CHECKIN_ACTIVITY_BOUND:]}
         # A finished turn will not reply; stop instead of claiming one later.
         try:
             fresh = session_binding(args, manifest)
@@ -24434,9 +24457,13 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait):
             break
         if fresh is None or fresh['state'] != 'active':
             break
-    follow_after = ack_cursor if ack_cursor is not None else after
-    return {'state': 'unknown', 'waited': wait,
-            'follow': f'unio session output {args.worker} --after {follow_after}'}
+    follow_after = (activity['cursor'] if activity is not None
+                    else ack_cursor if ack_cursor is not None else after)
+    result = {'state': 'unknown', 'waited': wait,
+              'follow': f'unio session output {args.worker} --after {follow_after}'}
+    if activity is not None:
+        result['activity'] = activity
+    return result
 
 
 def checkin_client(args, meta, manifest):
@@ -24478,12 +24505,18 @@ def checkin_client(args, meta, manifest):
         result['follow'] = f'unio session output {args.worker} --after {cursor}'
         return result
     if args.file is not None:
+        # Caller-supplied bytes stay intact: no marker is added, and the
+        # transport attaches no response to this request, so a reply to these
+        # bytes can never be confirmed from assistant text alone.
         message_path, created = args.file, None
+        marker, sent_text = None, read_steer_text(args.file)
     else:
+        marker = checkin_marker(request_id)
+        sent_text = CHECKIN_TEXT.format(marker=marker)
         fd, created = tempfile.mkstemp(prefix='unio-checkin-')
         message_path = created
         try:
-            os.write(fd, CHECKIN_TEXT.encode('utf-8'))
+            os.write(fd, sent_text.encode('utf-8'))
         finally:
             os.close(fd)
     try:
@@ -24506,7 +24539,8 @@ def checkin_client(args, meta, manifest):
                 pass
     result['checkin'] = {'request_id': request_id, 'state': send_result['state']}
     if send_result['state'] == 'accepted':
-        result['reply'] = checkin_reply(args, manifest, meta['session_id'], cursor, request_id, wait)
+        result['reply'] = checkin_reply(args, manifest, meta['session_id'], cursor,
+                                        request_id, wait, marker, sent_text)
         if result['reply'].get('state') == 'observed':
             result['follow'] = f"unio session output {args.worker} --after {result['reply']['cursor']}"
         else:
@@ -24685,6 +24719,10 @@ def checkin_present(result):
             elif reply:
                 lines.append(f"reply: not observed within {reply.get('waited')}s "
                              "(Unknown; it may still arrive later)")
+                if reply.get('activity'):
+                    lines.append(f"latest activity: [{reply['activity']['cursor']}] "
+                                  f"{reply['activity']['text']}".rstrip()
+                                  + ' (unconfirmed activity, not a check-in reply)')
         else:
             lines.append(f"check-in: not delivered (state={state}; "
                          f"{result.get('note', 'live input unavailable')})")
@@ -24946,7 +24984,9 @@ status and the newest bounded activity records, then delivers one live
 question to the active turn over the same `steer --now` channel (exact session
 pinned, never queued). Channel acknowledgement and the actual assistant reply
 stay distinguishable; `--wait N` (bounded 0..300 seconds, default 30) observes
-the existing output stream for a visible reply after the acknowledgement.
+the existing output stream after the acknowledgement and reports a reply only
+when it demonstrably correlates: the built-in question's unique per-request
+marker, never a substring or echo of caller-supplied bytes.
 Routes that cannot receive live input say so instead of simulating delivery.
 
 Use `--now` for a check-in or instruction that must enter the live channel
@@ -25008,9 +25048,14 @@ doing. `unio check-in WORKER [--file PATH] [--request-id ID] [--wait N]
   channel acknowledgement. The assistant reply, when the worker reaches its
   next processing point, arrives in the existing output stream as
   `agent_message` records. With `--wait N` the command observes that stream
-  after the acknowledged record and reports the first visible reply
-  (`reply: observed`); if no reply is visible within the bound, it reports
-  `reply: not observed ... (Unknown)` with the copyable
+  after the acknowledged record and reports a reply (`reply: observed`) only
+  on demonstrable correlation: the built-in status question asks for its
+  unique per-request marker, so only assistant text containing that marker is
+  reported as the reply. Caller-supplied `--file` bytes are delivered
+  unchanged and never annotated, and the transport attaches no response to
+  the request, so assistant text after the acknowledgement — even an exact
+  echo of the sent bytes inside unrelated output — stays unconfirmed activity
+  and is reported as `reply: not observed ... (Unknown)` with the copyable
   `unio session output WORKER --after N` continuation instead of claiming one.
   A turn that finishes without a visible reply is reported honestly, not
   retried or queued. Exit status is 0 only for an acknowledged live delivery.

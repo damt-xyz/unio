@@ -26,7 +26,9 @@ status and the newest bounded activity records, then delivers one live
 question to the active turn over the same `steer --now` channel (exact session
 pinned, never queued). Channel acknowledgement and the actual assistant reply
 stay distinguishable; `--wait N` (bounded 0..300 seconds, default 30) observes
-the existing output stream for a visible reply after the acknowledgement.
+the existing output stream after the acknowledgement and reports a reply only
+when it demonstrably correlates: the built-in question's unique per-request
+marker, never a substring or echo of caller-supplied bytes.
 Routes that cannot receive live input say so instead of simulating delivery.
 
 Use `--now` for a check-in or instruction that must enter the live channel
@@ -88,9 +90,14 @@ doing. `unio check-in WORKER [--file PATH] [--request-id ID] [--wait N]
   channel acknowledgement. The assistant reply, when the worker reaches its
   next processing point, arrives in the existing output stream as
   `agent_message` records. With `--wait N` the command observes that stream
-  after the acknowledged record and reports the first visible reply
-  (`reply: observed`); if no reply is visible within the bound, it reports
-  `reply: not observed ... (Unknown)` with the copyable
+  after the acknowledged record and reports a reply (`reply: observed`) only
+  on demonstrable correlation: the built-in status question asks for its
+  unique per-request marker, so only assistant text containing that marker is
+  reported as the reply. Caller-supplied `--file` bytes are delivered
+  unchanged and never annotated, and the transport attaches no response to
+  the request, so assistant text after the acknowledgement — even an exact
+  echo of the sent bytes inside unrelated output — stays unconfirmed activity
+  and is reported as `reply: not observed ... (Unknown)` with the copyable
   `unio session output WORKER --after N` continuation instead of claiming one.
   A turn that finishes without a visible reply is reported honestly, not
   retried or queued. Exit status is 0 only for an acknowledged live delivery.

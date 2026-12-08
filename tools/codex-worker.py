@@ -1342,11 +1342,10 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
                 if marker is not None and marker in text:
                     return {'state': 'observed', 'cursor': deltas[-1]['cursor'],
                             'text': text[text.index(marker):]}
-                # Custom --file bytes stay intact, so only their verbatim echo
-                # in assistant output is actual binding evidence for a reply.
-                if sent_text in text:
-                    return {'state': 'observed', 'cursor': deltas[-1]['cursor'], 'text': text}
-                # Unrelated assistant output is activity, never a claimed reply.
+                # Caller-owned --file bytes stay intact, and the transport
+                # attaches no response to this request, so assistant text --
+                # even an exact echo inside unrelated output -- is unconfirmed
+                # activity, never a claimed reply.
                 activity = {'cursor': deltas[-1]['cursor'],
                             'text': text[-CHECKIN_ACTIVITY_BOUND:]}
         # A finished turn will not reply; stop instead of claiming one later.
@@ -1404,8 +1403,9 @@ def checkin_client(args, meta, manifest):
         result['follow'] = f'unio session output {args.worker} --after {cursor}'
         return result
     if args.file is not None:
-        # Caller-supplied bytes stay intact: no marker is added, and only a
-        # verbatim echo of these exact bytes can bind a reply to this check-in.
+        # Caller-supplied bytes stay intact: no marker is added, and the
+        # transport attaches no response to this request, so a reply to these
+        # bytes can never be confirmed from assistant text alone.
         message_path, created = args.file, None
         marker, sent_text = None, read_steer_text(args.file)
     else:

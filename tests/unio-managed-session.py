@@ -63,7 +63,10 @@ for line in sys.stdin:
         if os.environ.get('FAKE_TIMEOUT_STEER'): continue
         result = {'turnId':'wrong-turn' if os.environ.get('FAKE_WRONG_TURN') else 'one-turn'}
         emit({'id':msg['id'],'result':result})
-        emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':f'steered: {steer_input}\n'}})
+        reply = os.environ.get('FAKE_STEER_REPLY')
+        if reply is None:
+            reply = f'steered: {steer_input}\n'
+        emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':reply}})
         continue
     else: raise AssertionError(method)
     emit({'id':msg['id'],'result':result})
@@ -216,12 +219,18 @@ for line in sys.stdin:
             continue
         if steer_mode == 'accept_reply':
             # Accept, then a real assistant reply entry: acknowledgement and reply are distinct.
+            # The built-in check-in question asks for its per-request token, and a
+            # compliant reply begins with that marker, which is what correlates it.
+            reply_text = 'vibe check-in reply: still on the assigned turn\n'
+            marker_prefix = 'beginning with the token '
+            if marker_prefix in p['message'][0]['text']:
+                reply_text = p['message'][0]['text'].split(marker_prefix, 1)[1].split(' ', 1)[0] + ' ' + reply_text
             emit({'jsonrpc': '2.0', 'id': req_id, 'result': {'accepted': True, 'lastEventId': 9}})
             emit({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
                 'eventId': 10, 'sessionId': 'private-vibe-session', 'emittedAt': 10, 'turnId': 'vibe-turn-1',
                 'entry': {'id': 'ci-reply-1', 'sessionId': 'private-vibe-session', 'type': 'message', 'role': 'assistant',
                           'generationStatus': 'in_progress',
-                          'content': [{'type': 'text', 'text': 'vibe check-in reply: still on the assigned turn\n'}]}
+                          'content': [{'type': 'text', 'text': reply_text}]}
             }})
             emit({'jsonrpc': '2.0', 'method': 'history/entryUpdated', 'params': {
                 'eventId': 11, 'sessionId': 'private-vibe-session', 'emittedAt': 11, 'turnId': 'vibe-turn-1',
@@ -1041,23 +1050,30 @@ def main():
             assert ci['route'] == 'codex-app-server' and ci['effective'] == 'Unknown'
             assert ci['exit_code'] is None
             assert ci['checkin'] == {'request_id': 'ci-01', 'state': 'accepted'}
-            assert ci['reply']['state'] == 'observed'
-            assert 'steered: what are you doing right now?' in ci['reply']['text']
+            # Caller-owned bytes carry no marker, so the echoed question is
+            # unconfirmed activity, never a claimed reply.
+            assert ci['reply']['state'] == 'unknown'
+            assert 'steered: what are you doing right now?' in ci['reply']['activity']['text']
             ci_steer = [m for m in h.messages() if m.get('method') == 'turn/steer'][-1]
             assert ci_steer['params']['input'][0]['text'] == 'what are you doing right now?\n'
             ci_kinds = [r['kind'] for r in ci['activity']['records']]
             assert 'agent_message' in ci_kinds and 'steer' in ci_kinds and 'lifecycle' in ci_kinds
-            # The built-in status question is used when no file is given.
+            # The built-in status question is used when no file is given, and
+            # only its unique per-request marker correlates the reply.
             ci_default = json.loads(h.call('check-in', 'mock', '--wait', '1', '--json').stdout)
             assert ci_default['checkin']['state'] == 'accepted'
             assert ci_default['checkin']['request_id'].startswith('ci-')
             default_text = [m for m in h.messages() if m.get('method') == 'turn/steer'][-1]['params']['input'][0]['text']
             assert 'one short line' in default_text and 'Do not start new work' in default_text
-            # Text mode keeps acknowledgement, reply and a copyable follow command distinguishable.
+            assert ci_default['reply']['state'] == 'observed'
+            assert ci_default['reply']['text'].startswith('ci-')
+            assert 'so the reply can be matched' in ci_default['reply']['text']
+            # Text mode keeps acknowledgement, unconfirmed activity and a copyable follow command distinguishable.
             ci_text = h.call('check-in', 'mock', '--file', str(ci_file),
                              '--request-id', 'ci-02', '--wait', '5').stdout
             assert 'state=active' in ci_text and 'channel acknowledgement' in ci_text
-            assert 'reply: observed' in ci_text and 'follow: unio session output mock --after' in ci_text
+            assert 'reply: not observed' in ci_text and 'unconfirmed activity, not a check-in reply' in ci_text
+            assert 'follow: unio session output mock --after' in ci_text
             print('ok exact-session check-in observes activity, asks live, separates ack from reply', flush=True)
 
             h.terminate()
@@ -1096,6 +1112,25 @@ def main():
             assert stop_out['session_id'] == session_id
             stop_file.unlink()
             print('ok historical inspection survives completion and works under STOP; late input refuses', flush=True)
+
+            # 3b. Demonstrated negative condition: a custom file saying
+            # "continue" is not answered by unrelated assistant output that
+            # merely contains those bytes; no substring or echo claims a reply.
+            h.start('hold', extra={'FAKE_STEER_REPLY': 'I will continue\nwith the ongoing task text\n'})
+            cont_file = h.base / 'continue.txt'
+            cont_file.write_text('continue\n')
+            cont_file.chmod(0o600)
+            neg = json.loads(h.call('check-in', 'mock', '--file', str(cont_file),
+                                    '--request-id', 'ci-neg', '--wait', '2', '--json').stdout)
+            assert neg['state'] == 'active'
+            assert neg['checkin'] == {'request_id': 'ci-neg', 'state': 'accepted'}
+            neg_steer = [m for m in h.messages() if m.get('method') == 'turn/steer'][-1]
+            assert neg_steer['params']['input'][0]['text'] == 'continue\n'
+            assert neg['reply']['state'] == 'unknown'
+            assert 'I will continue' in neg['reply']['activity']['text']
+            assert neg['follow'] == 'unio session output mock --after ' + str(neg['reply']['activity']['cursor'])
+            h.terminate()
+            print('ok custom check-in bytes inside unrelated output stay unconfirmed activity', flush=True)
 
             # 4. Normal success and failure exits preserved in session records
             h.start('success')
