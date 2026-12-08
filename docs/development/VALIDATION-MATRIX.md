@@ -58,7 +58,13 @@ ignored, so the gate keeps running as the legacy shell gate did. `SIGKILL`
 and other unhandled signals cannot trigger this cleanup.
 Every child runs with `UNIO_AUTO_VERIFY=0`, `UNIO_AUTO_OFF=0`,
 `UNIO_AUTO_SYNC=0`, `UNIO_CLI_UPDATES_OFFLINE=1` and
-`PYTHONDONTWRITEBYTECODE=1`; provider and model calls stay zero.
+`PYTHONDONTWRITEBYTECODE=1`; provider and model calls stay zero. The active
+outer worker's live status destinations (`UNIO_TASK_REPORT`,
+`UNIO_DELIVERY_DIR`, `UNIO_DELIVERY_BINDING`, `UNIO_ADAPTER_OUTCOME`) are
+not inherited by child commands either: catalogue children are local offline
+fixtures and must not address the parent task's separate report, delivery or
+adapter-outcome channels. A fixture that needs such a channel sets its own
+synthetic destination explicitly.
 
 ## Timings
 

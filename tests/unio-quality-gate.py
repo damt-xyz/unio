@@ -342,6 +342,45 @@ def main():
         check("offline and bytecode bounds are exported to children",
               result.returncode == 0, (result.returncode, result.stderr))
 
+        print("the parent task's status destinations never reach child fixtures")
+        parent_status = root / "parent status destinations"
+        parent_status.mkdir()
+        occupied_report = parent_status / "GATE-SYNTHETIC parent report.md"
+        occupied_report.write_text("small pre-existing artifact\n")
+        synthetic_destinations = {
+            "UNIO_TASK_REPORT": str(occupied_report),
+            "UNIO_DELIVERY_DIR": str(parent_status / "delivery dir"),
+            "UNIO_DELIVERY_BINDING": str(parent_status / "delivery binding.json"),
+            "UNIO_ADAPTER_OUTCOME": str(parent_status / "adapter outcome"),
+        }
+        isolation = root / "status isolation catalogue.json"
+        isolation.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [{"id": "s1", "lanes": ["alpha"], "argv": [
+                "bash", "-c",
+                "test -z \"${UNIO_TASK_REPORT-}\" && "
+                "test -z \"${UNIO_DELIVERY_DIR-}\" && "
+                "test -z \"${UNIO_DELIVERY_BINDING-}\" && "
+                "test -z \"${UNIO_ADAPTER_OUTCOME-}\""]}],
+        }))
+        # Synthetic parent destinations only — never a real task channel.
+        saved_destinations = {k: os.environ.get(k) for k in synthetic_destinations}
+        os.environ.update(synthetic_destinations)
+        try:
+            result = run_gate([], catalogue=isolation, tmpdir=tmp)
+        finally:
+            for key, value in saved_destinations.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        check("child fixtures never inherit the parent task's status destinations",
+              result.returncode == 0, (result.returncode, result.stderr))
+        check("no child fixture wrote to the parent task's status destinations",
+              [p.name for p in parent_status.iterdir()] == [occupied_report.name]
+              and occupied_report.read_text() == "small pre-existing artifact\n",
+              [p.name for p in parent_status.iterdir()])
+
         missing_tool = root / "missing tool catalogue.json"
         missing_tool.write_text(json.dumps({
             "format": 1, "lanes": ["alpha"],

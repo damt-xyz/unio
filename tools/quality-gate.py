@@ -50,6 +50,14 @@ Behaviour contract (see docs/development/VALIDATION-MATRIX.md):
   self-test inside a timed full gate) cannot truncate or corrupt the outer
   timing file. A fixture command that wants either variable must set it
   explicitly in its own env.
+- The active outer worker's live status destinations — UNIO_TASK_REPORT,
+  UNIO_DELIVERY_DIR, UNIO_DELIVERY_BINDING and UNIO_ADAPTER_OUTCOME — are
+  never inherited by child commands either. Catalogue children are local
+  offline fixtures: they must not address, read or overwrite the parent
+  task's separate report, delivery or adapter-outcome channels (an inherited
+  occupied channel makes an offline receipt fail closed, e.g. with the
+  adapters' exclusive-creation FileExistsError). A fixture that needs such
+  a channel sets its own synthetic destination explicitly in its own env.
 - UNIO_QUALITY_GATE_CATALOGUE overrides the catalogue path. It exists for the
   runner's own regression tests (fixture commands) and is not a lane selector.
   Every run made with an override is labelled FIXTURE/noncanonical and never
@@ -77,6 +85,17 @@ CHECK_DIR_PLACEHOLDER = "{check_dir}"
 TIMING_HEADER = "id\tcommand\tstart_utc\tend_utc\telapsed_seconds\texit_code"
 DEPENDENCIES = ("python3", "shellcheck", "node")
 CHILD_CONTROL_VARS = ("QUALITY_TIMINGS", "UNIO_QUALITY_GATE_CATALOGUE")
+# The active outer worker's live status destinations: the engine report
+# channel, the delivery locations and the native adapter-outcome store.
+# Offline catalogue children are local fixtures and must never address the
+# parent task's separate status channels; a fixture wanting one sets its own
+# synthetic destination explicitly.
+CHILD_STATUS_VARS = (
+    "UNIO_TASK_REPORT",
+    "UNIO_DELIVERY_DIR",
+    "UNIO_DELIVERY_BINDING",
+    "UNIO_ADAPTER_OUTCOME",
+)
 TERMINATION_SIGNALS = ("SIGTERM", "SIGHUP")
 REAP_TIMEOUT_SECONDS = 5
 
@@ -239,7 +258,7 @@ def run_gate(data, lanes):
 
     override = os.environ.get("UNIO_QUALITY_GATE_CATALOGUE", "")
     child_env = dict(os.environ)
-    for key in CHILD_CONTROL_VARS:
+    for key in CHILD_CONTROL_VARS + CHILD_STATUS_VARS:
         child_env.pop(key, None)
     child_env.update(
         {
