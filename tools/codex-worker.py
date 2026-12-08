@@ -44,10 +44,12 @@ VIBE_MAX_ENTRIES = 512
 BOUND = 16384
 MAX_STEER_TEXT = 8192
 CHECKIN_TEXT = ('Operator live check-in: reply with one short line describing what you '
-                'are doing right now. Do not start new work, do not change your plan, and '
-                'do not treat this as a new task.\n')
+                'are doing right now, beginning with the token {marker} so the reply can '
+                'be matched to this check-in. Do not start new work, do not change your '
+                'plan, and do not treat this as a new task.\n')
 CHECKIN_WAIT_MAX = 300
 CHECKIN_TAIL_MAX = 100
+CHECKIN_ACTIVITY_BOUND = 512
 WIRE_BOUND = 65536
 ARCHIVE_BOUND = 16 * 1024 * 1024
 RECORD_BOUND = 65536
@@ -1301,11 +1303,18 @@ def session_activity(args, meta, count):
     return records, last, truncated, gap
 
 
-def checkin_reply(args, manifest, session_id, after, request_id, wait):
-    """Observe an assistant reply in the existing output stream after the ack."""
+def checkin_marker(request_id):
+    """Small unique per-request token; only the built-in question asks for it back."""
+    return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
+
+
+def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
+    """Observe a demonstrably correlated reply; unconfirmed output stays activity."""
     output_file = safe_path(Path(args.project) / 'coord/sessions' / f'{session_id}.output.jsonl')
     deadline = time.monotonic() + wait
+    sent_sha = hashlib.sha256(sent_text.encode('utf-8')).hexdigest()
     ack_cursor = None
+    activity = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1315,16 +1324,31 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait):
             continue
         records, _, _, _, _ = read_session_output(output_file, after=after, limit=500)
         if ack_cursor is None:
+            # The acknowledgement must be the exact native record for these bytes.
+            intent_seen = False
             for rec in records:
-                if (rec['kind'] == 'steer' and rec['data'].get('request_id') == request_id
-                        and rec['data'].get('state') == 'accepted'):
+                if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
+                    continue
+                state = rec['data'].get('state')
+                if state == 'intent' and rec['data'].get('sha256') == sent_sha:
+                    intent_seen = True
+                elif state == 'accepted' and intent_seen:
                     ack_cursor = rec['cursor']
                     break
         if ack_cursor is not None:
-            reply = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
-            if reply:
-                return {'state': 'observed', 'cursor': reply[-1]['cursor'],
-                        'text': ''.join(r['data'].get('delta', '') for r in reply)}
+            deltas = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
+            if deltas:
+                text = ''.join(r['data'].get('delta', '') for r in deltas)
+                if marker is not None and marker in text:
+                    return {'state': 'observed', 'cursor': deltas[-1]['cursor'],
+                            'text': text[text.index(marker):]}
+                # Custom --file bytes stay intact, so only their verbatim echo
+                # in assistant output is actual binding evidence for a reply.
+                if sent_text in text:
+                    return {'state': 'observed', 'cursor': deltas[-1]['cursor'], 'text': text}
+                # Unrelated assistant output is activity, never a claimed reply.
+                activity = {'cursor': deltas[-1]['cursor'],
+                            'text': text[-CHECKIN_ACTIVITY_BOUND:]}
         # A finished turn will not reply; stop instead of claiming one later.
         try:
             fresh = session_binding(args, manifest)
@@ -1332,9 +1356,13 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait):
             break
         if fresh is None or fresh['state'] != 'active':
             break
-    follow_after = ack_cursor if ack_cursor is not None else after
-    return {'state': 'unknown', 'waited': wait,
-            'follow': f'unio session output {args.worker} --after {follow_after}'}
+    follow_after = (activity['cursor'] if activity is not None
+                    else ack_cursor if ack_cursor is not None else after)
+    result = {'state': 'unknown', 'waited': wait,
+              'follow': f'unio session output {args.worker} --after {follow_after}'}
+    if activity is not None:
+        result['activity'] = activity
+    return result
 
 
 def checkin_client(args, meta, manifest):
@@ -1376,12 +1404,17 @@ def checkin_client(args, meta, manifest):
         result['follow'] = f'unio session output {args.worker} --after {cursor}'
         return result
     if args.file is not None:
+        # Caller-supplied bytes stay intact: no marker is added, and only a
+        # verbatim echo of these exact bytes can bind a reply to this check-in.
         message_path, created = args.file, None
+        marker, sent_text = None, read_steer_text(args.file)
     else:
+        marker = checkin_marker(request_id)
+        sent_text = CHECKIN_TEXT.format(marker=marker)
         fd, created = tempfile.mkstemp(prefix='unio-checkin-')
         message_path = created
         try:
-            os.write(fd, CHECKIN_TEXT.encode('utf-8'))
+            os.write(fd, sent_text.encode('utf-8'))
         finally:
             os.close(fd)
     try:
@@ -1404,7 +1437,8 @@ def checkin_client(args, meta, manifest):
                 pass
     result['checkin'] = {'request_id': request_id, 'state': send_result['state']}
     if send_result['state'] == 'accepted':
-        result['reply'] = checkin_reply(args, manifest, meta['session_id'], cursor, request_id, wait)
+        result['reply'] = checkin_reply(args, manifest, meta['session_id'], cursor,
+                                        request_id, wait, marker, sent_text)
         if result['reply'].get('state') == 'observed':
             result['follow'] = f"unio session output {args.worker} --after {result['reply']['cursor']}"
         else:
@@ -1583,6 +1617,10 @@ def checkin_present(result):
             elif reply:
                 lines.append(f"reply: not observed within {reply.get('waited')}s "
                              "(Unknown; it may still arrive later)")
+                if reply.get('activity'):
+                    lines.append(f"latest activity: [{reply['activity']['cursor']}] "
+                                  f"{reply['activity']['text']}".rstrip()
+                                  + ' (unconfirmed activity, not a check-in reply)')
         else:
             lines.append(f"check-in: not delivered (state={state}; "
                          f"{result.get('note', 'live input unavailable')})")
