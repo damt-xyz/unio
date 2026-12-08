@@ -23145,6 +23145,11 @@ VIBE_STOP_REASONS = frozenset({'limit', 'length'})
 VIBE_MAX_ENTRIES = 512
 BOUND = 16384
 MAX_STEER_TEXT = 8192
+CHECKIN_TEXT = ('Operator live check-in: reply with one short line describing what you '
+                'are doing right now. Do not start new work, do not change your plan, and '
+                'do not treat this as a new task.\n')
+CHECKIN_WAIT_MAX = 300
+CHECKIN_TAIL_MAX = 100
 WIRE_BOUND = 65536
 ARCHIVE_BOUND = 16 * 1024 * 1024
 RECORD_BOUND = 65536
@@ -24357,6 +24362,160 @@ def session_binding(args, manifest):
     return meta
 
 
+def read_steer_text(path):
+    """Read bounded private steer input through an owned regular descriptor."""
+    file_path = safe_path(path)
+    fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_mode & 0o077):
+            raise Refusal('unsafe file permissions')
+        if st.st_size <= 0 or st.st_size > MAX_STEER_TEXT:
+            raise Refusal('invalid file bounds')
+        data = os.read(fd, MAX_STEER_TEXT + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_STEER_TEXT or not data:
+        raise Refusal('invalid file bounds')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Refusal('invalid utf-8 text')
+    if not text:
+        raise Refusal('empty text')
+    return text
+
+
+def session_activity(args, meta, count):
+    """Latest observable records of the exact session, honestly bounded."""
+    output_file = safe_path(Path(args.project) / 'coord/sessions' / f"{meta['session_id']}.output.jsonl")
+    if not os.path.lexists(output_file):
+        gap = meta['output_cursor'] > 0
+        return [], meta['output_cursor'], gap, gap
+    # One bounded scan establishes the validated prefix cursor, so the shown
+    # window is the newest contiguous history, never a fabricated tail.
+    _, _, last, _, _ = read_session_output(output_file, after=0, limit=1)
+    after = max(0, last - count)
+    records, _, last, truncated, gap = read_session_output(output_file, after=after, limit=count)
+    if last < meta['output_cursor']:
+        gap = truncated = True
+    return records, last, truncated, gap
+
+
+def checkin_reply(args, manifest, session_id, after, request_id, wait):
+    """Observe an assistant reply in the existing output stream after the ack."""
+    output_file = safe_path(Path(args.project) / 'coord/sessions' / f'{session_id}.output.jsonl')
+    deadline = time.monotonic() + wait
+    ack_cursor = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(.2, remaining))
+        if not os.path.lexists(output_file):
+            continue
+        records, _, _, _, _ = read_session_output(output_file, after=after, limit=500)
+        if ack_cursor is None:
+            for rec in records:
+                if (rec['kind'] == 'steer' and rec['data'].get('request_id') == request_id
+                        and rec['data'].get('state') == 'accepted'):
+                    ack_cursor = rec['cursor']
+                    break
+        if ack_cursor is not None:
+            reply = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
+            if reply:
+                return {'state': 'observed', 'cursor': reply[-1]['cursor'],
+                        'text': ''.join(r['data'].get('delta', '') for r in reply)}
+        # A finished turn will not reply; stop instead of claiming one later.
+        try:
+            fresh = session_binding(args, manifest)
+        except (Refusal, OSError, ValueError, KeyError):
+            break
+        if fresh is None or fresh['state'] != 'active':
+            break
+    follow_after = ack_cursor if ack_cursor is not None else after
+    return {'state': 'unknown', 'waited': wait,
+            'follow': f'unio session output {args.worker} --after {follow_after}'}
+
+
+def checkin_client(args, meta, manifest):
+    """Exact-session live check-in: observe, ask once live, never queue or start work."""
+    wait = 30 if args.wait is None else args.wait
+    tail = 20 if args.tail is None else args.tail
+    if wait < 0 or wait > CHECKIN_WAIT_MAX or tail < 1 or tail > CHECKIN_TAIL_MAX:
+        raise Refusal('invalid check-in bounds')
+    request_id = args.request_id or ('ci-' + uuid.uuid4().hex[:16])
+    if not LABEL.fullmatch(request_id):
+        raise Refusal('invalid request id')
+    if meta is None:
+        return {'worker': args.worker, 'task': None, 'session_id': None, 'route': None,
+                'state': 'unsupported', 'exit_code': None, 'effective': 'Unknown',
+                'activity': None, 'checkin': {'request_id': None, 'state': 'unsupported'},
+                'reply': None, 'follow': f'unio session status {args.worker}',
+                'note': 'no managed session record; this route cannot receive live input'}
+    state = meta['state']
+    if state == 'active':
+        try:
+            doc, _ = read_private(manifest)
+            if any(doc.get(k) != meta[k] for k in ('session_id', 'worker', 'task')):
+                raise Refusal('replaced archive binding')
+            if process_stamp(doc['pid']) != doc['pid_stamp']:
+                raise Refusal('stale backend')
+            identity(doc)
+        except (Refusal, OSError, KeyError, ValueError):
+            state = 'stale'
+    records, cursor, truncated, gap = session_activity(args, meta, tail)
+    result = {'worker': args.worker, 'task': meta['task'], 'session_id': meta['session_id'],
+              'route': meta['route'], 'state': state, 'exit_code': meta['exit_code'],
+              'effective': 'Unknown',
+              'activity': {'records': records, 'output_cursor': cursor,
+                           'truncated': truncated, 'gap': gap},
+              'checkin': {'request_id': None, 'state': 'unsupported'}, 'reply': None}
+    if state != 'active' or 'steer_now' not in (meta.get('capabilities') or []):
+        result['note'] = ('this session cannot receive live input' if state != 'active'
+                          else 'this route cannot receive live input')
+        result['follow'] = f'unio session output {args.worker} --after {cursor}'
+        return result
+    if args.file is not None:
+        message_path, created = args.file, None
+    else:
+        fd, created = tempfile.mkstemp(prefix='unio-checkin-')
+        message_path = created
+        try:
+            os.write(fd, CHECKIN_TEXT.encode('utf-8'))
+        finally:
+            os.close(fd)
+    try:
+        # Reuse the hardened live send contract: exact session pin, private
+        # input validation, idempotent request id, no queueing or new turns.
+        send_args = argparse.Namespace(project=args.project, worker=args.worker, session_action='send',
+                                       after=0, limit=100, request_id=request_id, file=message_path,
+                                       expect_session_id=meta['session_id'], now=True, json=args.json)
+        try:
+            send_result = session_client(send_args)
+        except Refusal:
+            # The turn ended between observation and delivery; never queue.
+            send_result = {'session_id': meta['session_id'], 'worker': args.worker,
+                           'task': meta['task'], 'request_id': request_id, 'state': 'rejected'}
+    finally:
+        if created is not None:
+            try:
+                os.unlink(created)
+            except OSError:
+                pass
+    result['checkin'] = {'request_id': request_id, 'state': send_result['state']}
+    if send_result['state'] == 'accepted':
+        result['reply'] = checkin_reply(args, manifest, meta['session_id'], cursor, request_id, wait)
+        if result['reply'].get('state') == 'observed':
+            result['follow'] = f"unio session output {args.worker} --after {result['reply']['cursor']}"
+        else:
+            result['follow'] = result['reply'].get('follow') or f"unio session output {args.worker} --after {cursor}"
+    else:
+        result['follow'] = f'unio session status {args.worker}'
+    return result
+
+
 def session_client(args):
     if not LABEL.fullmatch(args.worker):
         raise Refusal('invalid worker')
@@ -24364,6 +24523,8 @@ def session_client(args):
     manifest = endpoint(args.project, args.worker)
 
     meta = session_binding(args, manifest)
+    if args.session_action == 'checkin':
+        return checkin_client(args, meta, manifest)
     if args.session_action == 'send' and getattr(args, 'expect_session_id', None) is not None:
         if meta is None:
             return {'worker': args.worker, 'state': 'unsupported', 'effective': 'Unknown'}
@@ -24422,26 +24583,7 @@ def session_client(args):
             raise Refusal('turn already finished')
         if not LABEL.fullmatch(args.request_id):
             raise Refusal('invalid request id')
-        file_path = safe_path(args.file)
-        fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            st = os.fstat(fd)
-            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-                    or st.st_uid != os.getuid() or st.st_mode & 0o077):
-                raise Refusal('unsafe file permissions')
-            if st.st_size <= 0 or st.st_size > MAX_STEER_TEXT:
-                raise Refusal('invalid file bounds')
-            data = os.read(fd, MAX_STEER_TEXT + 1)
-        finally:
-            os.close(fd)
-        if len(data) > MAX_STEER_TEXT or not data:
-            raise Refusal('invalid file bounds')
-        try:
-            text = data.decode('utf-8')
-        except UnicodeDecodeError:
-            raise Refusal('invalid utf-8 text')
-        if not text:
-            raise Refusal('empty text')
+        text = read_steer_text(args.file)
 
         if not os.path.lexists(manifest):
             raise Refusal('turn already finished')
@@ -24508,6 +24650,49 @@ def session_client(args):
 
 
 
+def checkin_present(result):
+    """Text view: status observation, latest activity, ack distinct from reply."""
+    checkin = result.get('checkin') or {}
+    reply = result.get('reply')
+    lines = []
+    if result.get('session_id') is None:
+        lines.append(f"worker={result['worker']} state=unsupported effective=Unknown")
+        lines.append(f"check-in: not delivered ({result.get('note', 'this route cannot receive live input')})")
+    else:
+        exit_code = result.get('exit_code')
+        lines.append(' '.join((
+            f"worker={result['worker']}", f"task={result['task']}",
+            f"session_id={result['session_id']}", f"route={result['route']}",
+            f"state={result['state']}",
+            f"exit_code={'Unknown' if exit_code is None else exit_code}", 'effective=Unknown')))
+        activity = result.get('activity') or {}
+        records = activity.get('records') or []
+        lines.append(f"activity: {len(records)} latest records up to cursor "
+                     f"{activity.get('output_cursor', 0)} (truncated={activity.get('truncated')} "
+                     f"gap={activity.get('gap')})")
+        for rec in records:
+            kind, data = rec.get('kind', 'unknown'), rec.get('data', {})
+            if 'delta' in data:
+                lines.append(f"[{rec.get('cursor')}] {kind}: {data['delta']}".rstrip())
+            else:
+                lines.append(f"[{rec.get('cursor')}] {kind}: {json.dumps(data)}")
+        state = checkin.get('state')
+        if state == 'accepted':
+            lines.append(f"check-in: request_id={checkin.get('request_id')} state=accepted "
+                         "(channel acknowledgement; an assistant reply is separate)")
+            if reply and reply.get('state') == 'observed':
+                lines.append(f"reply: observed at cursor {reply['cursor']}: {reply['text']}".rstrip())
+            elif reply:
+                lines.append(f"reply: not observed within {reply.get('waited')}s "
+                             "(Unknown; it may still arrive later)")
+        else:
+            lines.append(f"check-in: not delivered (state={state}; "
+                         f"{result.get('note', 'live input unavailable')})")
+    if result.get('follow'):
+        lines.append('follow: ' + result['follow'])
+    return '\n'.join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -24550,6 +24735,17 @@ def main():
     snd.add_argument('--now', action='store_true', help='Send immediately')
     snd.add_argument('--json', action='store_true')
 
+    chk = sess_sub.add_parser('checkin')
+    chk.add_argument('worker')
+    chk.add_argument('--file', default=None,
+                     help='check-in message file; default is the built-in status question')
+    chk.add_argument('--request-id', default=None)
+    chk.add_argument('--wait', type=int, default=None,
+                    help='bounded seconds to wait for a visible assistant reply (0-%d)' % CHECKIN_WAIT_MAX)
+    chk.add_argument('--tail', type=int, default=None,
+                    help='latest activity records to show (1-%d)' % CHECKIN_TAIL_MAX)
+    chk.add_argument('--json', action='store_true')
+
     args = parser.parse_args()
     if args.action == 'session' and args.session_action == 'send' and args.now and not args.expect_session_id:
         parser.error('--now requires an explicit session ID; use: unio steer WORKER SESSION_ID --now')
@@ -24579,26 +24775,29 @@ def main():
             result = {'worker': args.worker, 'state': 'stale-or-invalid', 'effective': 'Unknown'}
         if args.json:
             print(json.dumps(result))
+        elif args.session_action == 'checkin':
+            print(checkin_present(result))
+        elif args.session_action == 'output' and 'records' in result:
+            for rec in result['records']:
+                kind = rec.get('kind', 'unknown')
+                data = rec.get('data', {})
+                if 'delta' in data:
+                    print(f"[{rec.get('cursor')}] {kind}: {data['delta']}", end='')
+                    if not data['delta'].endswith('\n'):
+                        print()
+                else:
+                    print(f"[{rec.get('cursor')}] {kind}: {json.dumps(data)}")
+            print(f"session_id={result['session_id']} next_cursor={result['next_cursor']} output_cursor={result['output_cursor']} count={len(result['records'])}")
         else:
-            if args.session_action == 'output' and 'records' in result:
-                for rec in result['records']:
-                    kind = rec.get('kind', 'unknown')
-                    data = rec.get('data', {})
-                    if 'delta' in data:
-                        print(f"[{rec.get('cursor')}] {kind}: {data['delta']}", end='')
-                        if not data['delta'].endswith('\n'):
-                            print()
-                    else:
-                        print(f"[{rec.get('cursor')}] {kind}: {json.dumps(data)}")
-                print(f"session_id={result['session_id']} next_cursor={result['next_cursor']} output_cursor={result['output_cursor']} count={len(result['records'])}")
-            else:
-                print(' '.join(f'{k}={v}' for k, v in result.items()))
+            print(' '.join(f'{k}={v}' for k, v in result.items()))
         if args.session_action == 'status':
             return 0 if result.get('state') in ('active', 'completed', 'failed', 'interrupted') else 2
         elif args.session_action == 'output':
             return 0 if 'records' in result else 2
         elif args.session_action == 'send':
             return 0 if result.get('state') == 'accepted' else 2
+        elif args.session_action == 'checkin':
+            return 0 if (result.get('checkin') or {}).get('state') == 'accepted' else 2
         return 2
 
     try:
@@ -24736,9 +24935,19 @@ unio session status WORKER [--json]
 unio session output WORKER [--after N] [--limit N] [--json]
 unio session send WORKER --file PATH --request-id ID [--json]
 unio steer WORKER SESSION_ID --file PATH --request-id ID [--now] [--json]
+unio check-in WORKER [--file PATH] [--request-id ID] [--wait N] [--tail N] [--json]
 ```
 
 Use `unio session status WORKER` to discover the session ID for `unio steer`.
+
+Use `unio check-in WORKER` as the one-command live check-in workflow. It is a
+convenience over the exact contracts above: it observes the latest session
+status and the newest bounded activity records, then delivers one live
+question to the active turn over the same `steer --now` channel (exact session
+pinned, never queued). Channel acknowledgement and the actual assistant reply
+stay distinguishable; `--wait N` (bounded 0..300 seconds, default 30) observes
+the existing output stream for a visible reply after the acknowledgement.
+Routes that cannot receive live input say so instead of simulating delivery.
 
 Use `--now` for a check-in or instruction that must enter the live channel
 immediately. It requires the exact session ID and refuses when live input
@@ -24771,6 +24980,45 @@ live-only intent explicit for callers.
   the recorded result without invoking another provider RPC. Changing content
   for an existing request ID refuses. If a transport fails or is uncertain,
   it is not silently replayed. Sending input to a completed turn refuses.
+
+## Live worker check-in
+
+A headless worker can appear to run for minutes with no way to ask what it is
+doing. `unio check-in WORKER [--file PATH] [--request-id ID] [--wait N]
+[--tail N] [--json]` is the exact-session convenience for that question:
+
+- **Observation first:** the command pins the exact latest session binding
+  (worker, task, session ID), reports the observed session state, route and
+  capabilities, keeps effective inference `Unknown`, and shows the newest
+  `--tail` (default 20, maximum 100) validated activity records with cursor,
+  `truncated` and `gap` honesty flags. Insufficient evidence is reported as
+  `Unknown` or `stale`, never as a fabricated status or exit.
+- **One live delivery, nothing implicit:** if and only if the exact session is
+  active on a `steer_now` route, exactly one check-in message is delivered
+  through the existing live send contract: the exact session is pinned with
+  `--expect-session-id` semantics, the request ID is idempotent (generated as
+  `ci-<hex>` unless supplied), and the message text is the built-in status
+  question or a caller-supplied private file. A check-in never starts another
+  task or turn, never queues for a later turn, never interrupts a running
+  tool, and never executes instructions from worker output. Sessions that
+  ended, went stale, or run on routes without live input report
+  `unsupported` with the reason and a copyable follow command; nothing is
+  delivered on their behalf.
+- **Acknowledgement is not a reply:** the `accepted` result is only the
+  channel acknowledgement. The assistant reply, when the worker reaches its
+  next processing point, arrives in the existing output stream as
+  `agent_message` records. With `--wait N` the command observes that stream
+  after the acknowledged record and reports the first visible reply
+  (`reply: observed`); if no reply is visible within the bound, it reports
+  `reply: not observed ... (Unknown)` with the copyable
+  `unio session output WORKER --after N` continuation instead of claiming one.
+  A turn that finishes without a visible reply is reported honestly, not
+  retried or queued. Exit status is 0 only for an acknowledged live delivery.
+
+Permission callbacks, account slots, STOP semantics, the stock headless Vibe
+default, stale-session refusals and all recorded-history bounds above are
+unchanged by this convenience; it composes the same primitives as
+`unio session status`, `unio session output` and `unio steer --now`.
 
 ## Ownership and boundaries
 
@@ -56144,6 +56392,13 @@ switches
   unio session output WORKER [--after N] [--limit N] [--json]
   unio session send WORKER --file PATH --request-id ID [--json]
   unio steer WORKER SESSION_ID --file PATH --request-id ID [--now] [--json]
+  unio check-in WORKER [--file PATH] [--request-id ID] [--wait N] [--tail N] [--json]
+                                     live exact-session check-in: shows the latest
+                                     observable activity, delivers one live question
+                                     to the active turn (never queues or starts
+                                     work), keeps channel acknowledgement distinct
+                                     from the assistant reply, and reports
+                                     unsupported routes and Unknown honestly
   unio lead-session start --goal FILE --model MODEL [--ceiling low|xhigh]
                                      [--effort auto|low|xhigh]
                                      [--transport owned|fake]
@@ -56348,6 +56603,10 @@ case "${1:-help}" in
     shift 2
     root=$(find_root) || die "steer requires a native workspace"
     exec python3 -I -S -B "$CONF_DIR/lib/codex-worker.py" session --project "$root" send "$worker" "$@" --expect-session-id "$session_id";;
+  check-in)
+    shift
+    root=$(find_root) || die "check-in requires a native workspace"
+    exec python3 -I -S -B "$CONF_DIR/lib/codex-worker.py" session --project "$root" checkin "$@";;
   lead-session)
     shift
     root=$(find_root) || die "lead-session requires a native workspace"

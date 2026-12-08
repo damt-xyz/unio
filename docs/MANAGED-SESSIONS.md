@@ -15,9 +15,19 @@ unio session status WORKER [--json]
 unio session output WORKER [--after N] [--limit N] [--json]
 unio session send WORKER --file PATH --request-id ID [--json]
 unio steer WORKER SESSION_ID --file PATH --request-id ID [--now] [--json]
+unio check-in WORKER [--file PATH] [--request-id ID] [--wait N] [--tail N] [--json]
 ```
 
 Use `unio session status WORKER` to discover the session ID for `unio steer`.
+
+Use `unio check-in WORKER` as the one-command live check-in workflow. It is a
+convenience over the exact contracts above: it observes the latest session
+status and the newest bounded activity records, then delivers one live
+question to the active turn over the same `steer --now` channel (exact session
+pinned, never queued). Channel acknowledgement and the actual assistant reply
+stay distinguishable; `--wait N` (bounded 0..300 seconds, default 30) observes
+the existing output stream for a visible reply after the acknowledgement.
+Routes that cannot receive live input say so instead of simulating delivery.
 
 Use `--now` for a check-in or instruction that must enter the live channel
 immediately. It requires the exact session ID and refuses when live input
@@ -50,6 +60,45 @@ live-only intent explicit for callers.
   the recorded result without invoking another provider RPC. Changing content
   for an existing request ID refuses. If a transport fails or is uncertain,
   it is not silently replayed. Sending input to a completed turn refuses.
+
+## Live worker check-in
+
+A headless worker can appear to run for minutes with no way to ask what it is
+doing. `unio check-in WORKER [--file PATH] [--request-id ID] [--wait N]
+[--tail N] [--json]` is the exact-session convenience for that question:
+
+- **Observation first:** the command pins the exact latest session binding
+  (worker, task, session ID), reports the observed session state, route and
+  capabilities, keeps effective inference `Unknown`, and shows the newest
+  `--tail` (default 20, maximum 100) validated activity records with cursor,
+  `truncated` and `gap` honesty flags. Insufficient evidence is reported as
+  `Unknown` or `stale`, never as a fabricated status or exit.
+- **One live delivery, nothing implicit:** if and only if the exact session is
+  active on a `steer_now` route, exactly one check-in message is delivered
+  through the existing live send contract: the exact session is pinned with
+  `--expect-session-id` semantics, the request ID is idempotent (generated as
+  `ci-<hex>` unless supplied), and the message text is the built-in status
+  question or a caller-supplied private file. A check-in never starts another
+  task or turn, never queues for a later turn, never interrupts a running
+  tool, and never executes instructions from worker output. Sessions that
+  ended, went stale, or run on routes without live input report
+  `unsupported` with the reason and a copyable follow command; nothing is
+  delivered on their behalf.
+- **Acknowledgement is not a reply:** the `accepted` result is only the
+  channel acknowledgement. The assistant reply, when the worker reaches its
+  next processing point, arrives in the existing output stream as
+  `agent_message` records. With `--wait N` the command observes that stream
+  after the acknowledged record and reports the first visible reply
+  (`reply: observed`); if no reply is visible within the bound, it reports
+  `reply: not observed ... (Unknown)` with the copyable
+  `unio session output WORKER --after N` continuation instead of claiming one.
+  A turn that finishes without a visible reply is reported honestly, not
+  retried or queued. Exit status is 0 only for an acknowledged live delivery.
+
+Permission callbacks, account slots, STOP semantics, the stock headless Vibe
+default, stale-session refusals and all recorded-history bounds above are
+unchanged by this convenience; it composes the same primitives as
+`unio session status`, `unio session output` and `unio steer --now`.
 
 ## Ownership and boundaries
 

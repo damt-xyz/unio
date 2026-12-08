@@ -214,6 +214,21 @@ for line in sys.stdin:
         if steer_mode == 'bad_ack':
             emit({'jsonrpc': '2.0', 'id': req_id, 'result': {'accepted': False, 'lastEventId': 9}})
             continue
+        if steer_mode == 'accept_reply':
+            # Accept, then a real assistant reply entry: acknowledgement and reply are distinct.
+            emit({'jsonrpc': '2.0', 'id': req_id, 'result': {'accepted': True, 'lastEventId': 9}})
+            emit({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
+                'eventId': 10, 'sessionId': 'private-vibe-session', 'emittedAt': 10, 'turnId': 'vibe-turn-1',
+                'entry': {'id': 'ci-reply-1', 'sessionId': 'private-vibe-session', 'type': 'message', 'role': 'assistant',
+                          'generationStatus': 'in_progress',
+                          'content': [{'type': 'text', 'text': 'vibe check-in reply: still on the assigned turn\n'}]}
+            }})
+            emit({'jsonrpc': '2.0', 'method': 'history/entryUpdated', 'params': {
+                'eventId': 11, 'sessionId': 'private-vibe-session', 'emittedAt': 11, 'turnId': 'vibe-turn-1',
+                'entryId': 'ci-reply-1',
+                'patch': [{'op': 'replace', 'path': '/generationStatus', 'value': 'completed'}]
+            }})
+            continue
         emit({'jsonrpc': '2.0', 'id': req_id, 'result': {'accepted': True, 'lastEventId': 9}})
         # Echo user steer entry only: acceptance is distinct from an assistant reply.
         emit({'jsonrpc': '2.0', 'method': 'history/entryAdded', 'params': {
@@ -882,6 +897,15 @@ def main():
                                  '--file', str(dummy_file), '--request-id', 'req-now',
                                  '--json', code=2)
             assert json.loads(unsupported.stdout)['state'] == 'unsupported'
+            # Check-in convenience: unsupported routes and invalid bounds refuse before launch.
+            unsupported_ci = json.loads(h.call('check-in', 'legacy', '--json', code=2).stdout)
+            assert unsupported_ci['state'] == 'unsupported'
+            assert unsupported_ci['checkin'] == {'request_id': None, 'state': 'unsupported'}
+            assert 'cannot receive live input' in unsupported_ci['note']
+            assert unsupported_ci['follow'] == 'unio session status legacy'
+            h.call('check-in', 'mock', '--wait', '301', '--json', code=2)
+            h.call('check-in', 'mock', '--tail', '0', '--json', code=2)
+            h.call('check-in', 'bad/label', '--json', code=2)
             assert len(h.messages()) == 0, 'pre-checks emitted provider calls'
             print('ok unsupported routes, invalid bounds, unsafe files refuse before launch', flush=True)
 
@@ -1007,6 +1031,35 @@ def main():
                 assert last['params']['input'][0]['text'] == content
             print('ok full 8KiB UTF-8 and JSON-escaped input delivered unchanged', flush=True)
 
+            # 2b. Exact-session check-in convenience: observation, one live question, ack distinct from reply.
+            ci_file = h.base / 'checkin.txt'
+            ci_file.write_text('what are you doing right now?\n')
+            ci_file.chmod(0o600)
+            ci = json.loads(h.call('check-in', 'mock', '--file', str(ci_file),
+                                   '--request-id', 'ci-01', '--wait', '5', '--json').stdout)
+            assert ci['state'] == 'active' and ci['session_id'] == session_id
+            assert ci['route'] == 'codex-app-server' and ci['effective'] == 'Unknown'
+            assert ci['exit_code'] is None
+            assert ci['checkin'] == {'request_id': 'ci-01', 'state': 'accepted'}
+            assert ci['reply']['state'] == 'observed'
+            assert 'steered: what are you doing right now?' in ci['reply']['text']
+            ci_steer = [m for m in h.messages() if m.get('method') == 'turn/steer'][-1]
+            assert ci_steer['params']['input'][0]['text'] == 'what are you doing right now?\n'
+            ci_kinds = [r['kind'] for r in ci['activity']['records']]
+            assert 'agent_message' in ci_kinds and 'steer' in ci_kinds and 'lifecycle' in ci_kinds
+            # The built-in status question is used when no file is given.
+            ci_default = json.loads(h.call('check-in', 'mock', '--wait', '1', '--json').stdout)
+            assert ci_default['checkin']['state'] == 'accepted'
+            assert ci_default['checkin']['request_id'].startswith('ci-')
+            default_text = [m for m in h.messages() if m.get('method') == 'turn/steer'][-1]['params']['input'][0]['text']
+            assert 'one short line' in default_text and 'Do not start new work' in default_text
+            # Text mode keeps acknowledgement, reply and a copyable follow command distinguishable.
+            ci_text = h.call('check-in', 'mock', '--file', str(ci_file),
+                             '--request-id', 'ci-02', '--wait', '5').stdout
+            assert 'state=active' in ci_text and 'channel acknowledgement' in ci_text
+            assert 'reply: observed' in ci_text and 'follow: unio session output mock --after' in ci_text
+            print('ok exact-session check-in observes activity, asks live, separates ack from reply', flush=True)
+
             h.terminate()
             print('ok live status, active-turn steering, duplicate idempotency, output reconnect', flush=True)
 
@@ -1025,6 +1078,13 @@ def main():
             # Completed source refuses new steering
             before_steer = len([m for m in h.messages() if m.get('method') == 'turn/steer'])
             h.call('session', 'send', 'mock', '--file', str(steer_file), '--request-id', 'steer-late', '--json', code=2)
+            assert len([m for m in h.messages() if m.get('method') == 'turn/steer']) == before_steer
+
+            # A finished session cannot receive live check-in input; nothing is queued.
+            ci_done = json.loads(h.call('check-in', 'mock', '--json', code=2).stdout)
+            assert ci_done['state'] == 'interrupted' and ci_done['session_id'] == session_id
+            assert ci_done['checkin'] == {'request_id': None, 'state': 'unsupported'}
+            assert 'cannot receive live input' in ci_done['note']
             assert len([m for m in h.messages() if m.get('method') == 'turn/steer']) == before_steer
 
             # Observation works under STOP
@@ -1085,6 +1145,12 @@ def main():
                                             '--file', str(dummy_file), '--request-id', 'vibe-stock',
                                             '--json', code=2).stdout)
             assert stock_steer['state'] == 'unsupported'
+            assert len(h.vibe_messages()) == 0
+            # Stock headless Vibe check-in reports unsupported without launching app-server.
+            stock_ci = json.loads(h.call('check-in', 'vibestock', '--json', code=2).stdout)
+            assert stock_ci['state'] == 'unsupported'
+            assert stock_ci['checkin'] == {'request_id': None, 'state': 'unsupported'}
+            assert 'cannot receive live input' in stock_ci['note']
             assert len(h.vibe_messages()) == 0
 
             # Owner hold blocks managed Vibe admission before launching vibe-app-server.
@@ -1203,6 +1269,47 @@ def main():
                    '--request-id', 'vibe-late', '--json', code=2)
             assert len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer']) == before_late
             print('ok managed Vibe live steer, capabilities, privacy, callback refusal and idempotency', flush=True)
+
+            # 6b. Managed Vibe check-in: acknowledgement, then a visible and distinct reply.
+            before_ci = len(h.vibe_messages())
+            h.start_worker('vibemgd', mode='hold', mode_env='FAKE_VIBE_MODE',
+                           extra={'FAKE_VIBE_STEER_MODE': 'accept_reply'})
+            vci = json.loads(h.call('check-in', 'vibemgd', '--request-id', 'ci-vibe-01',
+                                     '--wait', '5', '--json').stdout)
+            assert vci['state'] == 'active' and vci['route'] == 'vibe-app-server'
+            assert vci['session_id'].startswith('sess-') and vci['effective'] == 'Unknown'
+            assert vci['checkin'] == {'request_id': 'ci-vibe-01', 'state': 'accepted'}
+            assert vci['reply']['state'] == 'observed'
+            assert 'vibe check-in reply' in vci['reply']['text']
+            # Ack and reply are distinct records in the existing output stream.
+            vci_out = json.loads(h.call('session', 'output', 'vibemgd', '--json').stdout)
+            ack_recs = [r for r in vci_out['records'] if r['kind'] == 'steer' and r['data'].get('state') == 'accepted']
+            assert ack_recs and vci['reply']['cursor'] > ack_recs[-1]['cursor']
+            reply_recs = [r for r in vci_out['records'] if r['kind'] == 'agent_message' and r['cursor'] > ack_recs[-1]['cursor']]
+            assert ''.join(r['data']['delta'] for r in reply_recs) == vci['reply']['text']
+            ci_msgs = [m for m in h.vibe_messages()[before_ci:] if m.get('method') == 'turn/steer']
+            assert len(ci_msgs) == 1 and 'one short line' in ci_msgs[0]['params']['message'][0]['text']
+            # Text mode labels acknowledgement and reply separately with a copyable follow command.
+            ci_text = h.call('check-in', 'vibemgd', '--request-id', 'ci-vibe-02', '--wait', '5').stdout
+            assert 'channel acknowledgement' in ci_text and 'reply: observed' in ci_text
+            assert 'follow: unio session output vibemgd --after' in ci_text
+            # No visible reply within a bounded wait stays honestly Unknown, never fabricated.
+            h.terminate(worker='vibemgd')
+            h.start_worker('vibemgd', mode='hold', mode_env='FAKE_VIBE_MODE')
+            noreply = json.loads(h.call('check-in', 'vibemgd', '--request-id', 'ci-vibe-none',
+                                        '--wait', '1', '--json').stdout)
+            assert noreply['checkin']['state'] == 'accepted'
+            assert noreply['reply']['state'] == 'unknown' and 'text' not in noreply['reply']
+            assert noreply['follow'].startswith('unio session output vibemgd --after ')
+            # A finished session cannot receive live check-in input; nothing is queued or sent.
+            h.terminate(worker='vibemgd')
+            steers_done = len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer'])
+            done_ci = json.loads(h.call('check-in', 'vibemgd', '--json', code=2).stdout)
+            assert done_ci['state'] == 'interrupted'
+            assert done_ci['checkin'] == {'request_id': None, 'state': 'unsupported'}
+            assert 'cannot receive live input' in done_ci['note']
+            assert len([m for m in h.vibe_messages() if m.get('method') == 'turn/steer']) == steers_done
+            print('ok managed Vibe check-in ack then visible reply, honest Unknown, finished refusal', flush=True)
 
             # Vibe observed exits: clean completion, limit stopReason, failed turn, crash exit, premature silent zero.
             for mode, code, expected_state in (
