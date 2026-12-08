@@ -12,6 +12,13 @@ process or turn operation (contract 0532-ADAPTIVE-LEAD-ADMISSION-V4 and
 - tier limits and native active slot counts (counting the registered lead exactly once);
 - atomic short policy transaction + non-blocking owned lease lock (coord/.locks/lead-session.lock);
 - setter guard preventing lead/account changes during an active owned invocation.
+
+The guided setup offered at an interactive managed lead start applies its
+explicitly confirmed proposals only through this module's native setter
+shim: it runs the real native policy CLI (the installed unio runner) so
+the engine's own transaction lock, busy-state guards, real account
+mappings, holds and capacity limits always decide; a refusal or a partial
+apply is the engine's honest verdict, reported as-is.
 """
 import contextlib
 import datetime
@@ -20,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import time
 
 MAX_POLICY_BYTES = 65536  # native work-policy MAX_STATE parity; oversize still fails closed
@@ -458,3 +466,82 @@ def lead_session_guard(root):
                 pass
     finally:
         os.close(fd)
+
+
+# Guided setup (issue #31): the only supported settings are the exact native
+# policy setter commands the read-only onboarding planner proposes. Anything
+# else — init, grants, auth, provider configuration — is refused here.
+GUIDED_PACES = ('fast', 'balanced', 'thorough')
+GUIDED_SETTER_TIMEOUT = 60
+GUIDED_MESSAGE_BOUND = 512
+
+
+def check_guided_setter_argv(argv):
+    """Validate one proposed plan command as a supported native setter.
+
+    Accepts exactly the bounded argv shapes `unio mode`, `unio tier`,
+    `unio account` and `unio lead` emit; every other command refuses.
+    """
+    if (not isinstance(argv, (list, tuple)) or len(argv) < 2
+            or any(not isinstance(item, str) or not item for item in argv)):
+        raise Refusal('unsupported guided-setup command: %r' % (argv,))
+    if argv[0] != 'unio':
+        raise Refusal('guided setup applies only native unio commands: %r'
+                      % (argv,))
+    name = argv[1]
+    if name == 'mode':
+        if len(argv) != 3 or argv[2] not in GUIDED_PACES:
+            raise Refusal('unsupported guided mode command: %r'
+                          % (list(argv[1:]),))
+    elif name == 'tier':
+        if len(argv) != 3 or argv[2] not in TIERS:
+            raise Refusal('unsupported guided tier command: %r'
+                          % (list(argv[1:]),))
+    elif name == 'account':
+        if len(argv) != 4:
+            raise Refusal('unsupported guided account command: %r'
+                          % (list(argv[1:]),))
+        check_label(argv[2], 'account agent')
+        check_label(argv[3], 'account group')
+    elif name == 'lead':
+        if len(argv) != 3:
+            raise Refusal('unsupported guided lead command: %r'
+                          % (list(argv[1:]),))
+        if argv[2] != 'none':
+            check_label(argv[2], 'lead agent')
+    else:
+        raise Refusal('unsupported guided-setup command: %r'
+                      % (list(argv[1:]),))
+
+
+def run_guided_setter(root, runner, argv, timeout=GUIDED_SETTER_TIMEOUT):
+    """Apply one confirmed proposal through the real native policy CLI.
+
+    The native `unio mode/tier/account/lead` setters are the policy API:
+    they enforce the project transaction lock, busy-state guards, real
+    account mappings, holds and capacity limits themselves, so a refusal
+    here is the engine's own honest verdict. Returns (applied, bounded
+    message); invalid proposals or an unavailable runner refuse before
+    anything runs.
+    """
+    check_control_path(root, 'coord')
+    check_guided_setter_argv(list(argv))
+    if (not isinstance(runner, str) or not runner
+            or not runner.startswith(os.sep)):
+        raise Refusal('native policy runner unavailable; guided setup '
+                      'applied nothing')
+    resolved = os.path.realpath(runner)
+    if (not os.path.isfile(resolved) or not os.access(resolved, os.X_OK)):
+        raise Refusal('native policy runner unavailable; guided setup '
+                      'applied nothing: %s' % runner)
+    try:
+        result = subprocess.run([resolved] + list(argv)[1:], cwd=str(root),
+                               capture_output=True, text=True,
+                               timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, 'native policy command timed out'
+    except OSError as exc:
+        return False, 'native policy command failed to run: %s' % exc
+    message = ' '.join(((result.stdout or '') + ' ' + (result.stderr or ''))
+                       .split())
+    return result.returncode == 0, message[:GUIDED_MESSAGE_BOUND]

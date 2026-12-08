@@ -27209,6 +27209,19 @@ Guarantees kept by this controller:
   proxy child, keep strictly additive state under
   `coord/lead-session-attach/` and change nothing about the owned
   `start`/`run` behaviour above;
+- an interactive managed `start` (TTY stdin and stdout, human text output,
+  no existing workspace owner session) may offer the read-only onboarding
+  planner's guided setup before admission: the same four basic questions
+  (tools/subscriptions, lead, goal, pace), a current-versus-proposed
+  preview, and an explicit confirmation; only confirmed supported
+  settings are applied through the real native policy setters, every
+  applied or refused proposal is reported honestly, and opening or
+  skipping the offer applies nothing, calls no provider, starts no
+  worker and never changes the requested CLI model or lead. The first
+  interactive start offers the setup; later interactive starts show a
+  short summary and may reopen it. JSON output, redirected input,
+  existing started sessions, attach flows, help and automation never
+  wait for answers;
 - a `run` keeps its owned app-server alive until the turn's terminal
   event or a bounded `--turn-wait` deadline (default 3600s; 0 refuses
   before launch because the process cannot outlive the command). At the
@@ -28735,10 +28748,213 @@ def _refuse_owner_replacement(root):
                       '(%s)' % (sid, turn['turn_id'], hint))
 
 
+def _guided_load_planner():
+    """The embedded read-only onboarding planner, or None when absent."""
+    try:
+        return _load_module('unio_onboarding', 'onboarding.py')
+    except OSError:
+        return None
+
+
+def _guided_ask(prompt):
+    """One bounded interactive answer; ended input declines honestly."""
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        return 'n'
+
+
+def _guided_prior_sessions(root):
+    """True when this workspace ever recorded a managed lead session."""
+    try:
+        names = os.listdir(ml.safe_path(Path(root) / 'coord'
+                                        / 'lead-effort'))
+    except (OSError, ml.Refusal):
+        return False
+    return any(name.endswith('.json')
+               and ml.SESSION_ID.fullmatch(name[:-len('.json')])
+               for name in names)
+
+
+def _guided_current_lines(root, ob):
+    """Honest short current-choices summary (read-only planner state)."""
+    current = ob.read_current_policy(root)
+    if current['present'] and current['doc']:
+        doc = current['doc']
+        return ['current  : mode %s (%s), tier %s, lead %s, accounts %s'
+                % (doc['mode'], ob.MODE_TO_PACE[doc['mode']], doc['tier'],
+                   doc['lead_agent'] or 'none',
+                   json.dumps(doc['accounts'], sort_keys=True))]
+    if current['present']:
+        return ['current  : unreadable — ' + (current['error']
+                                              or 'unknown state')]
+    return ['current  : no coord/work-policy.json yet (missing policy '
+            'uses native defaults: mode medium/balanced, tier low, lead '
+            'none, accounts {})']
+
+
+def _guided_preview(plan):
+    """Current versus proposed choices, before any confirmation."""
+    current = plan['current']
+    proposed = plan['proposed']
+    print('== guided setup: current versus proposed (preview only; '
+          'nothing applied yet) ==')
+    if plan['project']['inside_project'] and current['present'] \
+            and current['mode']:
+        print('current  : mode %s (%s), tier %s, lead %s, accounts %s'
+              % (current['mode'], current['public_pace'], current['tier'],
+                 current['lead'] or 'none',
+                 json.dumps(current['accounts'], sort_keys=True)))
+    elif plan['project']['inside_project'] and not current['present']:
+        print('current  : no coord/work-policy.json yet (missing policy '
+              'uses defaults: mode medium/balanced, tier low, lead none, '
+              'accounts {})')
+    elif plan['project']['inside_project']:
+        print('current  : unreadable — ' + (current['error']
+                                            or 'unknown state'))
+    else:
+        print('current  : not a Unio project (new-project defaults '
+              'proposed)')
+    print('proposed : pace %s (stored mode %s), tier %s'
+          % (proposed['pace'].capitalize() if proposed['pace']
+             else 'Unknown',
+             proposed['stored_mode'] or 'Unknown',
+             proposed['tier'] or 'Unknown'))
+    print('           lead: %s (%s)'
+          % (proposed['lead'] or 'Unknown', proposed['lead_source']))
+    print('           groups: ' + (', '.join(
+        '%s=%s' % (name, group or 'Unknown')
+        for name, group in sorted(proposed['budget_groups'].items()))
+        or 'Unknown'))
+    print('commands : applied only after explicit confirmation:')
+    for item in plan['commands']:
+        print('  $ ' + item['shell'])
+    if proposed['lead'] is not None and proposed['lead'] != 'codex':
+        print('note     : this managed lead start requires the registered '
+              'lead to be codex; it refuses honestly while %s is '
+              'registered instead' % proposed['lead'])
+    print('note     : coordination pace and tier are separate from the '
+          'requested reasoning effort; --model, --ceiling and --effort '
+          'are unchanged by this setup')
+    print('note     : run `unio onboard` anytime for the full read-only '
+          'plan, Unknowns and copyable starter prompt')
+
+
+def _guided_apply(root, plan):
+    """Apply the confirmed proposals through the real native setters."""
+    commands = plan['commands']
+    runner = os.environ.get('UNIO_RUNNER')
+    applied, refused = [], []
+    failure = None
+    for item in commands:
+        try:
+            ok, message = lp.run_guided_setter(root, runner, item['argv'])
+        except (lp.Refusal, OSError) as exc:
+            failure = str(exc)
+            break
+        (applied if ok else refused).append((item['shell'], message))
+    for shell, _ in applied:
+        print('  applied: ' + shell)
+    for shell, message in refused:
+        print('  refused: ' + shell + ((' — ' + message) if message else ''))
+    if failure is not None:
+        print('unio lead-session: guided setup stopped at a native policy '
+              'failure: ' + failure)
+    print('unio lead-session: guided setup applied %d of %d proposed '
+          'setting(s)%s; the requested model is unchanged and the native '
+          'admission still decides this start'
+          % (len(applied), len(commands),
+             '' if not refused
+             else ' (%d refused by the native policy engine)' % len(refused)))
+
+
+def _guided_run(ob, root, args, goal_text):
+    """The four-question flow, the preview and the confirmed apply."""
+    context = {'root': root,
+               'agents': ob.read_agents_metadata(root),
+               'current': ob.read_current_policy(root)}
+    banner = ('unio lead-session: guided setup reuses the read-only '
+              '`unio onboard` planner: the same four basic questions, then '
+              'a preview; nothing is applied until you explicitly '
+              'confirm.')
+    goal_default = goal_text.strip() if goal_text else None
+    raw = ob.interactive_answers(context, banner=banner,
+                                 goal_default=goal_default)
+    answers = ob.normalize_answers(
+        dict(raw, schema_version=ob.SCHEMA_VERSION))
+    plan = ob.build_plan(answers, context)
+    _guided_preview(plan)
+    if plan['diagnostic']:
+        print('unio lead-session: the existing work-policy is unreadable '
+              'or malformed, so no settings are proposed; reconcile '
+              'coord/work-policy.json first (nothing was applied)')
+        return
+    if not plan['commands']:
+        print('unio lead-session: existing choices already match the '
+              'proposal; nothing to apply (nothing was changed)')
+        return
+    if _guided_ask('Apply the proposed settings now through the native '
+                   'policy engine? [y/N] ') not in ('y', 'yes'):
+        print('unio lead-session: declined; nothing was applied (the '
+              'requested model and the native admission are unchanged)')
+        return
+    _guided_apply(root, plan)
+
+
+def _guided_setup(root, args, goal_text):
+    """Offer the onboarding planner's guided setup at a managed start.
+
+    Only an interactive human start ever reaches this: JSON output,
+    redirected input, existing started sessions, attach flows, help and
+    automation behave exactly as before and never wait for answers.
+    Opening or skipping the offer changes no settings, calls no provider,
+    starts no worker and never changes the requested CLI model or lead;
+    supported settings are applied only through the real native policy
+    setters after an explicit confirmation, with every applied or
+    refused proposal reported honestly.
+    """
+    if args.json or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return
+    try:
+        owner = _load_owner(root)
+    except (Refusal, ml.Refusal):
+        return  # an unreadable owner record refuses in _cmd_start instead
+    if owner is not None:
+        return  # an existing started session never waits for answers
+    ob = _guided_load_planner()
+    if ob is None:
+        print('unio lead-session: guided setup unavailable (onboarding '
+              'planner missing; reinstall the same complete release); '
+              'nothing was applied')
+        return
+    if not _guided_prior_sessions(root):
+        print('unio lead-session: first managed lead start in this '
+              'workspace.')
+        choice = _guided_ask(
+            '  Run guided setup first (tools/subscriptions, lead, goal, '
+            'pace; current versus proposed choices; applied only after '
+            'explicit confirmation)? [Y/n] ')
+        if choice not in ('', 'y', 'yes'):
+            print('unio lead-session: guided setup skipped; nothing was '
+                  'applied (the requested model and the native admission '
+                  'are unchanged)')
+            return
+    else:
+        print('unio lead-session: later managed lead start in this '
+              'workspace.')
+        for line in _guided_current_lines(root, ob):
+            print('  ' + line)
+        choice = _guided_ask('  Reopen guided setup? [y/N] ')
+        if choice not in ('y', 'yes'):
+            return
+    _guided_run(ob, root, args, goal_text)
+
+
 def _cmd_start(root, args):
     goal = _read_input(args.goal, MAX_INPUT_BYTES)
     goal_sha = hashlib.sha256(goal.encode('utf-8')).hexdigest()
     _refuse_owner_replacement(root)
+    _guided_setup(root, args, goal)
     if args.ceiling not in pe.RANK:
         raise Refusal('ceiling must be a known effort no higher than xhigh')
     if args.ceiling not in pe.INTERFACE_EFFORTS:
@@ -29789,7 +30005,9 @@ def build_parser():
     sub = parser.add_subparsers(dest='command', required=True)
 
     start = sub.add_parser('start', help='explicit owner start with a goal '
-                                         'file, model and adaptive effort')
+                                         'file, model and adaptive effort '
+                                         '(an interactive first start may '
+                                         'offer guided setup)')
     start.add_argument('--goal', required=True, help='owner goal file')
     start.add_argument('--model', required=True, help='owned model id')
     start.add_argument('--route', default=ROUTE_DEFAULT)
@@ -30635,6 +30853,13 @@ process or turn operation (contract 0532-ADAPTIVE-LEAD-ADMISSION-V4 and
 - tier limits and native active slot counts (counting the registered lead exactly once);
 - atomic short policy transaction + non-blocking owned lease lock (coord/.locks/lead-session.lock);
 - setter guard preventing lead/account changes during an active owned invocation.
+
+The guided setup offered at an interactive managed lead start applies its
+explicitly confirmed proposals only through this module's native setter
+shim: it runs the real native policy CLI (the installed unio runner) so
+the engine's own transaction lock, busy-state guards, real account
+mappings, holds and capacity limits always decide; a refusal or a partial
+apply is the engine's honest verdict, reported as-is.
 """
 import contextlib
 import datetime
@@ -30643,6 +30868,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import time
 
 MAX_POLICY_BYTES = 65536  # native work-policy MAX_STATE parity; oversize still fails closed
@@ -31081,6 +31307,85 @@ def lead_session_guard(root):
                 pass
     finally:
         os.close(fd)
+
+
+# Guided setup (issue #31): the only supported settings are the exact native
+# policy setter commands the read-only onboarding planner proposes. Anything
+# else — init, grants, auth, provider configuration — is refused here.
+GUIDED_PACES = ('fast', 'balanced', 'thorough')
+GUIDED_SETTER_TIMEOUT = 60
+GUIDED_MESSAGE_BOUND = 512
+
+
+def check_guided_setter_argv(argv):
+    """Validate one proposed plan command as a supported native setter.
+
+    Accepts exactly the bounded argv shapes `unio mode`, `unio tier`,
+    `unio account` and `unio lead` emit; every other command refuses.
+    """
+    if (not isinstance(argv, (list, tuple)) or len(argv) < 2
+            or any(not isinstance(item, str) or not item for item in argv)):
+        raise Refusal('unsupported guided-setup command: %r' % (argv,))
+    if argv[0] != 'unio':
+        raise Refusal('guided setup applies only native unio commands: %r'
+                      % (argv,))
+    name = argv[1]
+    if name == 'mode':
+        if len(argv) != 3 or argv[2] not in GUIDED_PACES:
+            raise Refusal('unsupported guided mode command: %r'
+                          % (list(argv[1:]),))
+    elif name == 'tier':
+        if len(argv) != 3 or argv[2] not in TIERS:
+            raise Refusal('unsupported guided tier command: %r'
+                          % (list(argv[1:]),))
+    elif name == 'account':
+        if len(argv) != 4:
+            raise Refusal('unsupported guided account command: %r'
+                          % (list(argv[1:]),))
+        check_label(argv[2], 'account agent')
+        check_label(argv[3], 'account group')
+    elif name == 'lead':
+        if len(argv) != 3:
+            raise Refusal('unsupported guided lead command: %r'
+                          % (list(argv[1:]),))
+        if argv[2] != 'none':
+            check_label(argv[2], 'lead agent')
+    else:
+        raise Refusal('unsupported guided-setup command: %r'
+                      % (list(argv[1:]),))
+
+
+def run_guided_setter(root, runner, argv, timeout=GUIDED_SETTER_TIMEOUT):
+    """Apply one confirmed proposal through the real native policy CLI.
+
+    The native `unio mode/tier/account/lead` setters are the policy API:
+    they enforce the project transaction lock, busy-state guards, real
+    account mappings, holds and capacity limits themselves, so a refusal
+    here is the engine's own honest verdict. Returns (applied, bounded
+    message); invalid proposals or an unavailable runner refuse before
+    anything runs.
+    """
+    check_control_path(root, 'coord')
+    check_guided_setter_argv(list(argv))
+    if (not isinstance(runner, str) or not runner
+            or not runner.startswith(os.sep)):
+        raise Refusal('native policy runner unavailable; guided setup '
+                      'applied nothing')
+    resolved = os.path.realpath(runner)
+    if (not os.path.isfile(resolved) or not os.access(resolved, os.X_OK)):
+        raise Refusal('native policy runner unavailable; guided setup '
+                      'applied nothing: %s' % runner)
+    try:
+        result = subprocess.run([resolved] + list(argv)[1:], cwd=str(root),
+                               capture_output=True, text=True,
+                               timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, 'native policy command timed out'
+    except OSError as exc:
+        return False, 'native policy command failed to run: %s' % exc
+    message = ' '.join(((result.stdout or '') + ' ' + (result.stderr or ''))
+                       .split())
+    return result.returncode == 0, message[:GUIDED_MESSAGE_BOUND]
 UNIO_LEAD_SESSION_POLICY_PY
 cat > "$CONF_DIR/lib/lead-session-attach.py" <<'UNIO_LEAD_SESSION_ATTACH_PY'
 #!/usr/bin/env python3
@@ -56611,6 +56916,9 @@ case "${1:-help}" in
     shift
     root=$(find_root) || die "lead-session requires a native workspace"
     export UNIO_CONF_DIR="$CONF_DIR"
+    # Guided setup at an interactive managed start applies confirmed
+    # settings only through this real native policy CLI (issue #31).
+    export UNIO_RUNNER="$(realpath -- "${BASH_SOURCE[0]}")"
     exec python3 -I -S -B "$CONF_DIR/lib/lead-session.py" --project "$root" "$@";;
   experience) shift; cmd_experience "$@";;
   dispatch) shift; cmd_dispatch "$@";;
@@ -61557,12 +61865,19 @@ def ask_valid(prompt, validate, error):
     fail('too many invalid answers; no plan was produced')
 
 
-def interactive_answers(context):
+def interactive_answers(context, banner=None, goal_default=None):
     """Four basic questions in owner order; conditional follow-ups only
-    where needed; advanced settings optional."""
+    where needed; advanced settings optional.
+
+    The optional banner replaces the opening read-only notice (the
+    interactive managed lead start reuses this flow with its own honest
+    notice), and an optional bounded goal_default lets an empty answer
+    keep an existing goal (for example the requested goal file text);
+    an unusable default is dropped, never trimmed into a different
+    meaning."""
     detected = context['agents']['names']
-    out('unio onboard: read-only plan; nothing will be applied, written '
-        'or launched.')
+    out(banner or ('unio onboard: read-only plan; nothing will be '
+                   'applied, written or launched.'))
     shown = ', '.join(detected) if detected else '(no configured agents found)'
     default = ' (Enter = all detected)' if detected else ''
     raw = ask_valid(
@@ -61601,12 +61916,31 @@ def interactive_answers(context):
     if lead is None:
         fail('too many invalid answers; no plan was produced')
 
-    goal = ask_valid(
-        '3. What do you want to build or improve?\n   goal: ',
-        lambda v: bool(v) and len(v) <= MAX_GOAL
-        and is_plain_text(v),
-        'goal must be nonempty printable text of at most %d characters'
-        % MAX_GOAL)
+    if goal_default is not None and (not is_plain_text(goal_default)
+                                     or len(goal_default) > MAX_GOAL):
+        goal_default = None
+    if goal_default:
+        shown = goal_default if len(goal_default) <= 60 \
+            else goal_default[:57] + '...'
+        goal_prompt = ('3. What do you want to build or improve?\n'
+                       '   goal (Enter = keep the existing goal: %s): '
+                       % shown)
+
+        def goal_valid(value, default=goal_default):
+            text = value or default
+            return bool(text) and len(text) <= MAX_GOAL \
+                and is_plain_text(text)
+    else:
+        goal_prompt = '3. What do you want to build or improve?\n   goal: '
+
+        def goal_valid(value):
+            return bool(value) and len(value) <= MAX_GOAL \
+                and is_plain_text(value)
+    goal = ask_valid(goal_prompt, goal_valid,
+                     'goal must be nonempty printable text of at most %d '
+                     'characters' % MAX_GOAL)
+    if not goal:
+        goal = goal_default
 
     out('4. How would you prefer to work?')
     out('   1. ' + PACE_DESCRIPTIONS['fast'])

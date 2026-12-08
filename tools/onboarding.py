@@ -951,12 +951,19 @@ def ask_valid(prompt, validate, error):
     fail('too many invalid answers; no plan was produced')
 
 
-def interactive_answers(context):
+def interactive_answers(context, banner=None, goal_default=None):
     """Four basic questions in owner order; conditional follow-ups only
-    where needed; advanced settings optional."""
+    where needed; advanced settings optional.
+
+    The optional banner replaces the opening read-only notice (the
+    interactive managed lead start reuses this flow with its own honest
+    notice), and an optional bounded goal_default lets an empty answer
+    keep an existing goal (for example the requested goal file text);
+    an unusable default is dropped, never trimmed into a different
+    meaning."""
     detected = context['agents']['names']
-    out('unio onboard: read-only plan; nothing will be applied, written '
-        'or launched.')
+    out(banner or ('unio onboard: read-only plan; nothing will be '
+                   'applied, written or launched.'))
     shown = ', '.join(detected) if detected else '(no configured agents found)'
     default = ' (Enter = all detected)' if detected else ''
     raw = ask_valid(
@@ -995,12 +1002,31 @@ def interactive_answers(context):
     if lead is None:
         fail('too many invalid answers; no plan was produced')
 
-    goal = ask_valid(
-        '3. What do you want to build or improve?\n   goal: ',
-        lambda v: bool(v) and len(v) <= MAX_GOAL
-        and is_plain_text(v),
-        'goal must be nonempty printable text of at most %d characters'
-        % MAX_GOAL)
+    if goal_default is not None and (not is_plain_text(goal_default)
+                                     or len(goal_default) > MAX_GOAL):
+        goal_default = None
+    if goal_default:
+        shown = goal_default if len(goal_default) <= 60 \
+            else goal_default[:57] + '...'
+        goal_prompt = ('3. What do you want to build or improve?\n'
+                       '   goal (Enter = keep the existing goal: %s): '
+                       % shown)
+
+        def goal_valid(value, default=goal_default):
+            text = value or default
+            return bool(text) and len(text) <= MAX_GOAL \
+                and is_plain_text(text)
+    else:
+        goal_prompt = '3. What do you want to build or improve?\n   goal: '
+
+        def goal_valid(value):
+            return bool(value) and len(value) <= MAX_GOAL \
+                and is_plain_text(value)
+    goal = ask_valid(goal_prompt, goal_valid,
+                     'goal must be nonempty printable text of at most %d '
+                     'characters' % MAX_GOAL)
+    if not goal:
+        goal = goal_default
 
     out('4. How would you prefer to work?')
     out('   1. ' + PACE_DESCRIPTIONS['fast'])
