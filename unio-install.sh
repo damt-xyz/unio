@@ -24410,8 +24410,19 @@ def checkin_marker(request_id):
     return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
 
 
+def checkin_status_text(text, marker):
+    """Marker plus the substantive status after it; a marker-only chunk or
+    punctuation/formatting only is not yet a useful check-in reply."""
+    if marker is None:
+        return None
+    at = text.find(marker)
+    if at < 0 or not any(ch.isalnum() for ch in text[at + len(marker):]):
+        return None
+    return text[at:]
+
+
 def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
-    """Observe a demonstrably correlated reply; unconfirmed output stays activity."""
+    """Observe a demonstrably correlated reply with status text; unconfirmed output stays activity."""
     output_file = safe_path(Path(args.project) / 'coord/sessions' / f'{session_id}.output.jsonl')
     deadline = time.monotonic() + wait
     sent_sha = hashlib.sha256(sent_text.encode('utf-8')).hexdigest()
@@ -24441,9 +24452,13 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
             deltas = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
             if deltas:
                 text = ''.join(r['data'].get('delta', '') for r in deltas)
-                if marker is not None and marker in text:
+                status = checkin_status_text(text, marker)
+                if status is not None:
                     return {'state': 'observed', 'cursor': deltas[-1]['cursor'],
-                            'text': text[text.index(marker):]}
+                            'text': status}
+                # A stream can hold only the marker so far: without status
+                # text after it there is no useful reply yet, so the bounded
+                # wait continues and the partial output stays activity.
                 # Caller-owned --file bytes stay intact, and the transport
                 # attaches no response to this request, so assistant text --
                 # even an exact echo inside unrelated output -- is unconfirmed

@@ -2,6 +2,7 @@
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
 """Managed session CLI test suite: status, output reconnect, and steering."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,18 @@ for line in sys.stdin:
         reply = os.environ.get('FAKE_STEER_REPLY')
         if reply is None:
             reply = f'steered: {steer_input}\n'
+        stream = os.environ.get('FAKE_STEER_REPLY_STREAM')
+        if stream:
+            # A streamed check-in reply: the correlated marker arrives first,
+            # real status only in a later delta; marker-only never completes.
+            marker_prefix = 'beginning with the token '
+            marker = (steer_input.split(marker_prefix, 1)[1].split(' ', 1)[0]
+                      if marker_prefix in steer_input else 'ci-unmarked')
+            emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':marker}})
+            time.sleep(float(os.environ.get('FAKE_STEER_STREAM_DELAY', '0.5')))
+            if stream == 'marker_status':
+                emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':' still on the assigned turn after the marker\n'}})
+            continue
         emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':reply}})
         continue
     else: raise AssertionError(method)
@@ -1131,6 +1144,27 @@ def main():
             assert neg['follow'] == 'unio session output mock --after ' + str(neg['reply']['activity']['cursor'])
             h.terminate()
             print('ok custom check-in bytes inside unrelated output stay unconfirmed activity', flush=True)
+
+            # 3c. Streamed check-in replies: a marker-only chunk is not yet a
+            # useful reply, so observed arrives only once real status follows
+            # the marker; a marker alone until the deadline stays Unknown.
+            stream_marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:ci-stream').hexdigest()[:12]
+            h.start('hold', extra={'FAKE_STEER_REPLY_STREAM': 'marker_status'})
+            streamed = json.loads(h.call('check-in', 'mock', '--request-id', 'ci-stream',
+                                         '--wait', '5', '--json').stdout)
+            assert streamed['checkin'] == {'request_id': 'ci-stream', 'state': 'accepted'}
+            assert streamed['reply']['state'] == 'observed'
+            assert streamed['reply']['text'] == stream_marker + ' still on the assigned turn after the marker\n'
+            h.terminate()
+            h.start('hold', extra={'FAKE_STEER_REPLY_STREAM': 'marker_only'})
+            mark_marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:ci-mark').hexdigest()[:12]
+            marker_only = json.loads(h.call('check-in', 'mock', '--request-id', 'ci-mark',
+                                            '--wait', '1', '--json').stdout)
+            assert marker_only['checkin'] == {'request_id': 'ci-mark', 'state': 'accepted'}
+            assert marker_only['reply']['state'] == 'unknown' and 'text' not in marker_only['reply']
+            assert marker_only['reply']['activity']['text'] == mark_marker
+            h.terminate()
+            print('ok streamed check-in waits for status after the marker; marker alone stays Unknown', flush=True)
 
             # 4. Normal success and failure exits preserved in session records
             h.start('success')
