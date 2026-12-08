@@ -57063,7 +57063,9 @@ case "${1:-help}" in
     export UNIO_CONF_DIR="$CONF_DIR"
     # Guided setup at an interactive managed start applies confirmed
     # settings only through this real native policy CLI (issue #31).
-    export UNIO_RUNNER="$(realpath -- "${BASH_SOURCE[0]}")"
+    runner_path=$(realpath -- "${BASH_SOURCE[0]}") ||
+      die "lead-session cannot resolve the native launcher path"
+    export UNIO_RUNNER="$runner_path"
     exec python3 -I -S -B "$CONF_DIR/lib/lead-session.py" --project "$root" "$@";;
   experience) shift; cmd_experience "$@";;
   dispatch) shift; cmd_dispatch "$@";;
