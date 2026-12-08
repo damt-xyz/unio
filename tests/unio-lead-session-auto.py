@@ -15,7 +15,9 @@ Proven here: LOW at the acknowledged quiet wait boundary; the exact-attempt
 wake for XHIGH before substantive work; obsolete completions ignored; manual
 override; interrupted Unknown; failed setter (unavailable + uncertain); STOP
 hold and explicit resume; same-thread history; correct request-mode display;
-and no extra calls (dedup + bounded steady-state RPCs).
+and no extra calls (dedup + bounded steady-state RPCs); and the foreign
+or nested-Git refusal reason stays human-readable inside the 256-byte
+record bound at a 231-character workspace base.
 
 Nothing here starts or stops any real daemon, sends a model turn, touches the
 owner's real Codex thread or flips any feature flag: the fake proxy is this
@@ -1823,6 +1825,30 @@ def scenario_native_identity(base):
     assert_same_thread(ws)
 
 
+def long_synthetic_base(base, target=231):
+    """A deterministic long synthetic base (231 characters, the reported
+    failure length): long enough that a path-first refusal reason is cut
+    by the 256-byte record bound before its meaning, so the typed
+    membership classification must lead the paths it names."""
+    path = Path(base)
+    while len(str(path)) < target:
+        step = min(max(target - len(str(path)) - 1, 1), 200)
+        path = path / ('L' * step)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    assert len(str(path)) >= target
+    return path
+
+
+def scenario_long_base_refusal_reason(base):
+    print('long-base refusal diagnostics: the typed membership reason '
+          'survives the 256-byte record bound at a 231-character base',
+          flush=True)
+    scenario_native_identity(long_synthetic_base(base))
+    print('  ok    the foreign and nested-Git refusal reasons stay '
+          'human-readable inside a 231-character workspace base',
+          flush=True)
+
+
 def scenario_uncertainty_gate(base):
     ws = Workspace(base)
     print('uncertainty gate: an unresolved ambiguous AUTO acknowledgement '
@@ -2015,6 +2041,7 @@ def main():
             scenario_wake(base)
             scenario_ack_wake_latch(base)
             scenario_native_identity(base)
+            scenario_long_base_refusal_reason(base)
             scenario_uncertainty_gate(base)
             scenario_latch_repro(base)
             scenario_manual(base)

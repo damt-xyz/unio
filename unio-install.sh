@@ -32422,7 +32422,10 @@ def _classify_cwd_membership(root, cwd):
     Returns ``(membership, reason)`` where ``membership`` is one of
     ``'member'``, ``'outside'``, or ``'unknown'``, and ``reason`` is
     ``None`` for ``'member'`` or a bounded diagnostic/refusal string
-    otherwise.
+    otherwise. Every path-bearing reason puts the human-readable
+    classification FIRST and the (possibly very long) paths LAST: the
+    bounded record may cut a trailing path on a long base, never the
+    meaning of the refusal.
     """
     if not isinstance(cwd, str) or not cwd:
         return 'unknown', 'thread cwd is absent or invalid'
@@ -32432,8 +32435,8 @@ def _classify_cwd_membership(root, cwd):
     cur = os.path.realpath(cwd)
     if not os.path.isdir(cur):
         return ('unknown',
-                'thread cwd %s does not resolve to an existing directory '
-                '(unresolved or symlink-escaped)' % cwd)
+                'thread cwd does not resolve to an existing directory '
+                '(unresolved or symlink-escaped): %s' % cwd)
     boundary = None
     for _ in range(WS_CWD_WALK_BOUND):
         if _same_identity(cur, root_real):
@@ -32443,18 +32446,19 @@ def _classify_cwd_membership(root, cwd):
                         or _same_identity(owner,
                                           os.path.join(root_real, 'wt'))):
                     return ('outside',
-                            'thread cwd %s sits inside the unrelated Git '
-                            'repository %s; only direct-child main clones '
+                            'thread cwd sits inside the unrelated Git '
+                            'repository; only direct-child main clones '
                             'and wt/ worktrees of this workspace are '
-                            'controlled' % (cwd, boundary))
+                            'controlled: thread cwd %s, repository '
+                            'boundary %s' % (cwd, boundary))
             return 'member', None
         if boundary is None and os.path.exists(os.path.join(cur, '.git')):
             boundary = cur
         parent = os.path.dirname(cur)
         if parent == cur:
             return ('outside',
-                    'thread cwd %s is not physically inside this '
-                    'workspace %s' % (cwd, root_real))
+                    'thread cwd is not physically inside this workspace: '
+                    '%s (workspace %s)' % (cwd, root_real))
         cur = parent
     return ('unknown',
             'thread cwd membership is unresolved (path depth bound exceeded)')
