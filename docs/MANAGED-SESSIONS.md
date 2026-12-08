@@ -1,7 +1,9 @@
 # Managed sessions and steering
 
 Proposed/unreleased 0.5.23 first managed-session CLI slice, building on
-`tools/codex-worker.py` and the opt-in managed Codex Source (`codexmanaged`).
+`tools/codex-worker.py` with the opt-in managed Codex Source (`codexmanaged`,
+route `codex-app-server`) and the opt-in managed Vibe backend (`--backend vibe`,
+route `vibe-app-server`).
 It provides stable session inspection, ordered output reconnect, and active-turn
 steering without starting extra turns, unmanaged CLI instances, or provider calls
 for observation.
@@ -12,11 +14,25 @@ for observation.
 unio session status WORKER [--json]
 unio session output WORKER [--after N] [--limit N] [--json]
 unio session send WORKER --file PATH --request-id ID [--json]
+unio steer WORKER SESSION_ID --file PATH --request-id ID [--now] [--json]
 ```
 
+Use `unio session status WORKER` to discover the session ID for `unio steer`.
+
+Use `--now` for a check-in or instruction that must enter the live channel
+immediately. It requires the exact session ID and refuses when live input
+is unavailable. Delivery never queues the text, restarts a worker or
+interrupts its current tool. An `accepted` result confirms the channel
+accepted the instruction. A reply is separate and can arrive when the
+worker reaches its next processing point. Managed Codex (`codex-app-server`)
+and opt-in managed Vibe (`vibe-app-server`) both deliver live through this
+command, while stock headless Vibe and legacy exec routes report `unsupported`
+without TTY injection or attaching to an unmanaged run. This flag makes the
+live-only intent explicit for callers.
+
 - `unio session status WORKER [--json]`: inspects local session state,
-  assigned worker and task, route, model, requested and configured effort,
-  effective inference (Unknown), exit code, and output cursor. This operation
+  assigned worker and task, route, supported capabilities, model, requested and
+  configured effort, effective inference (Unknown), exit code, and output cursor. This operation
   reads only local metadata and makes no provider call. Completed and failed
   session records remain readable historically and work while STOP is set.
   Unsupported routes (e.g. legacy exec) report unsupported.
@@ -84,6 +100,56 @@ These are trusted-host, same-user controls, not OS isolation. Cleanup signals
 only the newly created app-server process group while its leader remains
 unreaped, then reaps the leader. Processes deliberately detached into another
 session are outside that group and are not signalled.
+
+## Opt-in managed Vibe live route
+
+To opt a dedicated worker alias into live steering over `vibe-app-server`,
+configure `--backend vibe` on `tools/codex-worker.py` (keeping the stock
+headless Vibe adapter untouched):
+
+```ini
+vibemanaged=python3 -I -S -B "${UNIO_CONF_DIR:-$HOME/.config/unio}/lib/codex-worker.py" run --backend vibe --model mistral-large-4-0 --effort high
+```
+
+Register the worker alias under the same budget group as the ordinary Vibe
+route using that subscription. For example, when the existing group is
+`mistral`:
+
+```sh
+unio init vibemanaged
+unio account vibemanaged mistral
+unio run vibemanaged TASK
+```
+
+- **Route and capabilities:** reports `route: vibe-app-server` and
+  `capabilities: ["status", "output", "steer_now"]`. Live `unio worker-effort`
+  control is unsupported on this route (`supported: []`, `state: unsupported`
+  for reads, `state: rejected` for writes) and never triggers new inference.
+- **Startup and subscription auth:** spawns the owned `vibe-app-server` stdio
+  process, completes JSON-RPC 2.0 `initialize`/`initialized`, and starts the
+  session via `session/start` without `firstTurn`, with `sessionOnly: true`,
+  the exact requested model and startup effort, and the exact native worker
+  working directory. The requested model and effort are session-only. Before `turn/start`,
+  the runner refuses API-key environment variables (`MISTRAL_API_KEY`) and
+  requires a typed `providerAuth/read` confirming a first-party Mistral API
+  source with active `cli_oidc`. Absent, unavailable, third-party, or API-key
+  credentials refuse before inference. Unio reads the app-server's redacted
+  authentication status and does not read or log credential files.
+- **Permissions and callbacks:** preserves native group/owner admission holds
+  and tool permission approval. Codex-only `--sandbox` and `--approval-policy`
+  flags are refused on `--backend vibe`, `autoApprove` is never enabled, and
+  server-initiated approval callbacks are refused with a JSON-RPC 2.0 error
+  rather than auto-approved.
+- **Steering and outcomes:** `turn/start` sends `sessionId` and `message`;
+  `turn/steer` sends `sessionId`, `expectedTurnId`, and `message`, requiring an
+  exact correlated JSON-RPC response ID and `accepted: true`. Positive
+  acceptance confirms channel acceptance only, never an assistant reply.
+  Stale sessions, wrong-turn or unsupported method rejections (`rejected`),
+  and timeouts or unverified acknowledgements (`uncertain`) are cached per
+  request ID without silent replay. Non-clean turn stop reasons (`limit`,
+  `length`), turn failures, and premature process exits are preserved as failed
+  outcomes, and raw provider IDs or errors remain excluded from public control
+  responses.
 
 ## Relationship to managed lead sessions
 

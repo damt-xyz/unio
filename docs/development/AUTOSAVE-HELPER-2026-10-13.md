@@ -135,6 +135,40 @@ retention, real periodic capture and bounded cancellation. Installer syntax,
 CLI environment-help smoke and unrelated-payload byte checks also passed.
 The broad saving suites were not replayed during this implementation task.
 
+## Save benchmark probe repair and mounted baseline
+
+Task `M4-SAVE-BENCHMARK-20261204` repaired `tools/save-benchmark.py` against
+the current engine (0.5.35). The fixture no longer seeds `core.hooksPath`:
+any value, whether from the environment or local Git configuration, makes
+`init` refuse to install the guard. User and system Git configuration stay
+isolated through `/dev/null` config files, so no externally installed hooks
+leak in, the engine installs its own guard inside the fixture repository's
+default hooks directory, and the hand-written template set now carries a
+generic stub for every stock template `init` copies (`WORK-WIP.md`,
+`LEAD-BUDGET-CONSENT.md`, `WORKER-STARTUP-CARD.md` and
+`REVIEWER-STARTUP-CARD.md` were missing; the user's real templates are never
+read). The fixture-backed regression suite now mirrors that init contract in
+its stub engine and adds one end-to-end run against the installed engine
+when available; the frozen probe suite passed 46 checks.
+
+Initial measurement on the mounted Windows filesystem (v9fs/9p mount, WSL)
+with the small deterministic fixture (two workers, four tracked paths,
+staged, unstaged and untracked changes): three consecutive `save create`
+calls took 4.36–4.74 s each (every one confirmed by its published manifest),
+`save inspect --worker --json` 2.3 s, and `save usage --json` and
+`watch --once --json` under 0.4 s each; whole-probe runs of 22.6–24.1 s
+with zero failures and zero provider calls. This is an exploratory baseline
+on one host: no speedup is claimed and no runtime optimization was
+implemented here. Receipts are retained privately in the task's benchmark
+workspace.
+
+The probe bounds itself to at most three saves of a deliberately small
+workload, so repeated-store instrumentation stays out of its scope. The
+first comparison to run under #17 is the same fixture and capture budget
+run on the host's native Linux filesystem versus the mounted Windows
+filesystem with an equally populated save store (the diagnostic's 32-save
+store), recording phase latency, controller signals, memory events and I/O
+alongside the probe timings.
 ## Save inspection reuse (one redundant pass removed)
 
 Task `M4-SAVE-INSPECTION-REUSE-20261204` (#17) removed exactly one confirmed

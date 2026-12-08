@@ -459,6 +459,30 @@ def setup_line(reason):
     return SETUP_PREFIX + text
 
 
+VIBE_EXPORT_FAILURE_ALLOWLIST = {
+    ('model_billing_denied', 'Vibe budget exhausted.'): 'provider_limit',
+    ('backend_error', 'Model stream ended without a finish reason.'): 'incomplete_stream',
+}
+
+def vibe_failure_reason(outcome, error):
+    """Typed failure_reason for a native-owned Vibe export, or None.
+
+    Strict allowlist on exact (code, message) pairs observed behind
+    infrastructure_failure. Anything else - lookalikes, missing or
+    malformed metadata, non-dict errors - returns None and keeps the
+    existing infrastructure classification. No raw strings are copied.
+    """
+    if outcome != 'infrastructure_failure':
+        return None
+    if not isinstance(error, dict):
+        return None
+    code = error.get('code')
+    message = error.get('message')
+    if not isinstance(code, str) or not isinstance(message, str):
+        return None
+    return VIBE_EXPORT_FAILURE_ALLOWLIST.get((code, message))
+
+
 def export_summary(path, actual_exit, cli_version, requested=None, wire=None, thinking=None,
                    session_path=None):
     value = strict_json(read_regular(path, EXPORT_BYTES))
@@ -527,6 +551,9 @@ def export_summary(path, actual_exit, cli_version, requested=None, wire=None, th
     reason = setup_reason(value["outcome"], value.get("error"))
     if reason is not None:
         result["setup_reason"] = reason
+    reason = vibe_failure_reason(value["outcome"], value.get("error"))
+    if reason is not None:
+        result["failure_reason"] = reason
     return result
 
 

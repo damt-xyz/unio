@@ -156,6 +156,99 @@ class TaskPreview(unittest.TestCase):
         # poisoned by an untracked sentinel file.
         return "python3 -B -c \"open(%r, 'w').write('ran')\"" % str(self.sentinel)
 
+    def test_merge_preview_conflict_and_clean_without_git_writes(self):
+        conflict = 'file with spaces.txt'
+        before_base = self.call(['git', 'rev-parse', 'HEAD']).stdout.strip()
+        for directory, content in ((self.repo, 'base content\n'), (self.wt, 'worker content\n')):
+            (directory / conflict).write_text(content)
+            self.call(['git', 'add', '--', conflict], cwd=directory)
+            self.call(['git', 'commit', '-qm', content.strip()], cwd=directory)
+        base = self.call(['git', 'rev-parse', 'HEAD']).stdout.strip()
+        worker = self.call(['git', 'rev-parse', 'HEAD'], cwd=self.wt).stdout.strip()
+
+        def git_state():
+            directory = self.repo / '.git'
+            return (
+                (directory / 'index').read_bytes(),
+                {str(file.relative_to(directory)): file.read_bytes()
+                 for file in (directory / 'objects').rglob('*') if file.is_file()},
+                self.call(['git', 'for-each-ref']).stdout,
+                (self.repo / conflict).read_bytes(),
+                (self.wt / conflict).read_bytes(),
+                self.snapshot_store(),
+            )
+
+        (self.coord / 'STOP').touch()
+        observed = git_state()
+        report = json.loads(self.unio('diff', 'mock', '--merge-preview', code=1).stdout)
+        self.assertEqual(report['state'], 'conflict')
+        self.assertEqual(report['base_sha'], base)
+        self.assertEqual(report['worker_sha'], worker)
+        self.assertEqual(report['conflict_paths'], [conflict])
+        self.assertEqual(git_state(), observed)
+
+        self.call(['git', 'update-ref', 'refs/heads/merge-fixture-root', before_base])
+        (self.coord / 'base').write_text('merge-fixture-root\n')
+        observed = git_state()
+        report = json.loads(self.unio('diff', 'mock', '--merge-preview').stdout)
+        self.assertEqual(report['state'], 'clean')
+        self.assertEqual(report['base_sha'], before_base)
+        self.assertEqual(report['worker_sha'], worker)
+        self.assertEqual(report['conflict_paths'], [])
+        self.assertEqual(git_state(), observed)
+
+        self.call(['git', 'config', 'merge.fixture.driver', str(self.sentinel)])
+        report = json.loads(self.unio('diff', 'mock', '--merge-preview', code=2).stdout)
+        self.assertEqual(report['state'], 'unknown')
+        self.assertEqual(report['conflict_paths'], [])
+        self.assertFalse(self.sentinel.exists())
+
+        self.call(['git', 'config', '--unset', 'merge.fixture.driver'])
+        self.call(['git', 'switch', '--detach', '--quiet'], cwd=self.wt)
+        report = json.loads(self.unio('diff', 'mock', '--merge-preview', code=2).stdout)
+        self.assertEqual(report['state'], 'invalid')
+        self.assertEqual(report['conflict_paths'], [])
+
+    def test_merge_preview_ref_drift_and_bounded_output(self):
+        base = self.call(['git', 'rev-parse', 'HEAD']).stdout.strip()
+        self.call(['git', 'update-ref', 'refs/heads/merge-fixture-moving', base])
+        (self.coord / 'base').write_text('merge-fixture-moving\n')
+        (self.wt / 'worker.txt').write_text('worker\n')
+        self.call(['git', 'add', '--', 'worker.txt'], cwd=self.wt)
+        self.call(['git', 'commit', '-qm', 'worker'], cwd=self.wt)
+        later = self.call(['git', 'rev-parse', 'HEAD'], cwd=self.wt).stdout.strip()
+
+        shim = self.root / 'fakebin' / 'git'
+        shim.parent.mkdir()
+        real_git = shutil.which('git', path=self.env['PATH'])
+        self.assertIsNotNone(real_git)
+        shim.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os, subprocess, sys\n'
+            f'git = {real_git!r}\n'
+            'argv = sys.argv[1:]\n'
+            'if argv[:1] == ["-C"] and argv[2:3] == ["merge-tree"]:\n'
+            '    if os.environ.get("PREVIEW_FIXTURE") == "overflow":\n'
+            '        sys.stdout.buffer.write(b"0" * 262145)\n'
+            '        sys.exit(0)\n'
+            '    result = subprocess.run([git, *argv])\n'
+            f'    subprocess.run([git, "-C", {str(self.repo)!r}, "update-ref", '
+            f'"refs/heads/merge-fixture-moving", {later!r}], check=True)\n'
+            '    sys.exit(result.returncode)\n'
+            'os.execv(git, [git, *argv])\n'
+        )
+        shim.chmod(0o700)
+        env = dict(self.env, PATH=str(shim.parent) + os.pathsep + self.env['PATH'])
+        cmd = [self.engine, 'diff', 'mock', '--merge-preview']
+        report = json.loads(self.call(cmd, code=2, env=env).stdout)
+        self.assertEqual(report['state'], 'stale')
+        self.assertEqual(report['base_sha'], base)
+        self.assertEqual(report['conflict_paths'], [])
+        report = json.loads(self.call(cmd, code=2, env=dict(env, PREVIEW_FIXTURE='overflow')).stdout)
+        self.assertEqual(report['state'], 'unknown')
+        self.assertEqual(report['reason'], 'git output exceeded size limit')
+        self.assertEqual(report['conflict_paths'], [])
+
     def test_help_and_completion(self):
         help_text = self.unio('help').stdout
         self.assertIn('--preview', help_text)

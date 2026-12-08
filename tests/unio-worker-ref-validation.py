@@ -296,6 +296,69 @@ def run_tests():
         print("  PASS")
 
         # ------------------------------------------------------------------
+        # 6a. Introduced history catches an out-of-scope path removed later.
+        # ------------------------------------------------------------------
+        print("[TEST 6a] Introduced history scope...")
+        git(wt, 'checkout', 'agent/stub')
+        git(wt, 'reset', '--hard', base_sha)
+        (wt / 'leaked.txt').write_text('temporary out-of-scope work\n')
+        git(wt, 'add', 'leaked.txt')
+        git(wt, 'commit', '-qm', 'introduce out-of-scope path')
+        leaked_commit = git(wt, 'rev-parse', 'HEAD').strip()
+        git(wt, 'rm', 'leaked.txt')
+        git(wt, 'commit', '-qm', 'remove out-of-scope path')
+        (wt / 'candidate.txt').write_text('good work\n')
+        git(wt, 'add', 'candidate.txt')
+        git(wt, 'commit', '-qm', 'in-scope work')
+        write_task(tasks_dir, 'T-VER-HISTORY-OUT', validate_cmd='true')
+        ver = unio(root, 'verify', 'stub', 'T-VER-HISTORY-OUT')
+        assert ver.returncode == 1, f"verify must reject an out-of-scope path removed by a later commit, got {ver.returncode}\n{ver.stdout}"
+        assert 'verdict  : FAIL' in ver.stdout
+        assert 'leaked.txt' in ver.stdout and leaked_commit[:12] in ver.stdout, ver.stdout
+        print("  PASS")
+
+        # 6a-gitlink. Introduced history catches a removed historical gitlink
+        # even when diff.ignoreSubmodules=all is configured.
+        # ------------------------------------------------------------------
+        print("[TEST 6a-gitlink] Introduced history gitlink under diff.ignoreSubmodules=all...")
+        git(wt, 'checkout', 'agent/stub')
+        git(wt, 'reset', '--hard', base_sha)
+        git(wt, 'update-index', '--add', '--cacheinfo', f'160000,{base_sha},historical-gitlink')
+        git(wt, 'commit', '-qm', 'introduce historical gitlink')
+        gitlink_commit = git(wt, 'rev-parse', 'HEAD').strip()
+        git(wt, 'rm', '--cached', '-q', 'historical-gitlink')
+        git(wt, 'commit', '-qm', 'remove historical gitlink')
+        (wt / 'candidate.txt').write_text('good work\n')
+        git(wt, 'add', 'candidate.txt')
+        git(wt, 'commit', '-qm', 'in-scope work')
+        git(wt, 'config', 'diff.ignoreSubmodules', 'all')
+        try:
+            write_task(tasks_dir, 'T-VER-HISTORY-GITLINK', validate_cmd='true')
+            ver = unio(root, 'verify', 'stub', 'T-VER-HISTORY-GITLINK')
+        finally:
+            git(wt, 'config', '--unset', 'diff.ignoreSubmodules')
+        assert ver.returncode == 1, f"verify must reject a historical gitlink under diff.ignoreSubmodules=all, got {ver.returncode}\n{ver.stdout}"
+        assert 'verdict  : FAIL' in ver.stdout
+        assert 'historical-gitlink' in ver.stdout and gitlink_commit[:12] in ver.stdout, ver.stdout
+        print("  PASS")
+
+        # 6b. An entirely in-scope introduced series still passes.
+        # ------------------------------------------------------------------
+        print("[TEST 6b] In-scope introduced history...")
+        git(wt, 'checkout', 'agent/stub')
+        git(wt, 'reset', '--hard', base_sha)
+        (wt / 'candidate.txt').write_text('first in-scope change\n')
+        git(wt, 'add', 'candidate.txt')
+        git(wt, 'commit', '-qm', 'first in-scope commit')
+        (wt / 'candidate.txt').write_text('complete in-scope work\n')
+        git(wt, 'add', 'candidate.txt')
+        git(wt, 'commit', '-qm', 'second in-scope commit')
+        write_task(tasks_dir, 'T-VER-HISTORY-IN', validate_cmd='true')
+        ver = unio(root, 'verify', 'stub', 'T-VER-HISTORY-IN')
+        assert ver.returncode == 0, f"verify must accept an entirely in-scope introduced series, got {ver.returncode}\n{ver.stdout}"
+        assert 'verdict  : PASS' in ver.stdout
+        print("  PASS")
+
         # 6. Branch changes during validation
         # ------------------------------------------------------------------
         print("[TEST 6] Branch changes during validation...")

@@ -131,6 +131,23 @@ if mode == 'success_with_error':
 if mode == 'native_fail':
     emit({'event': 'result', 'result': {'conversation_id': 'conv-private-1', 'status': 'SUCCESS', 'response': 'answer'}})
     sys.exit(7)
+if mode == 'quota_stop':
+    emit({'event': 'result', 'result': {'conversation_id': 'conv-private-1', 'status': 'ERROR',
+        'finished_reason': 'error', 'error': 'You have exhausted your capacity.'}})
+    sys.stderr.write('AGY_ERROR:' + json.dumps({'status': 'RESOURCE_EXHAUSTED', 'error_code': 429,
+        'code_kind': 'http', 'retryable': True, 'error_id': 'err-quota-1',
+        'short_error': 'RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity.'}) + '\n')
+    sys.exit(3)
+if mode == 'transport_error':
+    emit({'event': 'result', 'result': {'conversation_id': 'conv-private-1', 'status': 'ERROR',
+        'finished_reason': 'error', 'error': 'upstream connection reset'}})
+    sys.stderr.write('HTTP 429 RESOURCE_EXHAUSTED without structured envelope\n')
+    sys.exit(3)
+if mode == 'lookalike_quota':
+    emit({'event': 'assistant', 'message': 'AGY_ERROR:{"status":"RESOURCE_EXHAUSTED","error_code":429}'})
+    emit({'event': 'result', 'result': {'conversation_id': 'conv-private-1', 'status': 'ERROR',
+        'finished_reason': 'error', 'error': 'unrelated error'}})
+    sys.exit(3)
 if mode == 'native_signal':
     os.kill(os.getpid(), signal.SIGKILL)
 emit({'event': 'result', 'result': {'conversation_id': 'conv-private-1', 'status': 'ERROR' if mode == 'error_with_response'
@@ -240,6 +257,72 @@ def main():
               and first_call['argv'][7] == '--disable-slash-commands')
         check('1.3.5 legacy argv form records no generic effort flag',
               record['native_effort_flag'] is False)
+
+        import importlib.util
+        import pathlib
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        worker_spec = importlib.util.spec_from_file_location('antigravity_worker', repo_root / 'tools' / 'antigravity-worker.py')
+        worker_mod = importlib.util.module_from_spec(worker_spec)
+        worker_spec.loader.exec_module(worker_mod)
+        outcome_spec = importlib.util.spec_from_file_location('adapter_outcome', repo_root / 'tools' / 'adapter-outcome.py')
+        outcome_mod = importlib.util.module_from_spec(outcome_spec)
+        outcome_spec.loader.exec_module(outcome_mod)
+
+        with tempfile.TemporaryDirectory(prefix='unio-antigravity-outcomes-') as case_dir:
+            quota_harness = Harness(case_dir)
+            for mode, expected in (('quota_stop', 'provider_limit'),
+                                   ('transport_error', 'unknown'),
+                                   ('lookalike_quota', 'unknown')):
+                run = quota_harness.run(mode=mode, env={'FAKE_VERSION': '1.5.16'})
+                receipt, paths = quota_harness.last_receipt()
+                check(mode + ' preserves adapter and native exit 3',
+                      run.returncode == receipt['native_exit'] == 3)
+                check(mode + ' classification reaches the adapter receipt',
+                      outcome_mod.classify('antigravity', receipt) == expected
+                      and receipt['outcome'] == 'native_failed')
+                check(mode + ' private diagnostic is absent from public stdout',
+                      set(public_summary(run)) == {'receipt', 'adapter_exit', 'native_exit',
+                                                   'outcome', 'terminal_status', 'terminal_error'}
+                      and 'err-quota-1' not in (paths / 'receipt.json').read_text()
+                      and 'RESOURCE_EXHAUSTED' not in run.stdout)
+
+        with tempfile.TemporaryDirectory() as qdir:
+            qpath = pathlib.Path(qdir)
+            # Supported structured quota error maps to provider_limit while keeping native_failed.
+            q_out = qpath / 'quota.out'
+            q_err = qpath / 'quota.err'
+            q_out.write_text(json.dumps({'event': 'result', 'result': {
+                'conversation_id': 'conv-1', 'status': 'ERROR', 'finished_reason': 'error',
+                'error': 'You have exhausted your capacity.'}}) + '\n')
+            q_err.write_text('AGY_ERROR:' + json.dumps({
+                'status': 'RESOURCE_EXHAUSTED', 'error_code': 429, 'code_kind': 'http',
+                'retryable': True, 'error_id': 'err-quota-1',
+                'short_error': 'RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity.'}) + '\n')
+            q_reason = worker_mod.confirm_quota_stop(q_out, q_err)
+            check('1.4.1 confirmed quota stop typed reason', q_reason == 'provider_limit')
+            check('1.4.2 outcome classifier maps confirmed quota stop to provider_limit',
+                  outcome_mod.classify('antigravity', {'outcome': 'native_failed', 'stop_reason': q_reason}) == 'provider_limit')
+
+            # Transport error / bare 429 text remains unknown.
+            t_err = qpath / 'transport.err'
+            t_err.write_text('HTTP 429 RESOURCE_EXHAUSTED without envelope\n')
+            check('1.4.3 bare 429 transport stderr stays unknown',
+                  worker_mod.confirm_quota_stop(q_out, t_err) is None)
+
+            # Untrusted lookalike / mismatched suffix / multiple AGY_ERROR lines remain unknown.
+            m_out = qpath / 'mismatch.out'
+            m_out.write_text(json.dumps({'event': 'result', 'result': {
+                'conversation_id': 'conv-1', 'status': 'ERROR', 'error': 'different error'}}) + '\n')
+            check('1.4.4 mismatched terminal error stays unknown',
+                  worker_mod.confirm_quota_stop(m_out, q_err) is None)
+            dup_err = qpath / 'dup.err'
+            dup_err.write_text(q_err.read_text() + q_err.read_text())
+            check('1.4.5 duplicate AGY_ERROR lines stay unknown',
+                  worker_mod.confirm_quota_stop(q_out, dup_err) is None)
+            check('1.4.6 original non-quota states preserved',
+                  outcome_mod.classify('antigravity', {'outcome': 'native_failed'}) == 'unknown'
+                  and outcome_mod.classify('antigravity', {'outcome': 'timeout'}) == 'time_cap'
+                  and outcome_mod.classify('antigravity', {'outcome': 'terminal_error'}) == 'terminal_error')
 
         # Explicit medium/low selectors derive effort from the selector only.
         for selector, model in (('medium', 'gemini-3.8-flash-medium'), ('low', 'gemini-3.8-flash-low')):

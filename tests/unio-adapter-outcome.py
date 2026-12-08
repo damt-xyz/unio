@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import tempfile
@@ -66,6 +67,39 @@ class Contract(unittest.TestCase):
             self.assertEqual(o.classify(route, {'outcome':'timeout'}), 'time_cap')
             self.assertEqual(o.classify(route, {'outcome':'output_limit'}), 'output_cap')
             self.assertEqual(o.classify(route, {'outcome':'local_failure', 'error':'auth quota'}), 'unknown')
+
+    def test_vibe_native_failure_reasons_keep_bound_exits(self):
+        vibe = runpy.run_path(str(ROOT / 'tools/vibe-worker.py'))
+        native_path = self.root / 'native-export.json'
+        old_budget = {'code': 'model_billing_denied', 'message': 'Vibe budget exhausted.'}
+        old_stream = {'code': 'backend_error',
+                      'message': 'Model stream ended without a finish reason.'}
+        cases = (
+            (old_budget, 'provider_limit'),
+            (old_stream, 'incomplete_stream'),
+            ({'code': 'backend_error', 'message': old_budget['message']}, 'infrastructure'),
+            ({'code': 'backend_error', 'message': old_stream['message'] + ' extra'}, 'infrastructure'),
+            ({'code': ['backend_error'], 'message': old_stream['message']}, 'infrastructure'),
+            ({'code': 'backend_error', 'message': [old_stream['message']]}, 'infrastructure'),
+            (None, 'infrastructure'),
+        )
+        (self.dest / 'source.json').unlink()
+        o.write(self.dest / 'source.json', dict(binding=self.binding, source_exit=2, observed_at=o.date()))
+        for error, expected in cases:
+            with self.subTest(expected=expected, error=error):
+                native_path.write_text(json.dumps({
+                    'schema_version': 1, 'vibe_version': '3.2.1', 'exit_code': 2,
+                    'outcome': 'infrastructure_failure', 'error': error,
+                }))
+                export = vibe['export_summary'](native_path, 2, '3.2.1')
+                self.assertEqual(export['outcome'], 'infrastructure_failure')
+                self.assertNotIn('error', export)
+                (self.dest / 'outcome.json').unlink(missing_ok=True)
+                o.emit('vibe', dict(self.record, export=export), self.task, 2, 2)
+                self.assertEqual(self.observe(), expected)
+                bound = o.load(self.dest / 'outcome.json')
+                self.assertEqual((bound['native_exit'], bound['adapter_exit']), (2, 2))
+                self.assertNotIn('error', bound)
 
     def test_additive_budget_strict_and_legacy(self):
         self.assertEqual(self.observe(),'token_cap')  # Original schema1.

@@ -74,5 +74,12 @@ ordinary summaries; the findings view marks them incomplete/unstructured
 legacy evidence. See the [findings guide](REVIEW-FINDINGS.md) for its separate
 exit semantics, bounds and privacy rules.
 
+Protocol-2 material also binds a bounded, deterministic amount of surrounding
+committed source for each changed hunk into the hashed payload, so receipts
+cover the code the hunks sit in, not just the changed lines. Unsupported or
+oversized surrounding material refuses the review explicitly; nothing is
+silently clipped. See the development contract
+[docs/development/REVIEW-CONTEXT.md](development/REVIEW-CONTEXT.md).
+
 See the [frozen receipt contract](REVIEW-RECEIPTS-CONTRACT.md) for bounds and
 exact evidence rules.

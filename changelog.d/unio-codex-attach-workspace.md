@@ -1,0 +1,1 @@
+- Codex attachment inspection shows the conversation's working directory and explains when it is outside the Unio workspace or cannot be resolved.

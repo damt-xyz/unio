@@ -8,13 +8,18 @@
 
 Uses a stub engine (no real Unio installation) to verify the probe's
 argument and scratch safety, fixture isolation, honest measurement
-recording, subprocess/output bounds and exact-workspace cleanup. No
-provider, network or real project is involved.
+recording, subprocess/output bounds and exact-workspace cleanup. The stub
+mirrors the current engine's init contract: it refuses any core.hooksPath
+override, requires the complete stock template set and installs its own
+guard hooks. When an installed engine is available, one real end-to-end
+regression run is added against it. No provider, network or real project
+is involved.
 """
 import json
 import importlib.util
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -34,7 +39,23 @@ case "$cmd" in
   version) echo "Unio 0.5.9-fake ($0)"; echo "Your AIs, in sync." ;;
   init)
     if [ -n "${FAKE_HANG_INIT:-}" ]; then printf entered > "$root/init-entered"; sleep 30; fi
-    mkdir -p "$root/coord/tasks" "$root/coord/.locks" "$root/wt"
+    # mirror the current engine's init contract: any core.hooksPath the
+    # repository or the environment provides is refused, the complete stock
+    # template set must exist, and the engine installs its own guard hooks
+    if git -C "$root/repo" config --get core.hooksPath >/dev/null 2>&1; then
+      printf 'set' > "$root/hooks-observed"
+      echo "unio: core.hooksPath is unsupported; guard not installed" >&2
+      exit 1
+    fi
+    printf 'unset' > "$root/hooks-observed"
+    for t in board.md TASK.md PROTOCOL.md MASTER.md WORKER.md WORK-MODES.md \
+             WORK-WIP.md LEAD-BUDGET-CONSENT.md LEAD-ESCALATION.md \
+             MODEL-SCOREBOARD.md AGENT-FLEET.md WORKER-STARTUP-CARD.md \
+             REVIEWER-STARTUP-CARD.md; do
+      [ -f "${UNIO_CONF_DIR:-/nonexistent}/templates/$t" ] || { echo "unio: missing template $t" >&2; exit 1; }
+    done
+    mkdir -p "$root/coord/tasks" "$root/coord/.locks" "$root/wt" "$root/repo/.git/hooks"
+    printf '#!/bin/sh\n# fake unio guard\nexit 0\n' > "$root/repo/.git/hooks/pre-commit"
     printf '%s' "$HOME" > "$root/home-observed"
     printf '%s' "${GIT_DIR:-}" > "$root/git-dir-observed"
     for w in "$@"; do
@@ -164,6 +185,12 @@ with tempfile.TemporaryDirectory(prefix='save-benchmark-test-') as directory:
     check('fixture stays inside the private workspace',
           (child / 'project' / 'coord' / 'STOP').exists()
           and (child / 'project' / 'wt' / 'bench-a' / '.unio-worker').exists())
+    check('engine installs its guard inside the fixture',
+          (child / 'project' / 'repo' / '.git' / 'hooks' / 'pre-commit').is_file()
+          and doc['fixture']['guard_hooks_installed'] is True
+          and doc['fixture']['hooks_disabled'] is False)
+    check('core.hooksPath stays unset in the fixture repository',
+          (child / 'project' / 'hooks-observed').read_text() == 'unset')
     check('HOME is unchanged in child commands',
           (child / 'project' / 'home-observed').read_text() == os.environ.get('HOME', ''))
     check('staged deletion and unstaged changes are counted',
@@ -266,5 +293,25 @@ with tempfile.TemporaryDirectory(prefix='save-benchmark-test-') as directory:
     check('whole-probe deadline bounds fixture Git and engine commands',
           r.returncode == 1 and time.monotonic()-started < 2
           and any('total timeout' in f for f in json.loads(r.stdout)['failures']))
+
+    # ---- regression against the installed engine -----------------------
+    real = os.environ.get('UNIO_SAVE_BENCHMARK_ENGINE') or shutil.which('unio')
+    if real and Path(real).is_file() and os.access(real, os.X_OK):
+        real_scratch = base / 'real-scratch'
+        real_scratch.mkdir()
+        started = time.monotonic()
+        r = probe('--engine', str(real), '--scratch', str(real_scratch),
+                  '--workspace', 'engine-run', '--saves', '1',
+                  '--total-timeout', '150', timeout=240)
+        doc = json.loads(r.stdout)
+        check('installed engine passes the repaired fixture end to end',
+              r.returncode == 0 and doc['fixture']['guard_hooks_installed'] is True
+              and doc['measurements']['save_create'][0]['confirmed_by_manifest'] is True
+              and doc['save_count'] == 1 and doc['failures'] == []
+              and doc['fixture']['provider_calls_recorded'] == 0)
+        print('  (installed engine %s, probe run %.1fs)'
+              % (doc['engine']['version'], time.monotonic() - started))
+    else:
+        print('  note: no installed unio engine found; installed-engine regression skipped')
 
 print('%d checks passed' % passed[0])

@@ -20,6 +20,7 @@ LABELS = {
     'token_cap': 'Configured token cap', 'price_cap': 'Configured price cap',
     'time_cap': 'Configured time cap', 'turn_cap': 'Configured turn cap',
     'output_cap': 'Configured output cap', 'provider_limit': 'Provider limit observed',
+    'incomplete_stream': 'Incomplete model response stream',
     'auth': 'Authentication failure', 'transport': 'Transport failure',
     'infrastructure': 'Infrastructure failure',
     'setup': 'Setup failure', 'terminal_error': 'Provider terminal error',
@@ -206,11 +207,18 @@ def classify(r, record):
         if record.get('outcome') in local:
             return local[record['outcome']]
     if r == 'vibe' and record.get('export_state') == 'valid':
+        export = record['export']
+        failure_reason = export.get('failure_reason')
+        if (export['outcome'] == 'infrastructure_failure'
+                and failure_reason in ('provider_limit', 'incomplete_stream')):
+            return failure_reason
         return {'finished': 'completed', 'token_limit': 'token_cap', 'price_limit': 'price_cap',
                 'turn_limit': 'turn_cap', 'deadline': 'time_cap',
                 'infrastructure_failure': 'infrastructure', 'config_error': 'setup',
-                'usage_error': 'setup'}.get(record['export']['outcome'], 'unknown')
+                'usage_error': 'setup'}.get(export['outcome'], 'unknown')
     if r == 'antigravity':
+        if record.get('outcome') == 'native_failed' and record.get('stop_reason') == 'provider_limit':
+            return 'provider_limit'
         return {'terminal_success': 'completed', 'terminal_error': 'terminal_error',
                 'success_with_error': 'terminal_error'}.get(record.get('outcome'), 'unknown')
     if r == 'copilot':
