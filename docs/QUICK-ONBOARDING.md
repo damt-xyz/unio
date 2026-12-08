@@ -179,26 +179,33 @@ same guided flow before admission.
 - The offer is explicit: run guided setup or skip. Skipping applies
   nothing, calls no provider, starts no worker and changes neither the
   requested `--model` nor the lead registration; the start proceeds
-  exactly as before.
+  exactly as before. Every required start argument is validated before
+  the offer, so an invalid start can never mutate policy.
 - Accepting reuses this planner's four basic questions verbatim, with
   the requested goal file offered as the editable goal default (press
-  Enter to keep it). The requested goal file itself is never rewritten.
+  Enter to keep it). A confirmed typed goal is used for that start only,
+  with the exact native goal semantics; the requested goal file itself
+  is never rewritten. Declining, skipping, an invalid answer, ended
+  input and every noninteractive path keep the requested goal exactly.
 - A current-versus-proposed preview is shown before anything can
   change: pace (with its stored schema-1 mode), tier, lead and budget
-  groups, plus the exact native commands. Coordination pace and tier
+  groups, plus the exact native commands and this route's requirement
+  that the registered lead stays `codex`. Coordination pace and tier
   are presented as separate from the managed lead's requested reasoning
   effort (`--ceiling`/`--effort` are untouched).
-- Nothing is applied until you explicitly confirm. Declining applies
-  nothing and the start proceeds.
+- Nothing is applied until you explicitly confirm. The confirmation
+  covers a goal-only change as well as the policy setters. Declining
+  applies nothing and the start proceeds.
 - On confirmation, only the proposed native `unio mode`, `unio tier`,
   `unio account` and `unio lead` commands run — through the real
   native policy engine, so its transaction lock, busy-state guards,
   real account mappings, owner holds and capacity limits always
-  decide. Every applied and every refused command is reported
-  honestly, including partial applies; the native admission still
-  decides the start afterwards (a managed start needs the registered
-  lead to be `codex`, and a confirmed different lead makes it refuse
-  honestly).
+  decide. Proposals that would strand this start (a non-`codex` lead,
+  or a `codex` account remap away from an explicit requested
+  `--budget-label`) are refused without running, so the original lead
+  registration and account mappings are preserved. Every applied and
+  every refused command is reported honestly, including partial
+  applies; the native admission still decides the start afterwards.
 - Later interactive managed starts show a short current-choices summary
   and may reopen the same setup.
 - Noninteractive invocations never wait: redirected input, `--json`,

@@ -27211,11 +27211,21 @@ Guarantees kept by this controller:
   `start`/`run` behaviour above;
 - an interactive managed `start` (TTY stdin and stdout, human text output,
   no existing workspace owner session) may offer the read-only onboarding
-  planner's guided setup before admission: the same four basic questions
+  planner's guided setup before admission — but only after every required
+  start argument is validated, so an invalid start can never mutate
+  policy: the same four basic questions
   (tools/subscriptions, lead, goal, pace), a current-versus-proposed
-  preview, and an explicit confirmation; only confirmed supported
-  settings are applied through the real native policy setters, every
-  applied or refused proposal is reported honestly, and opening or
+  preview with this route's codex requirement displayed before anything
+  can change, and an explicit confirmation covering the goal as well as
+  the policy setters; only confirmed supported
+  settings are applied through the real native policy setters, proposals
+  that would strand this start (a non-codex lead, or a codex account
+  remap away from an explicit requested budget label) are refused without
+  running, and every applied or refused proposal is reported honestly.
+  A confirmed typed goal is used for that start only, with the exact
+  native goal semantics; the requested goal file itself is never
+  rewritten, and declining, skipping, invalid answers, ended input and
+  every noninteractive path keep the requested goal unchanged. Opening or
   skipping the offer applies nothing, calls no provider, starts no
   worker and never changes the requested CLI model or lead. The first
   interactive start offers the setup; later interactive starts show a
@@ -28829,10 +28839,14 @@ def _guided_preview(plan):
     print('commands : applied only after explicit confirmation:')
     for item in plan['commands']:
         print('  $ ' + item['shell'])
+    print('route    : this managed lead start requires the registered '
+          'lead to be codex; guided setup never applies a proposal that '
+          'would strand this start')
     if proposed['lead'] is not None and proposed['lead'] != 'codex':
-        print('note     : this managed lead start requires the registered '
-              'lead to be codex; it refuses honestly while %s is '
-              'registered instead' % proposed['lead'])
+        print('note     : registering %s is incompatible with this route; '
+              'the proposed `unio lead %s` is refused at apply time and '
+              'the native admission still decides this start'
+              % (proposed['lead'], proposed['lead']))
     print('note     : coordination pace and tier are separate from the '
           'requested reasoning effort; --model, --ceiling and --effort '
           'are unchanged by this setup')
@@ -28840,12 +28854,51 @@ def _guided_preview(plan):
           'plan, Unknowns and copyable starter prompt')
 
 
-def _guided_apply(root, plan):
-    """Apply the confirmed proposals through the real native setters."""
-    commands = plan['commands']
+def _guided_route_refusal(args, argv):
+    """Why one proposed command is incompatible with this managed start.
+
+    The managed route requires the registered lead to stay codex, and an
+    explicit requested budget label must keep matching the codex account
+    mapping, so proposals that would make this start refuse after the
+    policy had already been mutated are declined here instead: they are
+    reported and never run from this flow.
+    """
+    if not isinstance(argv, (list, tuple)) or len(argv) < 3:
+        return None
+    if argv[1] == 'lead' and argv[2] != 'codex':
+        return ('this managed lead start requires the registered lead to '
+                'be codex; registering %s from this flow would make the '
+                'start refuse, so it is not applied' % argv[2])
+    if (argv[1] == 'account' and len(argv) == 4 and argv[2] == 'codex'
+            and args.budget_label is not None
+            and argv[3] != args.budget_label):
+        return ('this start requested budget group %s; remapping the '
+                'codex lead to %s from this flow would make the start '
+                'refuse, so it is not applied'
+                % (args.budget_label, argv[3]))
+    return None
+
+
+def _guided_route_commands(args, plan_commands):
+    """Split the planner's proposals into runnable and route-incompatible."""
+    commands, incompatible = [], []
+    for item in plan_commands:
+        reason = _guided_route_refusal(args, item['argv'])
+        if reason is None:
+            commands.append(item)
+        else:
+            incompatible.append((item['shell'], reason))
+    return commands, incompatible
+
+
+def _guided_apply(root, commands, incompatible):
+    """Apply the confirmed compatible proposals through the real native
+    setters; route-incompatible proposals are refused without running."""
     runner = os.environ.get('UNIO_RUNNER')
     applied, refused = [], []
     failure = None
+    for shell, reason in incompatible:
+        print('  refused: ' + shell + ' — ' + reason)
     for item in commands:
         try:
             ok, message = lp.run_guided_setter(root, runner, item['argv'])
@@ -28860,16 +28913,23 @@ def _guided_apply(root, plan):
     if failure is not None:
         print('unio lead-session: guided setup stopped at a native policy '
               'failure: ' + failure)
+    total = len(commands) + len(incompatible)
     print('unio lead-session: guided setup applied %d of %d proposed '
           'setting(s)%s; the requested model is unchanged and the native '
           'admission still decides this start'
-          % (len(applied), len(commands),
-             '' if not refused
-             else ' (%d refused by the native policy engine)' % len(refused)))
+          % (len(applied), total,
+             '' if len(applied) == total
+             else ' (%d refused)' % (len(refused) + len(incompatible))))
 
 
 def _guided_run(ob, root, args, goal_text):
-    """The four-question flow, the preview and the confirmed apply."""
+    """The four-question flow, the preview and the confirmed apply.
+
+    Returns the goal text this start uses: a confirmed typed goal, or
+    the requested goal file text unchanged when nothing was confirmed.
+    The goal file itself is never rewritten; the confirmation covers a
+    goal-only change as well as policy setters.
+    """
     context = {'root': root,
                'agents': ob.read_agents_metadata(root),
                'current': ob.read_current_policy(root)}
@@ -28888,45 +28948,63 @@ def _guided_run(ob, root, args, goal_text):
         print('unio lead-session: the existing work-policy is unreadable '
               'or malformed, so no settings are proposed; reconcile '
               'coord/work-policy.json first (nothing was applied)')
-        return
-    if not plan['commands']:
+        return goal_text
+    typed_goal = plan['answers'].get('goal')
+    new_goal = typed_goal if typed_goal != goal_default else None
+    commands, incompatible = _guided_route_commands(args, plan['commands'])
+    if not commands and not incompatible and new_goal is None:
         print('unio lead-session: existing choices already match the '
               'proposal; nothing to apply (nothing was changed)')
-        return
-    if _guided_ask('Apply the proposed settings now through the native '
-                   'policy engine? [y/N] ') not in ('y', 'yes'):
+        return goal_text
+    prompt = 'Apply the proposed settings now through the native policy engine'
+    if new_goal is not None:
+        shown = new_goal if len(new_goal) <= 60 else new_goal[:57] + '...'
+        prompt += (' and use the typed goal for this start (the goal file '
+                   'is never rewritten: %s)' % shown)
+    if _guided_ask(prompt + '? [y/N] ') not in ('y', 'yes'):
         print('unio lead-session: declined; nothing was applied (the '
-              'requested model and the native admission are unchanged)')
-        return
-    _guided_apply(root, plan)
+              'requested model, the requested goal file and the native '
+              'admission are unchanged)')
+        return goal_text
+    if commands or incompatible:
+        _guided_apply(root, commands, incompatible)
+    else:
+        print('unio lead-session: no policy settings to apply; the '
+              'confirmed typed goal is used for this start only (the '
+              'goal file is unchanged)')
+    return new_goal if new_goal is not None else goal_text
 
 
 def _guided_setup(root, args, goal_text):
     """Offer the onboarding planner's guided setup at a managed start.
 
+    Returns the goal text this start uses: a confirmed typed goal from
+    the flow, or the requested goal file text unchanged.
+
     Only an interactive human start ever reaches this: JSON output,
     redirected input, existing started sessions, attach flows, help and
     automation behave exactly as before and never wait for answers.
     Opening or skipping the offer changes no settings, calls no provider,
-    starts no worker and never changes the requested CLI model or lead;
+    starts no worker, never edits the requested goal file and never
+    changes the requested CLI model or lead;
     supported settings are applied only through the real native policy
     setters after an explicit confirmation, with every applied or
     refused proposal reported honestly.
     """
     if args.json or not sys.stdin.isatty() or not sys.stdout.isatty():
-        return
+        return goal_text
     try:
         owner = _load_owner(root)
     except (Refusal, ml.Refusal):
-        return  # an unreadable owner record refuses in _cmd_start instead
+        return goal_text  # an unreadable owner record refuses in _cmd_start
     if owner is not None:
-        return  # an existing started session never waits for answers
+        return goal_text  # an existing started session never waits
     ob = _guided_load_planner()
     if ob is None:
         print('unio lead-session: guided setup unavailable (onboarding '
               'planner missing; reinstall the same complete release); '
               'nothing was applied')
-        return
+        return goal_text
     if not _guided_prior_sessions(root):
         print('unio lead-session: first managed lead start in this '
               'workspace.')
@@ -28936,9 +29014,9 @@ def _guided_setup(root, args, goal_text):
             'explicit confirmation)? [Y/n] ')
         if choice not in ('', 'y', 'yes'):
             print('unio lead-session: guided setup skipped; nothing was '
-                  'applied (the requested model and the native admission '
-                  'are unchanged)')
-            return
+                  'applied (the requested model, the requested goal file '
+                  'and the native admission are unchanged)')
+            return goal_text
     else:
         print('unio lead-session: later managed lead start in this '
               'workspace.')
@@ -28946,15 +29024,15 @@ def _guided_setup(root, args, goal_text):
             print('  ' + line)
         choice = _guided_ask('  Reopen guided setup? [y/N] ')
         if choice not in ('y', 'yes'):
-            return
-    _guided_run(ob, root, args, goal_text)
+            return goal_text
+    return _guided_run(ob, root, args, goal_text)
 
 
 def _cmd_start(root, args):
     goal = _read_input(args.goal, MAX_INPUT_BYTES)
-    goal_sha = hashlib.sha256(goal.encode('utf-8')).hexdigest()
     _refuse_owner_replacement(root)
-    _guided_setup(root, args, goal)
+    # Every required start argument is validated before the guided setup
+    # offer can mutate policy, so an invalid start never changes anything.
     if args.ceiling not in pe.RANK:
         raise Refusal('ceiling must be a known effort no higher than xhigh')
     if args.ceiling not in pe.INTERFACE_EFFORTS:
@@ -28967,11 +29045,18 @@ def _cmd_start(root, args):
             raise Refusal('only auto, low and xhigh are exposed in this '
                           'first adaptive interface: ' + args.effort)
     baseline = args.ceiling if args.effort == 'auto' else args.effort
+    efforts = []
+    if args.transport != 'owned':
+        efforts = [item.strip() for item in args.fake_efforts.split(',') if item.strip()]
+        if not efforts:
+            raise Refusal('no fake efforts advertised')
+    # The guided setup may adopt a confirmed typed goal for this start
+    # (the goal file is never rewritten), so the goal is hashed only
+    # after the offer, not from the requested file first.
+    goal = _guided_setup(root, args, goal)
+    goal_sha = hashlib.sha256(goal.encode('utf-8')).hexdigest()
     if args.transport == 'owned':
         return _cmd_start_owned(root, args, goal_sha, baseline)
-    efforts = [item.strip() for item in args.fake_efforts.split(',') if item.strip()]
-    if not efforts:
-        raise Refusal('no fake efforts advertised')
     budget_label = args.budget_label or BUDGET_DEFAULT
     policy = pe.AdaptiveEffortPolicy(ceiling=args.ceiling)
     wrapper = EffortTransport(None, policy, None, None)

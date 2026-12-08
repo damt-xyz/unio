@@ -13,7 +13,16 @@ network is ever touched. Proves the managed-start offer contract:
   questions with the requested goal file as the editable goal default,
   previews current versus proposed choices, and applies only confirmed
   proposals through the real native policy CLI — the resulting
-  coord/work-policy.json is checked natively;
+  coord/work-policy.json is checked natively; a confirmed typed goal is
+  used for that start only (the goal file itself is never rewritten),
+  including a goal-only change, and declining a typed goal keeps the
+  requested goal file exactly;
+- the route's codex requirement is displayed before anything can change,
+  and a confirmed non-codex lead is refused without running, so the
+  original lead registration and account mappings are preserved and the
+  start still proceeds through the native admission; an invalid required
+  start argument refuses before the offer, so no policy can be mutated by
+  a start that cannot run;
 - declining the preview, skipping the offer or ended input applies
   nothing, calls no provider, starts no worker and never changes the
   requested CLI model or lead;
@@ -400,18 +409,130 @@ class ManagedStartOnboarding(unittest.TestCase):
         self.assertEqual(self.policy(ws)['accounts'],
                          {'codex': 'codex-shared'})
 
-    def test_confirmed_non_codex_lead_is_honest_not_quiet(self):
+    def test_confirmed_non_codex_lead_refused_policy_preserved(self):
+        ws = self.workspace(policy={'schema_version': 1, 'mode': 'safe',
+                                    'tier': 'low', 'lead_agent': 'codex',
+                                    'accounts': {'codex': 'codex-shared'}})
+        goal = self.goal_file(ws)
+        feed = ['\n',            # offer: run guided setup
+                'claude\n',      # 1. tools
+                'claude\n',      # 2. lead (incompatible with this route)
+                '\n',            # 3. goal: Enter = keep the file goal
+                '2\n',           # 4. pace balanced
+                'n\n',           # advanced settings
+                'y\n']           # explicit apply confirmation
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        # The route's codex requirement is displayed before the apply.
+        self.assertIn('route    : this managed lead start requires the '
+                      'registered lead to be codex', output)
+        self.assertIn('note     : registering claude is incompatible with '
+                      'this route', output)
+        # The incompatible proposal is refused without running; the
+        # compatible one still applies through the native engine.
+        self.assertIn('refused: unio lead claude — this managed lead '
+                      'start requires the registered lead', output)
+        self.assertIn('applied: unio mode balanced', output)
+        self.assertIn('guided setup applied 1 of 2 proposed setting(s) '
+                      '(1 refused)', output)
+        self.assertIn('lead session started', output)
+        # The original policy is preserved: the registered lead and the
+        # real account mapping are untouched.
+        policy = self.policy(ws)
+        self.assertEqual(policy['mode'], 'medium')
+        self.assertEqual(policy['lead_agent'], 'codex')
+        self.assertEqual(policy['accounts'], {'codex': 'codex-shared'})
+
+    def test_confirmed_typed_goal_used_for_this_start(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws, 'the original requested goal\n')
+        feed = ['\n',                       # offer: run guided setup
+                'codex\n',                  # 1. tools
+                'codex\n',                  # 2. lead
+                'a real changed goal\n',    # 3. goal typed
+                '1\n',                      # 4. pace fast
+                'n\n',                      # advanced settings
+                'y\n']                      # confirm settings and goal
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        # The confirmation covers the typed goal as well as the setters.
+        self.assertIn('and use the typed goal for this start (the goal '
+                      'file is never rewritten: a real changed goal)',
+                      output)
+        self.assertIn('applied: unio mode fast', output)
+        self.assertIn('guided setup applied 3 of 3 proposed setting(s)',
+                      output)
+        # The confirmed typed goal is used for this start with the exact
+        # native goal semantics; the goal file itself is never rewritten.
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(b'a real changed goal').hexdigest())
+        self.assertEqual(Path(goal).read_text(),
+                         'the original requested goal\n')
+
+    def test_goal_only_change_confirms_without_policy_settings(self):
+        ws = self.workspace(policy={'schema_version': 1, 'mode': 'medium',
+                                    'tier': 'low', 'lead_agent': 'codex',
+                                    'accounts': {}})
+        goal = self.goal_file(ws, 'the file goal\n')
+        feed = ['\n',                    # offer: run guided setup
+                'codex\n',               # 1. tools
+                'codex\n',               # 2. lead (matches the policy)
+                'only the goal changed\n',   # 3. goal typed
+                '2\n',                   # 4. pace balanced (matches)
+                'n\n',                   # advanced settings (tier matches)
+                'y\n']                   # confirm the goal-only change
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('and use the typed goal for this start', output)
+        self.assertIn('no policy settings to apply; the confirmed typed '
+                      'goal is used for this start only', output)
+        self.assertNotIn('applied: ', output)
+        self.assertIn('lead session started', output)
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(b'only the goal changed').hexdigest())
+        self.assertEqual(Path(goal).read_text(), 'the file goal\n')
+        # No policy setting changed.
+        policy = self.policy(ws)
+        self.assertEqual(policy['mode'], 'medium')
+        self.assertEqual(policy['tier'], 'low')
+        self.assertEqual(policy['lead_agent'], 'codex')
+
+    def test_declined_typed_goal_keeps_the_requested_goal(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws, 'the requested goal\n')
+        feed = ['\n', 'codex\n', 'codex\n', 'typed but declined\n',
+                '1\n', 'n\n', 'n\n']   # decline settings and typed goal
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('declined; nothing was applied', output)
+        self.assertNotIn('applied: ', output)
+        self.assertIn('lead session started', output)
+        # The declined typed goal never reaches this start: the requested
+        # goal file text is used exactly, and the file is untouched.
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(Path(goal).read_bytes()).hexdigest())
+        self.assertEqual(Path(goal).read_text(), 'the requested goal\n')
+        self.assertFalse((ws / 'coord' / 'work-policy.json').exists())
+
+    def test_invalid_start_arguments_refuse_before_the_offer(self):
         ws = self.workspace()
         goal = self.goal_file(ws)
-        feed = ['\n', 'claude\n', 'claude\n', '\n', '2\n', 'n\n', 'y\n']
-        output, status = self.run_pty(self.start_args(ws, goal, transport=None),
-                                      feed, ws)
+        output, status = self.run_pty(
+            self.start_args(ws, goal) + ['--ceiling', 'bogus'], ['\n'], ws,
+            timeout=45)
         self.assertEqual(os.waitstatus_to_exitcode(status), 1, output)
-        self.assertIn('requires the registered lead to be codex', output)
-        self.assertIn('applied: unio lead claude', output)
-        self.assertIn("registered lead mismatch: policy has 'claude', "
-                      "expected 'codex'", output)
-        self.assertEqual(self.policy(ws)['lead_agent'], 'claude')
+        # An invalid required start argument refuses before the guided
+        # offer, so no policy can be mutated by a start that cannot run.
+        self.assertIn('ceiling must be', output)
+        self.assertNotIn('guided setup', output)
+        self.assertNotIn('first managed lead start', output)
+        self.assertFalse((ws / 'coord' / 'work-policy.json').exists())
 
     # ---------------------------------------- native setter shim (unit)
 
