@@ -1,9 +1,7 @@
 # Unio 0.5.37
 
-Unio 0.5.37 adds live worker check-ins and guided setup at a managed lead
-start, and collects the verified reliability and recovery foundation already
-on this branch. The two features are described first; the optional Rust
-supervisor remains a pilot.
+Unio 0.5.37 adds live worker check-ins, guided managed-lead setup, and
+reliability improvements for worker cleanup, review evidence, and recovery.
 
 ## Live worker check-ins
 
@@ -60,20 +58,9 @@ This release also carries the already verified draft foundation:
 
 ## Optional Rust supervisor pilot
 
-The optional Rust supervisor remains a pilot: a dependency-free,
-offline-only crate (`rust/worker-supervisor`) that supervises bounded
-synthetic child scenarios and records exact JSON observations. It is not part
-of the installed runtime and supervises no real provider processes.
+The optional Rust worker supervisor pilot records structured observations
+from bounded process scenarios in `rust/worker-supervisor`. The normal
+worker runner is the default.
 
-## Scope and limits
-
-- Managed Vibe steering works only on the supported, opt-in
-  `vibe-app-server` route; ordinary headless workers show their actual
-  supported status.
-- The actual ledger apply, GitHub/GitLab PM modes, account/billing changes
-  and other platform work remain separately paused and are not part of this
-  release.
-- This document prepares release metadata. No release has been published, no
-  real provider trial has run, and the full gate, downloads and installs are
-  not claimed here. The lead supplies observed acceptance receipts before
-  publication.
+See the [managed worker guide](MANAGED-SESSIONS.md) and the
+[guided setup walkthrough](QUICK-ONBOARDING.md) for examples and supported routes.
