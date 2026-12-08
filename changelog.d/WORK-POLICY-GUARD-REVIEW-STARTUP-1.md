@@ -1,1 +1,2 @@
 Fixed the review startup case in the work-policy guard fixture: the injected passed validation now carries the history-scope marker the review gate requires, and wait_barrier reports an early subprocess exit instead of masking it as a sixty-second timeout wait.
+The reviewer-slot fixture now earns its passed validation from one clean scoped mock Source plus native unio verify instead of editing the result JSON, reuses that verified target for the signal review, and wait_barrier prints the actual early-exit or timeout case once.

@@ -187,6 +187,13 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
     if [ -n "${MOCK_MARKER:-}" ]; then
         printf 'ran\\n' >> "$MOCK_MARKER"
     fi
+    commit_path="${MOCK_COMMIT:-}"
+    if [ -n "$commit_path" ]; then
+        mkdir -p "$(dirname "$commit_path")"
+        printf 'print("minimal committed test file")\\n' > "$commit_path"
+        git add -- "$commit_path"
+        git commit -qm "test: minimal committed test file for review"
+    fi
     barrier="${MOCK_BARRIER:-}"
     if [ -n "$barrier" ]; then
         touch "$barrier.started"
@@ -210,6 +217,19 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         # failures. These remain real tasks with normal account admission.
         for name in ('timeout-task', 'after-timeout', 'background-task', 'signal-task'):
             (root / 'coord' / 'tasks' / f'{name}.md').write_text(f'Task {name} content')
+        # A scoped review target for the reviewer tests: one clean mock Source
+        # commits a minimal test file for it, and native unio verify — never
+        # an edited result JSON — establishes the passed validation the
+        # review gate requires (see current() in unio-install.sh).
+        (root / 'coord' / 'tasks' / 'review-task.md').write_text(
+            '# Task review-task — worker: mock2\n\n'
+            '## Goal\nCommit one minimal test file for native review\n\n'
+            '## Context\nOffline regression fixture\n\n'
+            '## Allowed scope\n- tests/mock-minimal-test.py\n\n'
+            '## Validate\n$ python3 -B tests/mock-minimal-test.py\n\n'
+            '## Done means\ncommitted\n\n'
+            '## Report\nSUMMARY\n'
+        )
         # And we must track them in git for quality paths if needed, wait, coord is NOT in repo!
         # Does unio run require task file to be tracked? NO. quality paths only checks wt/worker.
 
@@ -263,25 +283,29 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         unio('account', 'mock2', 'grp1')
         unio('tier', 'low') # limit 1
 
-        def wait_barrier(path, proc=None):
-            # Provider startup follows a bounded 30s baseline recovery save.
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                if Path(path).exists():
-                    return
-                # An early exit can never reach the barrier: report the real
-                # outcome now instead of masking it as a timeout wait.
-                if proc is not None and proc.poll() is not None:
-                    print('early exit %s before %s' % (proc.returncode, path))
-                    break
-                time.sleep(0.1)
-            print(f"timeout waiting for {path}")
+        def dump_run_logs():
             for err_file in repo.glob("unio_run_*.err"):
                 print(f"--- {err_file.name} ---")
                 print(err_file.read_text())
             for out_file in repo.glob("unio_run_*.out"):
                 print(f"--- {out_file.name} ---")
                 print(out_file.read_text())
+
+        def wait_barrier(path, proc=None):
+            # Provider startup follows a bounded 30s baseline recovery save.
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if Path(path).exists():
+                    return
+                # An early exit can never reach the barrier: report that one
+                # real outcome, not a timeout line as well.
+                if proc is not None and proc.poll() is not None:
+                    print('early exit %s before %s' % (proc.returncode, path))
+                    dump_run_logs()
+                    sys.exit(1)
+                time.sleep(0.1)
+            print(f"timeout waiting for {path}")
+            dump_run_logs()
             sys.exit(1)
 
         env['MOCK_BARRIER'] = str(repo / 'bar1')
@@ -703,30 +727,38 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         # The unsafe-path case left mock3 on its own group. Share grp1 with the
         # reviewer, or this run is a legal second group and its provider starts.
         unio('account', 'mock3', 'grp1')
-        # inject passed validation
-        result_path = root / 'coord' / 'results' / 'mock2' / 'task2.json'
-        injector = (
-            'import json\n'
-            'f = %r\n'
-            'd = json.load(open(f))\n'
-            'd["validation"] = {\n'
-            '    "state": "passed",\n'
-            '    "revision": d["current_revision"],\n'
-            '    "scope": "OK",\n'
-            '    "checks_run": 1,\n'
-            '    "checks_failed": 0,\n'
-            '    "reasons": [],\n'
-            # A passed validation only authorizes review when the history
-            # scope check ran (see current() in unio-install.sh); the
-            # injected verification must be coherent with a real verify.
-            '    "history_scope_checked": True\n'
-            '}\n'
-            'json.dump(d, open(f, "w"))\n'
-        ) % str(result_path)
-        subprocess.run(['python3', '-c', injector], timeout=20, check=True)
+        # A genuinely verified review target: one clean scoped mock Source
+        # commits the minimal test file, then native unio verify records the
+        # passed validation — with the history-scope marker the review gate
+        # requires — so no result JSON is edited by hand.
+        env.pop('MOCK_BARRIER', None)
+        env['MOCK_COMMIT'] = 'tests/mock-minimal-test.py'
+        out_src = unio('run', 'mock2', 'review-task')
+        env.pop('MOCK_COMMIT', None)
+        check('scoped mock Source created the review target',
+              out_src.returncode == 0, out_src)
+        wt_mock2 = root / 'wt' / 'mock2'
+        file_status = subprocess.run(
+            ['git', '-C', str(wt_mock2), 'status', '--porcelain', '--',
+             'tests/mock-minimal-test.py'],
+            capture_output=True, text=True, env=env, timeout=30)
+        check('minimal test file committed for review',
+              (wt_mock2 / 'tests' / 'mock-minimal-test.py').is_file()
+              and file_status.stdout.strip() == '',
+              file_status.stdout + file_status.stderr)
+        out_verify = unio('verify', 'mock2', 'review-task')
+        check('native verify passes the review target',
+              out_verify.returncode == 0 and 'verdict  : PASS' in out_verify.stdout,
+              out_verify)
+        verified_doc = json.loads(
+            (root / 'coord' / 'results' / 'mock2' / 'review-task.json').read_text())
+        check('native verify recorded the passed validation',
+              verified_doc['validation']['state'] == 'passed'
+              and verified_doc['validation'].get('history_scope_checked') is True,
+              json.dumps(verified_doc.get('validation')))
         env['UNIO_REVIEW_TIMEOUT'] = '30'
         env['MOCK_BARRIER'] = str(repo / 'bar6')
-        p_rev = unio('review', 'mock2', 'task2', 'mock1', wait=False)
+        p_rev = unio('review', 'mock2', 'review-task', 'mock1', wait=False)
         wait_barrier(repo / 'bar6.started', p_rev)
         # The refusal probe must not inherit the reviewer's hold. A missed
         # refusal then returns on the provider timeout instead of blocking.
@@ -793,7 +825,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         env['UNIO_REVIEW_TIMEOUT'] = '30'
         (repo / 'bar_term_review.started').unlink(missing_ok=True)
         (repo / 'bar_term_review.release').unlink(missing_ok=True)
-        p_sig = unio('review', 'mock2', 'task2', 'mock1', wait=False)
+        p_sig = unio('review', 'mock2', 'review-task', 'mock1', wait=False)
         wait_barrier(repo / 'bar_term_review.started', p_sig)
         check('review signal reaps the provider and holder', signal_reaps(p_sig))
 
