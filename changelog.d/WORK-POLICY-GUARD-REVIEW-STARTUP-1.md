@@ -1,0 +1,1 @@
+Fixed the review startup case in the work-policy guard fixture: the injected passed validation now carries the history-scope marker the review gate requires, and wait_barrier reports an early subprocess exit instead of masking it as a sixty-second timeout wait.

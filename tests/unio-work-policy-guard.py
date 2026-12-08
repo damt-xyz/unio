@@ -263,12 +263,17 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         unio('account', 'mock2', 'grp1')
         unio('tier', 'low') # limit 1
 
-        def wait_barrier(path):
+        def wait_barrier(path, proc=None):
             # Provider startup follows a bounded 30s baseline recovery save.
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 if Path(path).exists():
                     return
+                # An early exit can never reach the barrier: report the real
+                # outcome now instead of masking it as a timeout wait.
+                if proc is not None and proc.poll() is not None:
+                    print('early exit %s before %s' % (proc.returncode, path))
+                    break
                 time.sleep(0.1)
             print(f"timeout waiting for {path}")
             for err_file in repo.glob("unio_run_*.err"):
@@ -281,7 +286,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
 
         env['MOCK_BARRIER'] = str(repo / 'bar1')
         p1 = unio('run', 'mock1', 'task1', wait=False)
-        wait_barrier(repo / 'bar1.started')
+        wait_barrier(repo / 'bar1.started', p1)
 
         out2 = unio('run', 'mock2', 'task2')
         check('same-budget alias denied', out2.returncode != 0 and 'budget refused' in out2.stderr and "budget group 'grp1' holds" in out2.stderr, out2)
@@ -296,11 +301,11 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         unio('tier', 'low') # limit 1
         env['MOCK_BARRIER'] = str(repo / 'bar2')
         p1 = unio('run', 'mock1', 'task1', wait=False)
-        wait_barrier(repo / 'bar2.started')
+        wait_barrier(repo / 'bar2.started', p1)
 
         env['MOCK_BARRIER'] = str(repo / 'bar3')
         p2 = unio('run', 'mock2', 'task2', wait=False)
-        wait_barrier(repo / 'bar3.started')
+        wait_barrier(repo / 'bar3.started', p2)
 
         check('different groups overlap allowed', p2.poll() is None)
 
@@ -325,7 +330,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
             ps.append(unio('run', agent, f'task{i+1}', wait=False))
 
         for i in range(3):
-            wait_barrier(repo / f'bar4_{i}.started')
+            wait_barrier(repo / f'bar4_{i}.started', ps[i])
 
         unio('account', 'mock4', 'grp1')
         env['MOCK_BARRIER'] = ''
@@ -355,7 +360,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         # 1. Create a held slot by running a background mock that waits
         env['MOCK_BARRIER'] = str(repo / 'bar_oversized')
         p_over = unio('run', 'mock1', 'task1', wait=False)
-        wait_barrier(repo / 'bar_oversized.started')
+        wait_barrier(repo / 'bar_oversized.started', p_over)
 
         # 2. Find the slot file and rewrite it to be oversized
         import fcntl
@@ -710,7 +715,11 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
             '    "scope": "OK",\n'
             '    "checks_run": 1,\n'
             '    "checks_failed": 0,\n'
-            '    "reasons": []\n'
+            '    "reasons": [],\n'
+            # A passed validation only authorizes review when the history
+            # scope check ran (see current() in unio-install.sh); the
+            # injected verification must be coherent with a real verify.
+            '    "history_scope_checked": True\n'
             '}\n'
             'json.dump(d, open(f, "w"))\n'
         ) % str(result_path)
@@ -718,7 +727,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         env['UNIO_REVIEW_TIMEOUT'] = '30'
         env['MOCK_BARRIER'] = str(repo / 'bar6')
         p_rev = unio('review', 'mock2', 'task2', 'mock1', wait=False)
-        wait_barrier(repo / 'bar6.started')
+        wait_barrier(repo / 'bar6.started', p_rev)
         # The refusal probe must not inherit the reviewer's hold. A missed
         # refusal then returns on the provider timeout instead of blocking.
         env.pop('MOCK_BARRIER', None)
@@ -777,7 +786,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         (repo / 'bar_term.started').unlink(missing_ok=True)
         (repo / 'bar_term.release').unlink(missing_ok=True)
         p_term = unio('run', 'mock1', 'signal-task', wait=False)
-        wait_barrier(repo / 'bar_term.started')
+        wait_barrier(repo / 'bar_term.started', p_term)
         check('run signal reaps the provider and holder', signal_reaps(p_term))
 
         env['MOCK_BARRIER'] = str(repo / 'bar_term_review')
@@ -785,7 +794,7 @@ with tempfile.TemporaryDirectory(prefix='work-policy-guard-') as directory:
         (repo / 'bar_term_review.started').unlink(missing_ok=True)
         (repo / 'bar_term_review.release').unlink(missing_ok=True)
         p_sig = unio('review', 'mock2', 'task2', 'mock1', wait=False)
-        wait_barrier(repo / 'bar_term_review.started')
+        wait_barrier(repo / 'bar_term_review.started', p_sig)
         check('review signal reaps the provider and holder', signal_reaps(p_sig))
 
         print('work-policy-guard: done (%d checks passed)' % passed[0])
