@@ -51,7 +51,10 @@ Layout relative to project root:
 | `coord/STOP` | If present: all new runs refused | OWNER |
 
 Transient control files (tooling-owned, never edit): `coord/.locks/<w>.lock`
-(one run per worker) and `coord/reports/<task>.pid` (background run's
+(one run per worker), `coord/.locks/ledger-writer.lock` (the single private
+owned writer lease, mode 0600, serializing managed `ledger.jsonl` appends
+through one shared writer module) and
+`coord/reports/<task>.pid` (background run's
 process id, removed on exit).
 
 Data-source rule: historical analysis MUST read `reports/*.md` (append-only,
