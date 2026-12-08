@@ -55166,6 +55166,13 @@ network service. Destination URLs, credential fields and allowlist file
 bodies are never printed; omitted (unselected) changed paths are never
 printed either, only counted.
 
+Inherited per-repository git overrides (GIT_DIR and the other
+repository-location variables) are refused at the preview entry point,
+before any project or git inspection: a checked preview must never silently
+combine the loaded project policy with a repository picked by ambient
+environment overrides, and its refusal diagnostics never echo raw git
+stderr, so a local path cannot leak through a git failure.
+
 This module is embedded into the standalone installer by
 tools/embed-publication-preview.py. When it runs inside the engine it
 receives the embedded remote guard core as the REMOTE_GUARD_MODULE namespace;
@@ -55207,6 +55214,19 @@ PENDING = (
     "the cached remote-tracking fact may be stale; refresh it yourself with a fetch",
     "release review and owner approval are not run by this preview",
     "the pre-push guard and the release validation gates still run at real publish time",
+)
+# Inherited per-repository git overrides — git's repository-location,
+# namespace, index and grafts/shallow variables — can point every git read,
+# this module's allowlisted reads and the reused remote guard's own
+# `git remote get-url` subprocess alike, at a repository other than the
+# project checkout whose policy was loaded. They are refused before any
+# project or git inspection, so the guard's destination read and this
+# module's object reads always inspect the same checkout; explicit config
+# paths (GIT_CONFIG_*) select no repository and stay supported.
+REPOSITORY_ENV_OVERRIDES = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR",
+    "GIT_GRAFTS", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY",
+    "GIT_SHALLOW_FILE", "GIT_WORK_TREE",
 )
 
 
@@ -55250,6 +55270,29 @@ def git_read_env():
     return env
 
 
+def refuse_inherited_repository_overrides():
+    """Refuse ambient per-repository git overrides before any inspection.
+
+    Running inside project A with GIT_DIR pointing at repository B — even one
+    whose remote is pinned to the same destination URL — previously let B's
+    cached remote-tracking branch and commit ids pass alongside A's policy,
+    because both the reused guard's destination read and this module's object
+    reads resolved against B. The refusal names the override variables without
+    ever printing their values, so the diagnostic itself cannot echo the
+    unrelated checkout.
+    """
+    present = sorted(name for name in REPOSITORY_ENV_OVERRIDES if os.environ.get(name))
+    if present:
+        listed = ", ".join(present)
+        raise PreviewError(
+            f"ambient git override {listed} is set in the environment; a publication "
+            "preview must inspect the project checkout it runs in, never a repository "
+            f"picked by inherited per-repository overrides. Unset {listed} (override "
+            "values are never printed) and rerun the preview from inside the project "
+            "checkout or one of its linked worktrees"
+        )
+
+
 def git_try(repo_dir, *args):
     """Run one allowlisted read-only git subcommand; None-safe failure form."""
     if not args or args[0] not in ALLOWED_GIT:
@@ -55261,20 +55304,32 @@ def git_try(repo_dir, *args):
         raise PreviewError("a read-only git command timed out; refusing to continue the preview") from None
 
 
+def git_failure_reason(subcommand, stderr):
+    """Turn raw git stderr into one safe refusal reason; never echo stderr.
+
+    Arbitrary git stderr can embed a local path (a loose-object path, a
+    repository location) or a credential-bearing URL, so it is never echoed.
+    Only refusal classes recognized from safe structured text are reported
+    specifically; every unrecognized failure becomes a generic refusal.
+    """
+    text = stderr.decode("utf-8", "replace")
+    if "promisor" in text or "lazy fetch" in text:
+        return ("a git read needed a missing object and implicit object fetching is "
+                "refused; this preview never fetches (refresh a partial clone's "
+                "objects yourself)")
+    if "://" in text or "transport" in text:
+        return ("a git read failed; details are withheld to avoid exposing a "
+                "repository location")
+    return (f"a read-only git {subcommand} read failed; git error details are "
+            "withheld to avoid exposing repository locations, object paths or "
+            "credentials")
+
+
 def git(repo_dir, *args):
     """Run one allowlisted read-only git subcommand; refuse on failure."""
     cp = git_try(repo_dir, *args)
     if cp.returncode != 0:
-        lines = [ln for ln in cp.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
-        detail = lines[-1].removeprefix("fatal: ").strip() if lines else f"git {args[0]} failed"
-        if "promisor" in detail or "lazy fetch" in detail:
-            raise PreviewError("a git read needed a missing object and implicit object fetching is "
-                               "refused; this preview never fetches (refresh a partial clone's "
-                               "objects yourself)")
-        if "://" in detail or "transport" in detail:
-            raise PreviewError("a git read failed; details are withheld to avoid exposing a "
-                               "repository location")
-        raise PreviewError(detail)
+        raise PreviewError(git_failure_reason(args[0], cp.stderr))
     return cp.stdout
 
 
@@ -55620,6 +55675,11 @@ def render_text(report):
 
 
 def preview(argv):
+    # Entry-point guard, before any project or git inspection: an inherited
+    # per-repository override must not be able to combine this project's
+    # policy with a different repository's branch cache and commits, in this
+    # module's reads or in the reused remote guard's own git subprocesses.
+    refuse_inherited_repository_overrides()
     remote_name, base_oid, candidate_oid, paths, as_json = parse_args(argv)
     remote = validate_remote_name(remote_name)
     base_oid = validate_oid("base", base_oid)

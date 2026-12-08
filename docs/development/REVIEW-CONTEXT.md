@@ -1,23 +1,46 @@
 # Bounded review context
 
-Development contract for the surrounding committed source bound into review
-material (changelog.d/m3-bounded-review-context.md, issue #18). Frozen base:
-`13f991ead40c64c04473112157eecad42e80a2a9` (dev). The implementing module is
+Development contract for the surrounding committed source bound into
+explicitly requested review context packets
+(changelog.d/m3-bounded-review-context.md, issue #18). Frozen base:
+`13f991ead40c64c04473112157eecad42e80a2a9` (dev). The section generator is
 `tools/review-context.py`, embedded byte-identically into the installer by
-`tools/embed-review-context.py` (`QUALITY BOUNDED REVIEW CONTEXT` block).
+`tools/embed-review-context.py` (`QUALITY BOUNDED REVIEW CONTEXT` block); the
+packet machinery that requests it lives in `tools/report-reviews.py`
+(`REPORT REVIEWS` block).
 
 ## Goal
 
 A reviewer must understand a changed hunk by seeing a bounded, reproducible
 amount of the surrounding committed source — the code the hunks sit in, not
-just the changed lines. The section is part of the offline review material and
-its hash path, so it is exactly the bytes every reviewer receives and every
-receipt binds.
+just the changed lines. That context is delivered only as opt-in manual
+evidence: a review packet whose material is material protocol 3. The section
+never enters the ordinary review material of any other path, so every
+existing receipt, review set and approval contract keeps its exact frozen
+bytes.
+
+## The supported command and input rules
+
+`unio review-packet <worker> <task> [--include-context] [--path PATH]...`
+
+- `--include-context` may be requested once. It cannot be combined with
+  `--path`: a context packet binds exactly the whole task material, never a
+  subset, so its coverage is always `task_material` with no declared paths.
+- It refuses report-only tasks: their material has no committed diff for
+  the surrounding source to bound.
+- Like every packet, it requires a current verify PASS at the live revision
+  and clean committed text material, and it makes no provider call.
+- The context request travels to the engine as its own op code
+  (`review-packet-context`), so a flag-looking `--path` value is never
+  reinterpreted as the control flag or silently dropped: it reaches the
+  explicit-path validation and refuses.
 
 ## What the section contains
 
-For a non-report-only task with committed changes, material protocol 2 gains
-one deterministic, compact section after the committed diff:
+Material protocol 3 is exactly the unchanged legacy protocol-2 payload plus
+one deterministic, compact section, placed after the committed diff and
+delivery material and before the structured-findings instructions, inside
+the same whole-payload bound:
 
 ```text
 BOUNDED REVIEW CONTEXT schema 1 radius 15
@@ -40,22 +63,62 @@ END BOUNDED REVIEW CONTEXT
   diff already carries them. Disjoint spans become separate blocks.
 - Whole-file additions have nothing surrounding their hunk, so they add no
   block. Deleted paths get an explicit `DELETED` note, never silence.
-- The section is omitted entirely (material bytes unchanged) when it would
-  contain no block and no note, and for report-only tasks.
+- The section can be empty even in a protocol-3 packet when nothing
+  surrounds the hunks (a whole-file addition): the packet material is then
+  byte-identical to the default protocol-2 packet and the version
+  distinction lives in the manifest alone.
+
+## How the manifest binds and hashes the context
+
+The packet manifest records `material_protocol` 3 with the SHA-256 and byte
+length of exactly the captured material, plus the frozen worker, task and
+revision. The manifest digest is what the printed `## Review packet`
+declaration freezes into the separately assigned reviewer's task, and the
+command's JSON result surfaces `material_protocol`, `material_sha256`,
+`material_bytes` and `native_acceptance: refused: manual evidence only`
+explicitly.
+
+Publication is exact, not best-effort. Before the packet is published the
+engine re-reads the live revision and regenerates the material — drift
+refuses (`target revision changed before packet publication`,
+`target material changed before packet publication`) — and the staged
+material and manifest bytes are re-read and compared against what was
+captured, so the published bytes are exactly the bytes the manifest
+hashes. Published packets are immutable: a later candidate change never
+rewrites an old packet, and a new packet binds the new candidate's blobs,
+so each context packet stays exact manual evidence of exactly one frozen
+candidate.
+
+## Attach refusal: manual evidence only
+
+A context packet is observational evidence for a human reader, never a
+native review. `unio reviews-bind` refuses a protocol-3 packet explicitly:
+
+```text
+context packets (material protocol 3) are manual evidence only: they
+cannot confer native acceptance, so report-review attach refuses; read the
+packet material directly instead
+```
+
+The refusal is specific to protocol 3: an unchanged default (protocol-2)
+packet still attaches through the existing external report binding, and
+attaching or viewing report reviews keeps having zero effect on native
+receipts, findings, result readiness, owner acceptance or approval state.
 
 ## Bounds and explicit refusal
 
-Nothing is ever silently clipped. Unsupported, oversized or unstable material
-refuses the whole review material with an exact message and no receipt:
+Nothing is ever silently clipped. Unsupported, oversized or unstable input
+refuses the whole context packet with an exact message, no provider call and
+nothing published:
 
 | Refusal | Message |
 | --- | --- |
-| More than `CONTEXT_PATHS_MAX` (64) committed changed paths | `at most 64 committed changed paths are supported` |
-| Changed blob above `CONTEXT_BLOB_LIMIT` (8 MiB) | `committed changed file exceeds the 8388608-byte blob bound` |
-| Changed blobs together above `CONTEXT_INPUT_TOTAL` (16 MiB) | `committed changed files exceed the 16777216-byte total input bound` |
-| Secret-looking path (native `unio init` pattern) | `secret-looking changed path refused` |
-| Symlink, submodule or other non-regular committed entry | `only regular committed files are supported` |
-| Non-UTF-8 or NUL-containing committed text | `not reviewable text` / `not UTF-8 text` |
+| More than `CONTEXT_PATHS_MAX` (64) committed changed paths | `at most 64 committed changed paths are supported; this candidate changes N` |
+| Changed blob above `CONTEXT_BLOB_LIMIT` (8 MiB) | `committed changed file exceeds the 8388608-byte blob bound: <path>; nothing was clipped` |
+| Changed blobs together above `CONTEXT_INPUT_TOTAL` (16 MiB) | `committed changed files exceed the 16777216-byte total input bound: <path>; nothing was clipped` |
+| Secret-looking path (native `unio init` pattern) | `secret-looking changed path refused: <path>` |
+| Symlink, submodule or other non-regular committed entry | `only regular committed files are supported, <path> is committed as mode <mode>` |
+| Non-UTF-8 or NUL-containing committed text | `committed changed file is not reviewable text: <path>` / `committed changed file is not UTF-8 text: <path>` |
 | Anything the section plus diff pushes over the payload bound | existing `exceeds 300000 bytes; nothing was clipped or reviewed` |
 
 Input work stays bounded per file and in aggregate: each changed blob is
@@ -70,38 +133,34 @@ sizes before any large read, so refusal itself stays cheap.
 The existing clean-scope enforcement (all work committed), text-only and
 bounded-diff rules of `material_body` run first and unchanged.
 
-## Identity, freshness and receipts
+## Unchanged: ordinary material, receipts and verdicts
 
-The section bytes are inside the protocol-2 payload, so `material_sha256`
-covers them: material identity, receipt currentness and staleness need no new
-receipt fields and no format change. Receipts stay schema 2 / protocol 2; the
-per-review, review-set, findings and acceptance/currentness contracts are
-untouched. A later change to surrounding committed source changes the
-material hash and makes older receipts stale, exactly like any other material
-change. All context blocks of one section are generated from that one
-observed candidate SHA, so named review, review-set children and the
-currentness check hash exactly the same material for the same candidate.
-In the local summary, each protocol's material is still computed
-independently: a protocol-2 context refusal never invalidates a current
-legacy (protocol-1) receipt.
+Default review material is untouched. `unio review` (single), `unio
+review-set` children (shared common material) and default `unio
+review-packet` packets all keep the exact legacy protocol-1/2 bytes, so no
+receipt hash, consumer shape or freshness rule changes:
 
-## Which review paths receive the material
-
-- Receive the context section (all through protocol-2 material):
-  `unio review` (single), `unio review-set` children (shared common
-  material) and offline review packets (`unio review-packet` task-material
-  coverage).
-- Stay outside the new scope: legacy protocol-1 material, report-only review
-  material (no diff, no hunks), the `--findings` view (reads recorded
-  evidence only), report-review attachments and their explicit path
-  coverage files.
+- Receipts stay schema 2 / protocol 2 with their exact frozen hashes;
+  creating context packets never stales an existing receipt.
+- A later committed change still invalidates older receipts exactly like
+  any other material change, through the unchanged native rule — never
+  through any new context-driven field or format change.
+- The per-review, review-set, findings and acceptance/currentness
+  contracts are untouched, and native verdict semantics are unchanged.
 
 ## Tests
 
 `tests/unio-review-context.py` (offline, installed engine, mock providers)
-proves the exact accepted section bytes and determinism, freshness/staleness
-on surrounding-source change, radius clamping and empty-context cases, the
-bounded window for a small edit in a real large committed text file (the
-installer itself, with exact boundaries and emitted lines asserted), the
-explicit refusal set — per-file, aggregate and payload bounds included —
-without clipping, and preserved verdict behavior.
+proves legacy protocol-2 byte parity through an independent recomputation
+oracle with surviving receipt freshness across context packets, the exact
+accepted protocol-3 section bytes, manifest hash and determinism (including
+section placement between the diff and the structured-findings
+instructions), the bounded window for a small edit in a real large
+committed text file (the installer itself, with exact boundaries and
+emitted lines asserted), radius clamping, `DELETED` notes and empty-section
+cases, rebinding to the new candidate on revision drift with old packets
+immutable, the end-to-end flag and mode refusals (a flag-looking `--path`
+value included), the attach refusal as manual evidence with the unchanged
+default packet still attaching, the explicit refusal set — per-file,
+aggregate and payload bounds included — without clipping, and preserved
+native verdict behavior.

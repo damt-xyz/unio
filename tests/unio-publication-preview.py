@@ -329,6 +329,52 @@ def main():
               "unio-preview-token" not in cp.stdout and "example.invalid" not in cp.stdout
               and json.loads(cp.stdout)["destination"]["display"] == "[destination]")
 
+        # ---- ambient repository override refused (two-repository repro) ----
+        # Repository B: a second synthetic checkout whose remote is pinned to
+        # the very same destination URL as project A's policy entry, with its
+        # own branch cache and its own commits. Before the fix, ambient
+        # GIT_DIR=B let B's cached tracking fact and commit ids pass
+        # alongside A's policy: the guard's destination read and the
+        # object reads both resolved against B.
+        side_root = base / "second synthetic checkout"
+        side_repo = side_root / "repo"
+        side_repo.mkdir(parents=True)
+        run(["git", "init", "-q", "-b", "main"], cwd=side_repo)
+        (side_repo / "guide.md").write_text("b1\n", encoding="utf-8")
+        run(["git", "add", "-A"], cwd=side_repo)
+        run(["git", "commit", "-qm", "side base"], cwd=side_repo)
+        b1 = run(["git", "rev-parse", "HEAD"], cwd=side_repo).stdout.strip()
+        (side_repo / "guide.md").write_text("b2\n", encoding="utf-8")
+        run(["git", "add", "-A"], cwd=side_repo)
+        run(["git", "commit", "-qm", "side candidate"], cwd=side_repo)
+        b2 = run(["git", "rev-parse", "HEAD"], cwd=side_repo).stdout.strip()
+        run(["git", "remote", "add", "public", str(bare_pub)], cwd=side_repo)
+        run(["git", "update-ref", "refs/remotes/public/main", b1], cwd=side_repo)
+        side_git_dir = str(side_repo / ".git")
+        cp = preview("--remote", "public", "--base", b1, "--candidate", b2,
+                     "--path", "guide.md", codes=(1,),
+                     extra={"GIT_DIR": side_git_dir})
+        check("ambient GIT_DIR override refused before any inspection",
+              "GIT_DIR" in cp.stderr and "per-repository" in cp.stderr
+              and "unset" in cp.stderr.lower())
+        check("override refusal never prints the override value or the other checkout",
+              side_git_dir not in cp.stderr and str(side_root) not in cp.stderr
+              and str(side_root) not in cp.stdout and "guide.md" not in cp.stderr)
+        check("no output names the unrelated checkout's commits",
+              b1 not in cp.stdout and b2 not in cp.stdout
+              and b1 not in cp.stderr and b2 not in cp.stderr)
+        cp = preview("--remote", "public", "--base", b1, "--candidate", b2,
+                     "--path", "guide.md", codes=(1,))
+        check("without the override the other repository's commits are refused",
+              "does not resolve to an exact commit" in cp.stderr)
+        # Baseline: the identical preview against project A's own checkout
+        # still succeeds (explicit config paths such as GIT_CONFIG_GLOBAL,
+        # set for this whole suite, stay supported and are not overrides).
+        cp = preview("--remote", "public", "--base", c1, "--candidate", c2,
+                     "--path", "docs/guide.md", "--json")
+        check("baseline preview without the override succeeds",
+              json.loads(cp.stdout)["revisions"] == {"base": c1, "candidate": c2})
+
         # ---- wrong base ------------------------------------------------------
         cp = preview("--remote", "public", "--base", c3, "--candidate", c2,
                      "--path", "docs/guide.md", codes=(1,))
@@ -495,11 +541,32 @@ def main():
         wrapper = wrap / "git"
         wrapper.write_text(
             "#!/bin/sh\n"
-            "case \"$1\" in fetch|ls-remote|push) "
-            "echo \"network git command refused: $1\" >&2; exit 129;; esac\n"
+            "# Match the actual subcommand: git is invoked with global options\n"
+            "# first (--no-replace-objects, -C DIR), so $1 is never it.\n"
+            "sub=\n"
+            "skip=\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ -n \"$skip\" ]; then skip=; continue; fi\n"
+            "  case \"$arg\" in\n"
+            "    -C) skip=1;;\n"
+            "    -*) ;;\n"
+            "    *) sub=$arg; break;;\n"
+            "  esac\n"
+            "done\n"
+            "case \"$sub\" in fetch|ls-remote|push) "
+            "echo \"network git command refused: $sub\" >&2; exit 129;; esac\n"
             "printf '%s\\n' \"$*\" >> " + shlex.quote(str(git_log)) + "\n"
             "exec " + shlex.quote(git_real) + " \"$@\"\n", encoding="utf-8")
         wrapper.chmod(0o755)
+        # The guard must actually refuse: a naive `case \"$1\"` would never
+        # match because git is always called with global options first.
+        cp = run([str(wrapper), "fetch"], codes=(129,))
+        check("wrapper refuses a bare network subcommand",
+              "network git command refused: fetch" in cp.stderr)
+        cp = run([str(wrapper), "--no-replace-objects", "-C", str(repo), "ls-remote"],
+                 codes=(129,))
+        check("wrapper refuses a network subcommand after global options",
+              "network git command refused: ls-remote" in cp.stderr)
         cp = preview("--remote", "public", "--base", c1, "--candidate", c2,
                      "--path", "docs/guide.md", "--json",
                      extra={"PATH": str(wrap) + os.pathsep + env["PATH"]})
@@ -556,6 +623,41 @@ def main():
         check("partial clone repository object files unchanged",
               object_files(pclone) == objects_before)
 
+        # ---- git failure diagnostics stay generic (no raw stderr) ---------
+        # A corrupt loose object makes the allowlisted diff-tree read fail
+        # with git stderr that names the local object path; the refusal must
+        # stay generic and redacted instead of echoing that stderr.
+        cseed = base / "corrupt object project"
+        crepo = cseed / "repo"
+        crepo.mkdir(parents=True)
+        run(["git", "init", "-q", "-b", "main"], cwd=crepo)
+        (crepo / "f.txt").write_text("v1\n", encoding="utf-8")
+        run(["git", "add", "-A"], cwd=crepo)
+        run(["git", "commit", "-qm", "c1"], cwd=crepo)
+        k1 = run(["git", "rev-parse", "HEAD"], cwd=crepo).stdout.strip()
+        (crepo / "f.txt").write_text("v2\n", encoding="utf-8")
+        run(["git", "add", "-A"], cwd=crepo)
+        run(["git", "commit", "-qm", "c2"], cwd=crepo)
+        k2 = run(["git", "rev-parse", "HEAD"], cwd=crepo).stdout.strip()
+        run([unio_bin, "init", "mock"], cwd=crepo)
+        (cseed / "coord" / "base").write_text("main\n", encoding="utf-8")
+        run(["git", "remote", "add", "public", str(bare_pub)], cwd=crepo)
+        run([unio_bin, "remote-policy", "set", "public", "release"], cwd=crepo)
+        run(["git", "update-ref", "refs/remotes/public/main", k1], cwd=crepo)
+        k2_tree = run(["git", "rev-parse", k2 + "^{tree}"], cwd=crepo).stdout.strip()
+        loose = crepo / ".git" / "objects" / k2_tree[:2] / k2_tree[2:]
+        check("corruptible loose object present", loose.is_file())
+        loose.chmod(0o644)
+        loose.write_bytes(b"garbage bytes that are not a zlib stream")
+        cp = run([unio_bin, "publish", "preview", "--remote", "public", "--base", k1,
+                  "--candidate", k2, "--path", "f.txt"], cwd=crepo, codes=(1,))
+        check("git read failure refused generically",
+              "a read-only git diff-tree read failed" in cp.stderr
+              and "withheld" in cp.stderr)
+        check("git failure redaction never prints the local object path",
+              ".git/objects" not in cp.stderr and str(crepo) not in cp.stderr
+              and str(loose) not in cp.stderr and "garbage" not in cp.stderr)
+
         # ---- in-process module checks -----------------------------------------
         spec = importlib.util.spec_from_file_location(
             "publication_preview", str(SOURCE / "tools" / "publication-preview.py"))
@@ -570,10 +672,25 @@ def main():
         recorded = []
         known = {"rev-parse", "merge-base", "diff-tree", "remote", "check-ref-format"}
 
+        def git_subcommand(argv_cmd):
+            # The actual subcommand, not the first argv field: git runs with
+            # global options (--no-replace-objects, -C DIR) before it.
+            args = argv_cmd[1:]
+            i = 0
+            while i < len(args):
+                if args[i] == "-C":
+                    i += 2
+                    continue
+                if str(args[i]).startswith("-"):
+                    i += 1
+                    continue
+                return args[i]
+            return None
+
         def recording_run(*a, **k):
             argv_cmd = a[0] if a else k.get("args")
             if isinstance(argv_cmd, list) and argv_cmd and argv_cmd[0] == "git":
-                recorded.append(next((t for t in argv_cmd[1:] if t in known), "<unknown>"))
+                recorded.append(git_subcommand(argv_cmd) or "<none>")
             return real_run(*a, **k)
 
         out, err = io.StringIO(), io.StringIO()
