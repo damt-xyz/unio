@@ -54905,12 +54905,9 @@ ST_T2_EOF
     bash -c '"$0" run mock T1-mock >/dev/null 2>&1' "$0"
 
   mkdir -p ../coord/.locks
-  ( exec 9>>../coord/.locks/mock.lock; flock 9; sleep 4 ) &
-  local holder=$!
-  sleep 1
   st_chk "busy worker is refused (per-worker lock)" \
-    bash -c '! "$0" run mock T1-mock >/dev/null 2>&1' "$0"
-  wait "$holder" 2>/dev/null || true
+    flock -n -o ../coord/.locks/mock.lock \
+      bash -c 'output=$("$0" run mock T1-mock 2>&1); status=$?; [[ $status -ne 0 && $output == *"already running"* ]]' "$0"
 
   cat > ../coord/tasks/T3-slow.md <<'ST_T3_EOF'
 # Task T3 — worker: slow
