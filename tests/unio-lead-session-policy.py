@@ -16,6 +16,8 @@ Covers:
 7. Strict label validation matching native policy (lead_agent, accounts, budget).
 8. Project root validation avoiding stray coord/.locks directory creation.
 9. Owned lease locking and setter guard exclusion.
+10. Retired slot mid-scan: zero remaining links with the original path
+    vanished counts as absent; a replacement at the original path refuses.
 """
 import contextlib
 import errno
@@ -434,6 +436,61 @@ def test_fail_closed_slot_state_and_permission_faults(base_dir):
     print('ok fail-closed slot state, schema validation and permission faults', flush=True)
 
 
+def test_retired_slot_zero_link_absence(base_dir):
+    """Test retired-slot handling when the owner unlinks mid-scan (issue: gate).
+
+    Deterministic offline reproduction of the native retirement race on the
+    synthetic slot fixture: the scanner opens the slot, then the owning
+    workflow unlinks it, so fstat on the held descriptor reports zero
+    remaining links. The vanished slot counts as absent; a replacement file
+    at the exact original path refuses honestly. Real multi-link, malformed,
+    symlink and non-regular refusals stay covered by the fail-closed test.
+    """
+    ws = make_workspace(base_dir, lead='codex', tier='low')
+    group = 'codex'
+    real_open = os.open
+
+    # 1. Owner retires its slot right after the scanner opens it: the opened
+    #    descriptor reports zero links and the original path is gone -> absent.
+    with locked_slot(ws, group, 'retired-vanished') as slot_path:
+        def vanishing_open(path, flags, *args):
+            fd = real_open(path, flags, *args)
+            if str(path) == str(slot_path):
+                os.unlink(slot_path)
+                assert os.fstat(fd).st_nlink == 0, 'fixture must produce a zero-link slot'
+            return fd
+        os.open = vanishing_open
+        try:
+            active = lp.count_active_slots(ws, group)
+            assert active == 0, 'expected retired slot to count as absent, got %d' % active
+            doc_pol, grp, lease = lp.admit_lead(ws)
+            lease.release()
+            assert grp == group
+        finally:
+            os.open = real_open
+
+    # 2. Same zero-link descriptor, but a replacement file now occupies the
+    #    exact original path -> refuse honestly, never count as absent.
+    with locked_slot(ws, group, 'retired-replaced') as slot_path:
+        payload = slot_path.read_bytes()
+        def replacing_open(path, flags, *args):
+            fd = real_open(path, flags, *args)
+            if str(path) == str(slot_path):
+                os.unlink(slot_path)
+                slot_path.write_bytes(payload)
+                assert os.fstat(fd).st_nlink == 0, 'fixture must produce a zero-link slot'
+            return fd
+        os.open = replacing_open
+        try:
+            msg = refuses(lp.count_active_slots, ws, group)
+            assert 'refusing unsafe slot (replaced)' in msg, msg
+            msg = refuses(lp.admit_lead, ws)
+            assert 'refusing unsafe slot (replaced)' in msg, msg
+        finally:
+            os.open = real_open
+    print('ok retired slot at zero links absent only when its path vanished', flush=True)
+
+
 def test_strict_label_validation(base_dir):
     """Test strict label validation matching native check_label rules."""
     invalid_labels = [
@@ -547,6 +604,7 @@ def main():
         test_production_dispatch_propagation(base)
         test_native_4096_slot_metadata_parity(base)
         test_fail_closed_slot_state_and_permission_faults(base)
+        test_retired_slot_zero_link_absence(base)
         test_strict_label_validation(base)
         test_safe_locks_directory_creation(base)
         test_owned_lease_and_setter_guard(base)

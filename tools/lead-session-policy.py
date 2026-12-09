@@ -255,6 +255,14 @@ def count_active_slots(root, group):
             if not stat.S_ISREG(st.st_mode):
                 raise Refusal('refusing unsafe slot (not a regular file): ' + path)
             if st.st_nlink != 1:
+                if st.st_nlink == 0:
+                    # The owner retired its slot after we opened it; absent only
+                    # when the exact original path vanished, never for a replacement.
+                    try:
+                        os.lstat(path)
+                    except FileNotFoundError:
+                        continue
+                    raise Refusal('refusing unsafe slot (replaced): ' + path)
                 raise Refusal('refusing unsafe slot (hardlinked): ' + path)
             if st.st_size > MAX_SLOT_META:
                 raise Refusal('refusing unsafe slot (oversized): ' + path)
