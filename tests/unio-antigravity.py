@@ -202,10 +202,14 @@ class Harness:
     def provider_calls(self):
         return [i for i in self.invocations() if i['argv'] and i['argv'][0] == '-p']
 
-    def last_receipt(self):
-        runs = sorted(self.receipts.glob('antigravity-run-*'))
-        assert runs, 'no run directory created'
-        return json.loads((runs[-1] / 'receipt.json').read_text()), runs[-1]
+    def last_receipt(self, result):
+        # Run directory names are randomized, so the current attempt is only
+        # identifiable through the subprocess's own public JSON summary.
+        summary = json.loads(result.stdout)
+        assert 'receipt' in summary, 'current run summary has no receipt: %r' % (result.stdout,)
+        receipt_path = Path(summary['receipt'])
+        assert receipt_path.is_file(), 'current run has no receipt at %s' % receipt_path
+        return json.loads(receipt_path.read_text()), receipt_path.parent
 
 
 def public_summary(result):
@@ -227,7 +231,7 @@ def main():
               and summary['native_exit'] == 0 and summary['outcome'] == 'terminal_success'
               and summary['terminal_status'] == 'SUCCESS' and summary['terminal_error'] is False)
         check('raw secrets stay out of public stdout', SECRET not in result.stdout and 'conv-private-1' not in result.stdout)
-        record, run = h.last_receipt()
+        record, run = h.last_receipt(result)
         check('receipt records pinned selectors, unknown effective identity and argv transport',
               record['cli_version'] == '1.3.5' and record['requested_model'] == 'gemini-3.8-flash-high'
               and record['requested_effort'] == 'high' and record['effective_model'] == 'unknown'
@@ -274,7 +278,7 @@ def main():
                                    ('transport_error', 'unknown'),
                                    ('lookalike_quota', 'unknown')):
                 run = quota_harness.run(mode=mode, env={'FAKE_VERSION': '1.5.16'})
-                receipt, paths = quota_harness.last_receipt()
+                receipt, paths = quota_harness.last_receipt(run)
                 check(mode + ' preserves adapter and native exit 3',
                       run.returncode == receipt['native_exit'] == 3)
                 check(mode + ' classification reaches the adapter receipt',
