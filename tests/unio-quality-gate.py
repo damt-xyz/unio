@@ -13,6 +13,15 @@ independent record of the original 125-command gate; comparing the live
 catalogue against it proves default coverage and order without mirroring
 the implementation's own selection predicates.
 
+Catalogue inventory: every tests/unio-*.py and tests/unio-*.sh suite must
+stay reachable from the production catalogue — directly registered, run
+transitively by a registered wrapper, or explicitly documented as a
+standalone opt-in — so a newly added suite cannot silently disappear from
+the gate. The inventory checks that each registered wrapper still exists and
+still references its transitive suites instead of rerunning them, and it is
+exercised against synthetic fixtures (an unregistered suite, a missing
+nested reference) before it is trusted on the real tree.
+
 Correction regressions (review 2026-11-16, REQUEST-CHANGES): a catalogue
 override can never print the canonical full-gate success string; an outer
 QUALITY_TIMINGS file survives nested gate runs (including a nested real
@@ -41,6 +50,19 @@ EXPECTED_LANES = [
     "adapters", "observation", "bridge", "delegation", "admission-env", "save",
     "docs",
 ]
+# Transitive coverage: a registered wrapper runs these suites inside its own
+# sandbox, so they must not be registered (and rerun) as separate commands.
+# The inventory verifies the wrapper still exists and still references each
+# nested suite instead of rerunning it.
+WRAPPER_NESTED = {
+    "tests/unio-quality.sh": ("tests/unio-quality-cases.py",
+                              "tests/unio-quality-coverage.py"),
+    "tests/unio-probes.sh": ("tests/unio-index-lock.py",),
+}
+# Standalone, opt-in only: needs a Cargo toolchain to build the Rust crate, so
+# it stays outside the normal gate; there is no normal Rust dependency.
+STANDALONE_OPT_IN = {"tests/unio-rust-worker-supervisor.py":
+                      "standalone opt-in; requires cargo"}
 
 ok_count = 0
 fail_count = 0
@@ -100,6 +122,49 @@ def marker_command(cid, marker, lanes):
     return {"id": cid, "argv": ["touch", str(marker)], "lanes": lanes}
 
 
+def inventory_problems(tests_dir, catalogue_path, wrapper_nested, standalone_opt_in):
+    """Suites in tests_dir that no gate line reaches, and stale references.
+
+    A tests/unio-*.py or .sh suite is reachable when the catalogue registers
+    it directly, when a registered wrapper runs it transitively (the wrapper
+    must still exist and still reference it — checked, never rerun), or when
+    it is explicitly documented as a standalone opt-in suite.
+    """
+    problems = []
+    suites = sorted("tests/" + p.name for p in tests_dir.glob("unio-*.py"))
+    suites += sorted("tests/" + p.name for p in tests_dir.glob("unio-*.sh"))
+    registered = set()
+    for entry in json.loads(Path(catalogue_path).read_text(encoding="utf-8"))["commands"]:
+        for arg in entry["argv"]:
+            if arg.startswith("tests/"):
+                registered.add(arg)
+    covered = set()
+    for wrapper, nested in wrapper_nested.items():
+        wrapper_path = tests_dir / wrapper.rsplit("/", 1)[-1]
+        if wrapper not in registered:
+            problems.append(f"wrapper {wrapper} is registered by no gate command")
+        elif not wrapper_path.exists():
+            problems.append(f"registered wrapper {wrapper} is missing")
+        else:
+            text = wrapper_path.read_text(encoding="utf-8")
+            for suite in nested:
+                if not (tests_dir / suite.rsplit("/", 1)[-1]).exists():
+                    problems.append(f"nested suite {suite} of wrapper {wrapper} is missing")
+                elif suite.rsplit("/", 1)[-1] not in text:
+                    problems.append(f"wrapper {wrapper} no longer references "
+                                    f"nested suite {suite}")
+                else:
+                    covered.add(suite)
+    for suite, note in standalone_opt_in.items():
+        if not (tests_dir / suite.rsplit("/", 1)[-1]).exists():
+            problems.append(f"documented opt-in suite {suite} is missing ({note})")
+    for suite in suites:
+        if suite not in registered and suite not in covered and suite not in standalone_opt_in:
+            problems.append(f"suite {suite} is reached by no gate command, wrapper "
+                            f"or documented opt-in")
+    return problems
+
+
 def main():
     root = Path(tempfile.mkdtemp(prefix="quality gate selftest "))
     fixture_id = root.name.rsplit(" ", 1)[-1]
@@ -138,6 +203,51 @@ def main():
                 per_lane[lane] += 1
         check("every lane is non-empty",
               all(count > 0 for count in per_lane.values()), per_lane)
+
+        print("catalogue inventory: a new suite cannot silently disappear")
+        problems = inventory_problems(REPO / "tests", CATALOGUE_PATH,
+                                      WRAPPER_NESTED, STANDALONE_OPT_IN)
+        check("every tests/unio-*.py and .sh suite stays reachable from the gate",
+              problems == [], problems[:3])
+        synthetic = root / "inventory synthetic tests"
+        synthetic.mkdir()
+        (synthetic / "unio-synthetic-registered.py").write_text("pass\n")
+        (synthetic / "unio-synthetic-wrapper.sh").write_text(
+            "python3 -B tests/unio-synthetic-nested.py\n")
+        (synthetic / "unio-synthetic-nested.py").write_text("pass\n")
+        (synthetic / "unio-synthetic-unregistered.py").write_text("pass\n")
+        synthetic_catalogue = root / "inventory synthetic catalogue.json"
+        synthetic_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [
+                {"id": "reg", "argv": ["python3", "-B",
+                                       "tests/unio-synthetic-registered.py"],
+                 "lanes": ["alpha"]},
+                {"id": "wrap", "argv": ["bash", "tests/unio-synthetic-wrapper.sh"],
+                 "lanes": ["alpha"]},
+            ],
+        }))
+        clean_nested = {"tests/unio-synthetic-wrapper.sh":
+                        ["tests/unio-synthetic-nested.py"]}
+        problems = inventory_problems(synthetic, synthetic_catalogue,
+                                      clean_nested, {})
+        check("a clean synthetic inventory reports only the planted gap",
+              problems == ["suite tests/unio-synthetic-unregistered.py is reached "
+                           "by no gate command, wrapper or documented opt-in"],
+              problems)
+        problems = inventory_problems(
+            synthetic, synthetic_catalogue,
+            {"tests/unio-synthetic-wrapper.sh": ["tests/unio-synthetic-nested.py",
+                                                "tests/unio-synthetic-missing.py"]},
+            {})
+        check("a synthetic missing nested reference is detected",
+              any("unio-synthetic-missing.py" in p for p in problems), problems)
+        problems = inventory_problems(
+            synthetic, synthetic_catalogue,
+            {"tests/unio-synthetic-wrapper.sh": ["tests/unio-synthetic-registered.py"]},
+            {})
+        check("a wrapper that dropped its nested reference is detected",
+              any("no longer references" in p for p in problems), problems)
 
         print("planted drift is caught by the baseline comparison")
         check("an omitted command is detected",

@@ -14,7 +14,14 @@
     "test-unio-lead-session-auto": "python3 -B tests/unio-lead-session-auto.py",
     "test-unio-lead-session-auto-lifecycle": "python3 -B tests/unio-lead-session-auto-lifecycle.py",
     "test-unio-lead-session-auto-native-events": "python3 -B tests/unio-lead-session-auto-native-events.py",
-    "test-unio-managed-onboarding": "python3 -B tests/unio-managed-onboarding.py"
+    "test-unio-managed-onboarding": "python3 -B tests/unio-managed-onboarding.py",
+    "embed-external-evidence-check": "python3 -B tools/embed-external-evidence.py --check",
+    "embed-review-context-check": "python3 -B tools/embed-review-context.py --check",
+    "embed-ledger-writer-check": "python3 -B tools/embed-ledger-writer.py --check",
+    "test-unio-route-contract": "python3 -B tests/unio-route-contract.py",
+    "test-unio-external-evidence": "python3 -B tests/unio-external-evidence.py",
+    "test-unio-review-context": "python3 -B tests/unio-review-context.py",
+    "test-unio-ledger-writers": "python3 -B tests/unio-ledger-writers.py"
   },
   "commands": [
     "bash -n unio-install.sh",

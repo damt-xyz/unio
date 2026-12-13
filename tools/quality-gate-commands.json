@@ -1585,6 +1585,86 @@
       "lanes": [
         "managed-lead"
       ]
+    },
+    {
+      "id": "embed-external-evidence-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-external-evidence.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "embed-review-context-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-review-context.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "embed-ledger-writer-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-ledger-writer.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "test-unio-route-contract",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-route-contract.py"
+      ],
+      "lanes": [
+        "adapters"
+      ]
+    },
+    {
+      "id": "test-unio-external-evidence",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-external-evidence.py"
+      ],
+      "lanes": [
+        "evidence-review"
+      ]
+    },
+    {
+      "id": "test-unio-review-context",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-review-context.py"
+      ],
+      "lanes": [
+        "evidence-review"
+      ]
+    },
+    {
+      "id": "test-unio-ledger-writers",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-ledger-writers.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
     }
   ]
 }

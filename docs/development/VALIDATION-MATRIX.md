@@ -13,32 +13,46 @@ without pretending a partial run is a full pass.
 
 | Command | Behaviour |
 | --- | --- |
-| `bash tools/quality-check.sh` | Full offline gate: all 130 catalogue commands in canonical order. The first failing command stops the run and its exit code becomes the gate's. Only a complete full run prints `quality-check: all checks passed`. |
-| `bash tools/quality-check.sh --list` | Dry listing of the selected (or full) command ids and commands. Runs nothing, installs nothing, creates no fixture, changes no configuration and never claims a pass. |
+| `bash tools/quality-check.sh` | Full offline gate: every catalogue command in canonical order. The first failing command stops the run and its exit code becomes the gate's. Only a complete full run prints `quality-check: all checks passed`. |
+| `bash tools/quality-check.sh --list` | Dry listing of the selected (or full) command ids and commands. Runs nothing, installs nothing, creates no fixture, changes no configuration and never claims a pass. This listing is the authoritative record of what the gate currently runs — no prose count in this document is kept in sync with it. |
 | `bash tools/quality-check.sh --lane NAME` | Runs the named lane; repeatable. The union of the selected lanes is deduplicated and kept in canonical order. A successful lane run prints a PARTIAL coverage summary and never the full-gate success string. |
 
 Unknown flags, unknown lanes, duplicate lanes and missing values exit 2
 before any check or fixture is started. The ordered catalogue lives in
 `tools/quality-gate-commands.json`; the dispatcher is `tools/quality-gate.py`.
-The catalogue contains the original 125 commands, two later self-tests and
-three worker-runtime regression tests for quota clues, waiting and ledger
-diagnostics. The tracked snapshot `tests/fixtures/quality-gate-baseline.json`
-pins the original list and records the three runtime additions separately.
-The self-test checks those commands for coverage and order. A run made with
-`UNIO_QUALITY_GATE_CATALOGUE` set is always labelled `FIXTURE`/noncanonical
-and never prints the full-gate success string, so no override or fixture can
-certify the production catalogue.
+The catalogue is the tracked baseline plus later runtime additions and
+self-tests. The tracked snapshot `tests/fixtures/quality-gate-baseline.json`
+pins the original command list and records every runtime addition
+separately, so coverage and order are compared against an independent
+record. A run made with `UNIO_QUALITY_GATE_CATALOGUE` set is always labelled
+`FIXTURE`/noncanonical and never prints the full-gate success string, so no
+override or fixture can certify the production catalogue.
+
+The runner self-test also keeps a catalogue inventory: every
+`tests/unio-*.py` and `tests/unio-*.sh` suite must be reached by a gate
+command. A suite is reachable when it is registered directly, when a
+registered wrapper runs it transitively — `tests/unio-quality.sh` runs
+`tests/unio-quality-cases.py` and `tests/unio-quality-coverage.py` inside
+its sandbox, `tests/unio-probes.sh` runs `tests/unio-index-lock.py` — or
+when it is explicitly documented as a standalone opt-in. The wrappers are
+checked to still exist and still reference their transitive suites; those
+suites are never registered and rerun as separate commands. The one
+documented opt-in is `tests/unio-rust-worker-supervisor.py`: standalone,
+opt-in only, because it needs a Cargo toolchain to build the Rust crate;
+there is no normal Rust dependency in the gate. A new suite that is not
+registered, wrapped or documented fails the self-test, so it cannot
+silently disappear from the gate.
 
 ## Lanes
 
 | Lane | Covers |
 | --- | --- |
-| `static` | `bash -n` on the installer, all 22 `embed-*.py --check` checks, both `node --check` checks, `check-docs.sh`, and the runner self-test. Pure-read. |
+| `static` | `bash -n` on the installer, every `embed-*.py --check` check, both `node --check` checks, `check-docs.sh`, and the runner self-test. Pure-read. |
 | `install-smoke` | The private installer fixture (fresh install into a temp directory, shellcheck on the installed engine), installer-safety, neutral-startup, thin-config, selftest, role-cards. |
-| `safety-core` | startup-refusal, `unio-quality.sh`, run-identity, loop-brake, limit-wall, lead-budget, work-policy, work-policy-guard, admission-deadline, remote-guard, kill-pid, native-stop, `unio-probes.sh`. |
-| `evidence-review` | required-delivery, handoff-incomplete, task-outcomes, tail, scope-annotations, task-preview, the review family, report-reviews. The heavy lane. |
+| `safety-core` | startup-refusal, `unio-quality.sh`, run-identity, loop-brake, limit-wall, lead-budget, work-policy, work-policy-guard, admission-deadline, remote-guard, kill-pid, native-stop, `unio-probes.sh`, ledger-writers. |
+| `evidence-review` | required-delivery, handoff-incomplete, task-outcomes, tail, scope-annotations, task-preview, the review family, review-context, external-evidence, report-reviews. The heavy lane. |
 | `managed-lead` | codex-worker, worker-effort, managed-session, managed-lead, managed-lead-codex, lead-effort, lead-session, lead-session-codex, lead-session-policy, lead-effort-display, lead-cooldown, lead-session-attach. |
-| `adapters` | opencode, prompt-transport, command-audit, cli-updates, perplexity, vibe, copilot, antigravity, adapters-install, route-profiles, adapter-outcome, adapter-budget. |
+| `adapters` | opencode, prompt-transport, command-audit, cli-updates, perplexity, vibe, copilot, antigravity, adapters-install, route-profiles, route-contract, adapter-outcome, adapter-budget. |
 | `observation` | watch, orphan-observation, capacity (bridge and unio), readiness, fleet, model-experience, provider-capacity (bridge and unio). |
 | `bridge` | The bridge unit and API tests, both `node --check` checks, browser-launcher, dashboard. |
 | `delegation` | task-plan, worktree-cache, task-dispatch, task-dispatch-install, continuous-delegation, readiness-install. |
@@ -123,10 +137,12 @@ are separate choices and are not affected by this matrix.
   non-embedded: LEAD-ROUTING, MODEL-EFFORT and MODEL-SCOREBOARD are bundled
   into the installer.
 - Known coverage gaps, deliberately deferred rather than silently claimed
-  fixed: `tests/unio-route-contract.py` is invoked by no gate line
-  (registration auditing is a later coherent batch), and `check-docs.sh`
-  skips `docs/ai/` and `docs/development/` by default (recursive docs lint
-  is deferred).
+  fixed: `check-docs.sh` skips `docs/ai/` and `docs/development/` by default
+  (recursive docs lint is deferred), and `tests/unio-rust-worker-supervisor.py`
+  is standalone opt-in outside the gate (Cargo prerequisite; no normal Rust
+  dependency). Every other `tests/unio-*.py`/`.sh` suite is reached by a gate
+  command or a registered wrapper; the runner self-test's inventory enforces
+  this.
 - The runner self-test uses the `UNIO_QUALITY_GATE_CATALOGUE` override to
   exercise fixture catalogues. It is test plumbing, not a lane selector: every
   override run is labelled `FIXTURE`/noncanonical, never prints the full-gate
