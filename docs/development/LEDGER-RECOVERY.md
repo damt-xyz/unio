@@ -62,6 +62,63 @@ The current Source guard continues to refuse untrusted history. Applying a
 recovery to the live ledger requires a separate coordinated writer and audit
 protocol, including the Git hook that can append records.
 
+## Applying a staged recovery package
+
+`ledger recovery-apply` is that coordinated writer. It replaces this
+project's own `coord/reports/ledger.jsonl` — never any other data —
+with the byte-exact archived backup from one package that
+`recovery-stage` produced and confirmed:
+
+```sh
+unio ledger recovery-apply --package ID \
+  --expect-ledger-sha256 <original sha256> \
+  --expect-backup-sha256 <backup sha256> --json
+```
+
+Both digests are mandatory. `ID` is the exact staged `package_id` (32
+lowercase hex characters). The command requires the project STOP file
+(`coord/STOP`) to be set: applying is maintenance on a quiesced project,
+so no worker can append while the journal is being replaced. It then
+takes the same managed writer lease as every managed append
+(`coord/.locks/ledger-writer.lock`, `UNIO_LEDGER_LOCK_WAIT`, all
+ownership, file-type and identity checks; the apply path embeds the
+exact `tools/ledger-writer.py` source the engine and the stock hook
+embed, via `tools/embed-ledger-recovery.py`) and holds it across
+revalidation, the atomic replacement and the durable audit.
+
+Under the lease it revalidates everything: the package's paths, file
+types, private modes and single links, the original stage receipt
+(schema, action, package identity, both digests, counts), the archived
+copies' digests and byte counts, and a freshly recomputed
+`recovery-plan` against the live ledger and the archived backup. A
+missing, stale, swapped, malformed, symlinked or hardlinked input
+refuses with a JSON reason and exit 2 without a write; a journal that
+changed since staging — including rows appended afterwards — can no
+longer confirm the plan and is never overwritten.
+
+The replacement itself is one fsynced temporary file in
+`coord/reports/` renamed atomically over the journal, after an identity
+and freshness recheck. A private durable intent record
+(`apply.json` in the package, mode 0600) is written and fsynced first;
+the success record replaces it only after the replacement is durable.
+The staged `receipt.json` and the archived copies are never modified.
+
+Interruptions are reported truthfully, never guessed. Repeating a
+fully audited apply reports `already_applied` and writes nothing. An
+outstanding intent with the journal still hashing to the original
+digest re-applies freshly; an intent with the journal already hashing
+to the backup digest reconciles the audit (`reconciled: true`) instead
+of rewriting; any other combination refuses with
+`unknown_after_interruption` for investigation. `applied` and
+`already_applied` exit 0; every refusal exits 2.
+
+Limitations: the operator trust model is unchanged — the digests come
+from a plan the operator independently confirmed, and backups cannot
+invent Unio verification; the post-apply history is only as good as
+the backup the operator confirmed. Unmanaged writers that append
+without the lease are still outside the guarantee, and the recovery
+plan compares at most 64 MiB per input.
+
 ## Writer lease for managed appends
 
 Every managed append to `coord/reports/ledger.jsonl` — the engine's
