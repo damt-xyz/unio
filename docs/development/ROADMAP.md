@@ -3,32 +3,40 @@
 ## Runtime reliability and the supervisor experiment
 
 [Unio 0.5.37](../RELEASE-0.5.37.md) is the latest published version. See the
-[changelog](../../CHANGELOG.md) for the full history. Recent releases shipped
-the following, and none of it is unfinished work:
+[changelog](../../CHANGELOG.md) for the full history. What ships today is
+live worker check-ins, guided setup, staged ledger recovery, Codex automatic
+effort and the limited Rust pilot.
 
 1. Live worker check-ins. `unio check-in WORKER` sends one live question to
    an active managed turn and shows the acknowledgement, the correlated reply
-   and other activity separately.
+   and other activity separately. Live check-ins only reach supported managed
+   workers, and accepting a question never confirms a reply.
 2. Guided setup. The first interactive managed lead start previews pace,
    tier, lead and budget changes with exact commands and applies nothing
    until you confirm.
 3. Staged recovery. Worker cleanup keeps its pinned file identity, audited
-   ledger staging preserves the original exit when an append fails and
-   optional review-context packets stay manual evidence.
+   ledger staging preserves the original process exit when ledger appending
+   fails and optional review-context packets stay manual evidence. Applying
+   recovery is separate and unfinished.
 4. Codex automatic effort. On an opt-in supported conversation, a verified
-   worker wait requests low effort and a completed worker run requests high
-   effort for a future turn, within the owner's ceiling.
+   worker wait requests Low during verified waiting and an exact worker
+   completion requests XHigh for a future turn, both subject to the owner's
+   ceiling.
 5. The limited Rust pilot. An optional worker supervisor records structured
    observations from bounded process scenarios while the normal worker
    runner stays the default.
 
-Still unfinished, and ordered after the runtime reliability work: managed
-dashboard ownership, then session-only mobile access, then native Windows
-and native macOS. Private candidate fixes have not shipped.
+Near-term priorities after the runtime reliability work are managed
+dashboard ownership first, then session-only mobile access, then native
+Windows and native macOS. Private candidate fixes have not shipped.
 
 Follow current work on the official
-[issue board](https://github.com/damt-xyz/unio/issues), especially #21, #22,
-#30, #31 and #19.
+[issue board](https://github.com/damt-xyz/unio/issues), especially
+[ledger recovery](https://github.com/damt-xyz/unio/issues/21),
+[worker steering](https://github.com/damt-xyz/unio/issues/22),
+[project tracking](https://github.com/damt-xyz/unio/issues/30),
+[guided setup](https://github.com/damt-xyz/unio/issues/31) and the
+[Rust supervisor](https://github.com/damt-xyz/unio/issues/19).
 
 ## 0.5.28 reliability checkpoint
 
