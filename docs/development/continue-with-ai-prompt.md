@@ -1,3 +1,11 @@
+# Unio 0.5.37 release checkpoint — 2026-12-13
+
+Public v0.5.37 is published at `1eabedf28228bcf1151e622f9dc1a0700d28f05a`. The full gate completed 140/140 commands after early publication on that exact release; see the [0.5.37 release evidence](../RELEASE-0.5.37.md). Nothing newer than that release is shipped, so every older section below is history only.
+
+The current lead is whoever is explicitly running the session; a one-off temporary takeover is never a standing default. Before continuing, check the actual installed and remote versions, the current branch and any unmerged work, the owner policy, and the active workers and issues first. This checkpoint is not proof of publication, installation or remaining allowance.
+
+Earlier checkpoint follows unchanged.
+
 # Unio 0.5.34 delivery checkpoint — 2026-11-23
 
 The release adds exact background startup and completion, durable stop clues, Git state and malformed-ledger location. Preserve original failures and the current owner routing policy, including the temporary Opus hold. The original protected lead session is still separate from the optional automatic effort work.
