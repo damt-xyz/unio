@@ -62,6 +62,103 @@ The current Source guard continues to refuse untrusted history. Applying a
 recovery to the live ledger requires a separate coordinated writer and audit
 protocol, including the Git hook that can append records.
 
+## Applying a staged recovery package
+
+`ledger recovery-apply` is that coordinated writer. It replaces this
+project's own `coord/reports/ledger.jsonl` — never any other data —
+with the byte-exact archived backup from one package that
+`recovery-stage` produced and confirmed:
+
+```sh
+unio ledger recovery-apply --package ID \
+  --expect-ledger-sha256 <original sha256> \
+  --expect-backup-sha256 <backup sha256> --json
+```
+
+Both digests are mandatory. `ID` is the exact staged `package_id` (32
+lowercase hex characters). The command requires the project STOP file
+(`coord/STOP`) to be set: applying is maintenance on a quiesced
+project, so no worker can append while the journal is being replaced.
+The STOP must be one regular file — a directory, symlink or any other
+non-regular STOP refuses with `unsafe_stop`, matching the launchers.
+Its identity is captured before the lease wait and rechecked after the
+lease is acquired, directly before the replacement and directly before
+any reconciliation: a STOP that changes or disappears during that
+window refuses with `stop_changed`, cleans the temporary replacement
+and preserves the ledger, and the result reports whether a durable
+intent record exists (`intent_recorded`). It then
+takes the same managed writer lease as every managed append
+(`coord/.locks/ledger-writer.lock`, `UNIO_LEDGER_LOCK_WAIT`, all
+ownership, file-type and identity checks; the apply path embeds the
+exact `tools/ledger-writer.py` source the engine and the stock hook
+embed, via `tools/embed-ledger-recovery.py`) and holds it across
+revalidation, the atomic replacement and the durable audit.
+
+Under the lease it revalidates everything: the package's paths, file
+types, private modes and single links, the original stage receipt
+(schema, action, package identity, both digests, counts), the archived
+copies' digests and byte counts, and a freshly recomputed
+`recovery-plan` against the live ledger and the archived backup. The
+bounded receipt and audit reads use the same nonblocking open and
+stable-identity checks as the archived-copy reads and also refuse a
+non-regular, symlinked, hardlinked or non-private (not 0600 with
+exactly one link) input. A
+missing, stale, swapped, malformed, symlinked or hardlinked input
+refuses with a JSON reason and exit 2 without a write — malformed
+deeply nested receipt or audit JSON refuses
+(`receipt_unreadable`, `audit_unreadable`) instead of crashing the
+parser — and a journal that
+changed since staging — including rows appended afterwards — can no
+longer confirm the plan and is never overwritten.
+
+The replacement itself is one fsynced temporary file in
+`coord/reports/` renamed atomically over the journal, after an identity
+and freshness recheck. A private durable intent record
+(`apply.json` in the package, mode 0600) is written and fsynced first;
+the success record replaces it only after the replacement is durable —
+the `coord/reports/` directory sync must succeed first. The staged
+`receipt.json` and the archived copies are never modified.
+
+Interruptions are reported truthfully, never guessed. Repeating a
+fully audited apply reports `already_applied` and writes nothing. An
+outstanding intent with the journal still hashing to the original
+digest re-applies freshly; an intent with the journal already hashing
+to the backup digest reconciles the audit (`reconciled: true`)
+instead of rewriting, and only after re-checking the STOP identity and
+re-syncing the `coord/reports/` directory; any other combination refuses
+with `unknown_after_interruption` for investigation. `applied` and
+`already_applied` exit 0; every refusal and every
+`applied_unverified` result exits 2.
+
+Unverified handling: a reports-directory sync that keeps failing, or a
+success record that cannot be written, returns `applied_unverified`
+(reason `replacement_fsync_failed` or `audit_write_failed`). The
+replacement content is in the journal, but the apply is not verified
+and the intent record is kept — the command refuses to claim verified
+success on a persistent fsync error. A repeat with the same package
+and digests reconciles only after the directory sync succeeds and the
+success record is written, so an unverified apply is never re-reported
+as `already_applied`; on the reconcile path a persistent audit error is
+also unverified, never a refusal that would claim nothing changed.
+`already_applied` itself is only reported after the package directory
+sync confirms the recorded success is durable: a package-directory
+sync that keeps failing keeps the repeat `applied_unverified` (reason
+`audit_dir_sync_failed`) without writing any bytes, and once the error
+clears a repeat reports `already_applied` with nothing overwritten. The
+STOP identity checks are not atomic with a manual resume: an operator
+who removes STOP between the last recheck and the replacement voids
+the quiesce. The apply therefore requires an operator maintenance
+window — STOP stays in place and the project stays quiesced for the
+whole command, including any repeat that reconciles an interrupted
+apply.
+
+Limitations: the operator trust model is unchanged — the digests come
+from a plan the operator independently confirmed, and backups cannot
+invent Unio verification; the post-apply history is only as good as
+the backup the operator confirmed. Unmanaged writers that append
+without the lease are still outside the guarantee, and the recovery
+plan compares at most 64 MiB per input.
+
 ## Writer lease for managed appends
 
 Every managed append to `coord/reports/ledger.jsonl` — the engine's
@@ -125,9 +222,9 @@ custom or third-party post-merge hooks (which `unio init` leaves
 untouched, with a note that their merges are not ledger-logged). Unio
 never modifies hooks it does not own.
 
-No recovery apply command exists yet. A later `ledger recovery-apply`
-still needs: taking this same writer lease (plus refusals under damaged
-history, STOP or unsafe paths, mirroring `recovery-stage`), replacing the
-journal byte-exactly from a staged, digest-confirmed package while
-holding the lease, and an audited record of the replacement that the
-recovery plan can re-verify afterwards.
+`ledger recovery-apply` is that audited writer: it takes this same
+writer lease (with refusals under damaged history, STOP or unsafe
+paths, mirroring `recovery-stage`), replaces the journal byte-exactly
+from a staged, digest-confirmed package while
+holding the lease, and an audited record of the replacement (`apply.json`
+in the package) that the recovery plan can re-verify afterwards.
