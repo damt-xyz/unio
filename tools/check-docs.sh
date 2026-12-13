@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # Original project: https://github.com/damt-xyz/unio
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 # See LICENSE and NOTICE for attribution and warranty terms.
 # See LICENSE and NOTICE; distributed without warranty.
 # check-docs.sh — catch Markdown that converts badly to Word/PDF.

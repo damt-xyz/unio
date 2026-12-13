@@ -2,7 +2,7 @@
 
 ## Do I have to pay for anything extra?
 
-No. Unio is free and open source under Apache-2.0. It works with the AI plans you already have, each signed in its
+No. Unio is free and open source under AGPL-3.0. It works with the AI plans you already have, each signed in its
 own way, so you need no separate API keys. The rehearsal (`unio selftest`) makes no AI calls at all. Real tasks use
 your plans' normal allowance; optional extras, such as a second AI reviewing the work, use a little more.
 

@@ -1,6 +1,6 @@
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # https://github.com/damt-xyz/unio
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE. No warranty.
 import concurrent.futures
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone

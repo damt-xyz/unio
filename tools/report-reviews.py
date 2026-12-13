@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Observational report-review links (docs/development/contracts/0530-REVIEW-REPORTS.md).
 
 Smallest V1: prepare an exact, bounded native material packet for a

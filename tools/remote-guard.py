@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Remote role and ref policy guard for Git push operations.
 
 Enforces OWNER-configured development, release and same-remote roles and ref policy

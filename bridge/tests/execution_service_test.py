@@ -1,6 +1,6 @@
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # https://github.com/damt-xyz/unio
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE. No warranty.
 """Disposable real Git/PlanStore/JobStore fixtures; native mock, zero providers."""
 import concurrent.futures
 from contextlib import contextmanager

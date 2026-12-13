@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Existing-session attach suite: executable fake daemon proxy, zero providers.
 
 Every check drives the production attach branch of tools/lead-session.py

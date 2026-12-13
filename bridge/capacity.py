@@ -1,6 +1,6 @@
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # https://github.com/damt-xyz/unio
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE. No warranty.
 """Manual capacity readings under one selected project's coord/capacity/.
 
 Source-only foundation: no provider, model, network or auth request, no

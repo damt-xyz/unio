@@ -3,17 +3,17 @@ Copyright 2026 damt.xyz and contributors
 Original project: https://github.com/damt-xyz/unio
 
 Unless otherwise indicated, original Unio code and documentation
-are licensed under the Apache License, Version 2.0
-(SPDX-License-Identifier: Apache-2.0).
+are licensed under the GNU Affero General Public License, Version 3.0
+(SPDX-License-Identifier: AGPL-3.0-only).
 
 This product includes software developed at damt.xyz (https://damt.xyz).
-See LICENSE or https://www.apache.org/licenses/LICENSE-2.0 for the full
+See LICENSE or https://www.gnu.org/licenses/agpl-3.0.html for the full
 license text.
 
 Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
 KIND, either express or implied. No warranty.
 
 Preserve copyright, attribution, and NOTICE notices when redistributing
-copies or modified versions as required by Apache License 2.0 Section 4.
+copies or modified versions as required by GNU AGPL-3.0.
 Trademarks (including the Unio name and logo) are not granted by this
-license (Apache License 2.0 Section 6).
+license; forks should use a distinct name and logo.

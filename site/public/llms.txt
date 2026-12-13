@@ -5,7 +5,7 @@
 - Site: https://unio.damt.xyz/
 - Source: https://github.com/damt-xyz/unio
 - Releases: https://github.com/damt-xyz/unio/releases
-- License: Apache-2.0. Free and open source.
+- License: AGPL-3.0. Free and open source.
 - Author: damt.xyz (https://damt.xyz)
 - Development: built by damt.xyz with extensive use of generative AI tools (code, tests, documentation,
   packaging, website, marketing materials, maintenance), steered by a real person who decides what is released.

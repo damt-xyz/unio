@@ -1,6 +1,6 @@
 // Unio — Copyright (C) 2026 damt.xyz and contributors.
 // https://github.com/damt-xyz/unio
-// SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE. No warranty.
+// SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE. No warranty.
 // Designated AI agents & limits in a real browser. Only a deterministic fake
 // CLI runs; it logs every argv so the test proves only fixed reads happen.
 const assert = require("node:assert/strict");

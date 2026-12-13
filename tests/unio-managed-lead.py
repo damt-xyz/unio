@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Managed lead-session core test suite: fake transport, no provider calls.
 
 Every check calls tools/managed-lead.py directly through importlib so old

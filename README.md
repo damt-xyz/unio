@@ -96,9 +96,9 @@ Throughout, a real person steers the work and decides what is released.
 
 ## License
 
-Unio is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`); see [NOTICE](NOTICE), run
+Unio is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`); see [NOTICE](NOTICE), run
 `unio license`, or read the [licensing guide](docs/LICENSING.md). Keep copyright and `NOTICE` attributions intact, and
 use a distinct name and logo for forks. Using Unio to build an independent project does not place that project under
 Unio's license. The software comes without warranty, and liability limits apply subject to applicable law.
 
-Copyright © 2026 [damt.xyz](https://damt.xyz) and contributors. The license covers the code; it doesn't cover the Unio and damt.xyz names and logos (Apache-2.0, section 6), so forks should use their own.
+Copyright © 2026 [damt.xyz](https://damt.xyz) and contributors. The license covers the code; it doesn't cover the Unio and damt.xyz names and logos, so forks should use their own.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
-# SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Shared-daemon attach connector for the native lead-session CLI.
 
 Experimental component of contract 0533-EXISTING-SESSION-ATTACH. Unlike
