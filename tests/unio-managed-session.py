@@ -637,6 +637,87 @@ def regressions():
             self.assertEqual(status('line\n' + marker + 'X typo\n' + marker + ' still on turn\n', marker),
                              marker + ' still on turn\n')
 
+        def test_unicode_extended_marker_token_is_never_a_reply(self):
+            status = m['checkin_status_text']
+            marker = 'ci-abc123def456'
+            # The exact marker extended by any Unicode letter, digit,
+            # underscore or its own hyphen is a longer token, never the
+            # marker itself; normal punctuation separators still are.
+            for extension in ('\u00e9', '\u0663', '_', '-extra'):
+                with self.subTest(extension=extension):
+                    self.assertIsNone(status('line\n' + marker + extension + ' still working\n', marker))
+            for separator in (':', ',', ' \u2014 '):
+                with self.subTest(separator=separator):
+                    reply = marker + separator + 'still on the assigned turn\n'
+                    self.assertEqual(status('line\n' + reply, marker), reply)
+
+        def test_status_must_share_the_markers_own_line(self):
+            status = m['checkin_status_text']
+            marker = 'ci-abc123def456'
+            # A marker alone followed by an unrelated line is not a reply:
+            # the substantive status must sit on the marker's own line.
+            self.assertIsNone(status('line\n' + marker + '\nunrelated chatter\n', marker))
+            # A split marker/status pair on a single line is a reply.
+            self.assertEqual(status('line\n' + marker + ' still\nworking\n', marker),
+                             marker + ' still\nworking\n')
+
+        def test_classification_runs_before_clipping(self):
+            # A genuine marker-led reply longer than the display bound is
+            # classified on the whole view before any clipping, so it is
+            # observed instead of cropped into an Unknown; the shown reply
+            # text stays bounded.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            result = self.busy_checkin(self.busy_rows(marker, 0, 40,
+                                                      marker + ' ' + 'a' * 550), marker)
+            self.assertEqual(result['state'], 'observed')
+            self.assertEqual(result['cursor'], 3)
+            self.assertTrue(result['text'].startswith(marker + ' a'))
+            self.assertLessEqual(len(result['text']), 512)
+
+        def test_mid_line_quote_at_the_clip_edge_stays_unknown(self):
+            # A marker quoted mid-line exactly 512 characters before the end
+            # is not a reply, and the cropped activity window never begins
+            # with the marker: clipping cannot manufacture a line start.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            quote = 'ordinary quote: ' + marker + ' ' + 'x' * (512 - len(marker) - 1)
+            self.assertEqual(len(quote), 512 + len('ordinary quote: '))
+            result = self.busy_checkin(self.busy_rows(marker, 0, 40, quote), marker)
+            self.assertEqual(result['state'], 'unknown')
+            self.assertFalse(result['activity']['text'].startswith(marker))
+            self.assertTrue(result['activity']['text'].startswith('\u2026'))
+
+        def test_crop_across_deltas_never_manufactures_a_line_start(self):
+            # The marker is quoted mid-line, but the tail crop lands exactly
+            # on it; neither classification nor the shown window may then
+            # read the marker as the start of a fresh output line.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            raw = (self.busy_rows(marker, 0, 40)
+                   + json.dumps({'cursor': 3, 'kind': 'agent_message',
+                                 'data': {'delta': 'x' * 497}}) + '\n'
+                   + json.dumps({'cursor': 4, 'kind': 'agent_message',
+                                 'data': {'delta': marker + ' ' + 'z' * (512 - len(marker) - 1)}}) + '\n')
+            result = self.busy_checkin(raw, marker, wait=0.5)
+            self.assertEqual(result['state'], 'unknown')
+            self.assertFalse(result['activity']['text'].startswith(marker))
+            # A later delta after the crop still cannot upgrade the quote.
+            output = self.root / 'coord/sessions/sess-test.output.jsonl'
+            raw += json.dumps({'cursor': 5, 'kind': 'agent_message',
+                               'data': {'delta': ' continues\n'}}) + '\n'
+            output.write_text(raw); output.chmod(0o600)
+            result = m['checkin_reply'](self.args('checkin'), self.root / 'coord/.locks/none.json',
+                                        'sess-test', 0, 'req', 0.5, marker, 'asking\n')
+            self.assertEqual(result['state'], 'unknown')
+            self.assertFalse(result['activity']['text'].startswith(marker))
+
+        def test_marker_alone_then_unrelated_line_is_not_a_reply(self):
+            # End to end: the marker alone on its line followed by an
+            # unrelated line stays unconfirmed activity, never a reply.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            result = self.busy_checkin(self.busy_rows(marker, 0, 40,
+                                                      marker + '\nunrelated chatter\n'), marker)
+            self.assertEqual(result['state'], 'unknown')
+            self.assertEqual(result['activity']['text'], marker + '\nunrelated chatter\n')
+
         def busy_rows(self, marker, count, size, reply=None):
             """Ack rows, then a busy run of command output, then the reply."""
             sent_sha = hashlib.sha256(b'asking\n').hexdigest()
