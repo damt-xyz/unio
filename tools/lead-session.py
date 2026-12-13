@@ -1857,6 +1857,8 @@ def _guided_setup(root, args, goal_text):
             print('  ' + line)
         choice = _guided_ask('  Reopen guided setup? [y/N] ')
         if choice not in ('y', 'yes'):
+            print('unio lead-session: guided setup skipped; the requested '
+                  'goal and settings are unchanged')
             return goal_text
     return _guided_run(ob, root, args, goal_text)
 
