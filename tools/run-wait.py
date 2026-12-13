@@ -1,5 +1,5 @@
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Background launch acknowledgement and bounded task waiter.
 
 Canonical copy, embedded byte-identically into the native save runtime by

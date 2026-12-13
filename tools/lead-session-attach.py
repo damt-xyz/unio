@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Shared-daemon attach connector for the native lead-session CLI.
 
 Experimental component of contract 0533-EXISTING-SESSION-ATTACH. Unlike
@@ -1579,6 +1579,54 @@ def _same_identity(path_a, path_b):
 WS_CWD_WALK_BOUND = 64
 
 
+def _classify_cwd_membership(root, cwd):
+    """Typed physical workspace-membership verdict for a daemon thread cwd.
+
+    Returns ``(membership, reason)`` where ``membership`` is one of
+    ``'member'``, ``'outside'``, or ``'unknown'``, and ``reason`` is
+    ``None`` for ``'member'`` or a bounded diagnostic/refusal string
+    otherwise. Every path-bearing reason puts the human-readable
+    classification FIRST and the (possibly very long) paths LAST: the
+    bounded record may cut a trailing path on a long base, never the
+    meaning of the refusal.
+    """
+    if not isinstance(cwd, str) or not cwd:
+        return 'unknown', 'thread cwd is absent or invalid'
+    if not os.path.isabs(cwd):
+        return 'unknown', 'thread cwd is not absolute'
+    root_real = os.path.realpath(str(root))
+    cur = os.path.realpath(cwd)
+    if not os.path.isdir(cur):
+        return ('unknown',
+                'thread cwd does not resolve to an existing directory '
+                '(unresolved or symlink-escaped): %s' % cwd)
+    boundary = None
+    for _ in range(WS_CWD_WALK_BOUND):
+        if _same_identity(cur, root_real):
+            if boundary is not None:
+                owner = os.path.dirname(boundary)
+                if not (_same_identity(owner, root_real)
+                        or _same_identity(owner,
+                                          os.path.join(root_real, 'wt'))):
+                    return ('outside',
+                            'thread cwd sits inside the unrelated Git '
+                            'repository; only direct-child main clones '
+                            'and wt/ worktrees of this workspace are '
+                            'controlled: thread cwd %s, repository '
+                            'boundary %s' % (cwd, boundary))
+            return 'member', None
+        if boundary is None and os.path.exists(os.path.join(cur, '.git')):
+            boundary = cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ('outside',
+                    'thread cwd is not physically inside this workspace: '
+                    '%s (workspace %s)' % (cwd, root_real))
+        cur = parent
+    return ('unknown',
+            'thread cwd membership is unresolved (path depth bound exceeded)')
+
+
 def _cwd_membership(root, cwd):
     """Physical workspace-membership verdict for a daemon thread cwd.
 
@@ -1593,36 +1641,8 @@ def _cwd_membership(root, cwd):
     nested unrelated Git repository are rejected before any AUTO write.
     Any other layout returns a bounded refusal reason instead.
     """
-    if not isinstance(cwd, str) or not cwd:
-        return 'thread cwd is absent or invalid'
-    if not os.path.isabs(cwd):
-        return 'thread cwd is not absolute'
-    root_real = os.path.realpath(str(root))
-    cur = os.path.realpath(cwd)
-    if not os.path.isdir(cur):
-        return ('thread cwd %s does not resolve to an existing directory '
-                '(unresolved or symlink-escaped)' % cwd)
-    boundary = None
-    for _ in range(WS_CWD_WALK_BOUND):
-        if _same_identity(cur, root_real):
-            if boundary is not None:
-                owner = os.path.dirname(boundary)
-                if not (_same_identity(owner, root_real)
-                        or _same_identity(owner,
-                                          os.path.join(root_real, 'wt'))):
-                    return ('thread cwd %s sits inside the unrelated Git '
-                            'repository %s; only direct-child main clones '
-                            'and wt/ worktrees of this workspace are '
-                            'controlled' % (cwd, boundary))
-            return None
-        if boundary is None and os.path.exists(os.path.join(cur, '.git')):
-            boundary = cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return ('thread cwd %s is not physically inside this '
-                    'workspace %s' % (cwd, root_real))
-        cur = parent
-    return 'thread cwd membership is unresolved (path depth bound exceeded)'
+    _, reason = _classify_cwd_membership(root, cwd)
+    return reason
 
 
 def _apply_effort(root, conn, record, thread_id, effort, source, reason,
@@ -1806,6 +1826,9 @@ def cmd_inspect(root, args):
             'status': None,
             'native_requested_effort': None,
             'native_model': None,
+            'native_cwd': None,
+            'workspace_membership': 'unknown',
+            'workspace_note': None,
             'control_capability': _record_capability(record),
             'attach_record': 'active' if record is not None else 'none',
             'loaded_count': len(loaded),
@@ -1820,23 +1843,40 @@ def cmd_inspect(root, args):
         }
         if is_loaded:
             reading = conn.read_loaded_thread(thread_id)
+            native_cwd = reading.get('cwd')
+            membership, workspace_note = _classify_cwd_membership(
+                root, native_cwd)
             payload['status'] = reading['status_type']
             payload['native_requested_effort'] = reading['reasoning_effort']
             payload['native_model'] = reading['model']
+            payload['native_cwd'] = native_cwd
+            payload['workspace_membership'] = membership
+            payload['workspace_note'] = workspace_note
             human = ('attach inspect: thread loaded (status %s, native '
-                     'requested effort %s); control %s%s'
+                     'requested effort %s); cwd %s (workspace %s; observed '
+                     'membership alone grants no control admission); '
+                     'control %s%s'
                      % (reading['status_type'],
                         reading['reasoning_effort'] or 'Unknown',
+                        native_cwd if native_cwd is not None else 'Unknown',
+                        membership,
                         payload['control_capability'],
                         '; STOP active: control blocked'
                         if stop_active else ''))
+            if workspace_note is not None:
+                human += '; ' + workspace_note
         else:
+            payload['workspace_note'] = (
+                'thread is not loaded in the shared daemon; cwd was not '
+                'read without resuming history')
             payload['note'] = ('the exact requested thread is not loaded in '
                                'the shared daemon; this command never '
                                'resumes history, starts or creates a '
                                'thread')
             human = ('attach inspect: thread NOT loaded; no resume, no '
-                     'start, no fork; control %s%s'
+                     'start, no fork; cwd Unknown (workspace unknown; '
+                     'observed membership alone grants no control '
+                     'admission); control %s%s'
                      % (payload['control_capability'],
                         '; STOP active: control blocked' if stop_active
                         else ''))

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Regression tests for lead-session effort-first display.
 
 Contract: docs/development/contracts/0531-EFFORT-PRESENTATION-V8.md, with the

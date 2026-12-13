@@ -1156,6 +1156,29 @@
       ]
     },
     {
+      "id": "embed-publication-preview-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-publication-preview.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "test-unio-publication-preview",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-publication-preview.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
       "id": "test-unio-project-root",
       "argv": [
         "python3",
@@ -1547,6 +1570,17 @@
         "python3",
         "-B",
         "tests/unio-lead-session-auto-native-events.py"
+      ],
+      "lanes": [
+        "managed-lead"
+      ]
+    },
+    {
+      "id": "test-unio-managed-onboarding",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-managed-onboarding.py"
       ],
       "lanes": [
         "managed-lead"

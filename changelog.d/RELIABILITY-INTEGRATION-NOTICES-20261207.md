@@ -1,0 +1,1 @@
+- First-party worker files introduced by preserved feature branches (three modules, three embed tools, three regression suites) now carry the published Apache-2.0 damt.xyz contributor header; the installer's three embedded blocks were regenerated from the updated canonical sources.

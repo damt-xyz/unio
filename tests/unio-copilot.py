@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Offline fake-CLI checks; no real Copilot CLI, authentication, config or model."""
 import hashlib
 import importlib.util
@@ -201,7 +201,12 @@ class CopilotTests(unittest.TestCase):
                         COPILOT_OFFLINE="true", COPILOT_ALLOW_ALL="true", COPILOT_AGENT_MODEL="local",
                         COPILOT_PROVIDER_BASE_URL="http://127.0.0.1:11434", COPILOT_INVENTED="x",
                         GIT_DIR=str(self.root / "elsewhere"))
-        self.env.pop("TASKFILE", None)
+        # Local offline fixture only: never inherit the outer worker's live
+        # task input or its separate status destinations; cases that need a
+        # report channel pass their own synthetic one via invoke().
+        for key in ("TASKFILE", "UNIO_TASK_REPORT", "UNIO_DELIVERY_DIR",
+                    "UNIO_DELIVERY_BINDING", "UNIO_ADAPTER_OUTCOME"):
+            self.env.pop(key, None)
 
     def invoke(self, *args, **env):
         return subprocess.run([sys.executable, "-B", str(SCRIPT), "--prompt-file", str(self.prompt),

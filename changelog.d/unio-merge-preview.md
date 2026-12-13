@@ -1,0 +1,1 @@
+- `unio diff <worker> --merge-preview` reports conflicts between the current base and worker commits without editing the project's Git objects, index, worktree or refs. The result names the exact commits it checked.

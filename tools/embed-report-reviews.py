@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 """Keep the standalone installer's report-review module byte-identical.
 
@@ -19,8 +19,8 @@ end = '# END QUALITY REPORT REVIEWS\n'
 helpers = ("for _helper in ('fail','ident','safe','storage_directory','stamp',"
            "'locations','snapshot','revision','load','task_mode','report_evidence',"
            "'outcome_directory','delivery_directory','delivery_check',"
-           "'material_bytes_v2','changed','review_json','findings_block_schema',"
-           "'regular','delivery_ns'):\n"
+           "'material_bytes_v2','material_bytes_v3','changed','review_json',"
+           "'findings_block_schema','regular','delivery_ns'):\n"
            "    report_reviews_ns[_helper] = globals()[_helper]\n")
 source = (ROOT / 'tools/report-reviews.py').read_text()
 block = (begin + 'report_reviews_ns = {"__name__": "unio_report_reviews"}\n'

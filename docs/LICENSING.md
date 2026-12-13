@@ -1,74 +1,30 @@
 # Unio licensing
 
-Copyright (C) 2026 Daniel Mitev. Public attribution: **Daniel Mevit
-(@danielmevit)**. Original project:
-[danielmevit/unio](https://github.com/danielmevit/unio).
+Copyright 2026 damt.xyz and contributors. Original project:
+[damt-xyz/unio](https://github.com/damt-xyz/unio).
 
-This repository uses **AGPL-3.0-only**, with the attribution and origin
-terms permitted by sections 7(b) and 7(c). Read [LICENSE](../LICENSE) for
-the full license and [NOTICE](../NOTICE) for those terms. New installs
-from this source include both files under the configuration directory's
-`legal/` folder; `unio license` displays them without a provider call.
+This repository uses the **GNU Affero General Public License, Version 3.0** (`AGPL-3.0-only`).
+Read [LICENSE](../LICENSE) for the full license and [NOTICE](../NOTICE) for
+attribution notices. New installs from this source include both files under
+the configuration directory's `legal/` folder; `unio license` displays them
+without a provider call.
 
-## Reuse and credit
+## Reuse, contributions, and credit
 
-AGPL permits use, modification, redistribution and selling copies.
-Redistributors must preserve required copyright, license and warranty
-notices. Covered distributed derivatives must remain under AGPL and
-provide corresponding source as required. Modified versions supporting
-remote network interaction must offer their corresponding source to
-those users. Modified distributions must identify changes and their date.
-See [AGPL sections 4–6 and 13](https://opensource.org/license/agpl-3-0).
+GNU AGPL-3.0 permits free use, modification, redistribution, and commercial use
+under copyleft terms: modified versions distributed or offered over a network
+must remain available under GNU AGPL-3.0 with copyright, license, disclaimer,
+and `NOTICE` attributions preserved (see [GNU AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html)).
 
-Changing some copied code does not automatically remove these obligations.
-A fork may use its own name and credit its own changes while retaining the
-required original notices. Our section 7 terms require preservation of
-the **Unio** name, Daniel Mitev / Daniel Mevit (@danielmevit) credit
-and original-project URL in the reused material or appropriate legal
-notices. They prohibit misrepresenting its origin and require modified
-versions to be marked as different from the original. See
-[AGPL section 7](https://opensource.org/license/agpl-3-0).
+External pull requests require signing the [damt.xyz Contributor License Agreement (CLA.md)](https://github.com/damt-xyz/.github/blob/main/CLA.md).
 
-This concerns copies and variants of Unio itself. It does not
-require a marketing badge on every project made with the tool.
+The **Unio** name, logo, and **damt.xyz** trademarks are not granted by the
+code license. Forks should use a distinct name and logo.
 
-The standard AGPL license text belongs to the Free Software Foundation.
-Using that same license for unrelated code does not require Unio
-credit; our attribution concerns reused Unio material.
+Using Unio to build an independent project does not place that project under
+Unio's license.
 
-Merely using Unio to develop an independent commercial project does
-not license that project under AGPL. Copying covered code or templates into
-it can create obligations; whether an integration forms a covered combined
-work depends on how it is combined. See
-[AGPL sections 2 and 5](https://opensource.org/license/agpl-3-0).
+## No warranty
 
-## Paid agreements for proprietary use
-
-Companies seeking permissions beyond AGPL, such as including covered code
-in a closed distributed product, can contact **Daniel Mitev**, publicly
-**Daniel Mevit (@danielmevit)**, through his
-[GitHub profile](https://github.com/danielmevit).
-
-Any alternative license requires a separate agreement covering the code,
-permissions, price and other terms. This page grants no proprietary-use
-exception and requires no payment from users who comply with AGPL.
-The intended paid agreement also retains Unio attribution while
-granting specifically agreed proprietary permissions.
-The copyright holder can offer separate permissions for code they have
-the rights to license; third-party contributions may require permission
-from their owners. See [GNU's explanation of selling license
-exceptions](https://www.gnu.org/philosophy/selling-exceptions.html).
-
-## Limits of protection
-
-Compliant recipients retain granted AGPL rights. Reverting the licensing
-commit does not revoke those rights; see [AGPL section
-2](https://opensource.org/license/agpl-3-0).
-
-Warranty exclusions and liability limits apply subject to applicable law;
-they do not guarantee immunity. See [AGPL sections
-15–17](https://opensource.org/license/agpl-3-0).
-
-Copyright protects expression, not the underlying ideas or methods, so a
-license cannot prevent an independent implementation of the idea.
-See [WIPO's copyright guidance](https://www.wipo.int/en/web/copyright/protection).
+Unio is provided on an **"AS IS" BASIS**, without warranties or conditions of
+any kind, subject to applicable law (see GNU AGPL-3.0 Sections 15 and 16).

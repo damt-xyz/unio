@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Test suite for remote role and ref policy guard."""
 import json
 import os
@@ -98,8 +98,14 @@ def main():
         bare_same = remotes_dir / "same repo.git"
         bare_unpinned = remotes_dir / "unpinned remote.git"
 
+        # Explicit initial branch, under the same sanitized env as every other
+        # fixture git call: the chained-hook clone later checks out whatever
+        # HEAD these bare remotes carry, so an ambient init.defaultBranch (or
+        # a worker that disables Git's global config, where the built-in
+        # default is not main) must never decide the fixture's branches.
         for b in (bare_dev, bare_pub, bare_same, bare_unpinned):
-            subprocess.run(["git", "init", "--bare", "-q", str(b)], check=True)
+            subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(b)],
+                           env=env, check=True)
 
         git("remote", "add", "origin", str(bare_dev))
         git("remote", "add", "public", str(bare_pub))

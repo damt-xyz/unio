@@ -1,0 +1,1 @@
+- Antigravity run reports identify a provider quota stop when the CLI's structured diagnostic agrees with the same attempt's terminal result. The original process exit still appears in the receipt.

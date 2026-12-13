@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# Public attribution: Daniel Mevit (@danielmevit)
-# Original project: https://github.com/danielmevit/unio
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# Original project: https://github.com/damt-xyz/unio
 # SPDX-License-Identifier: AGPL-3.0-only
-# Additional attribution/origin terms: NOTICE (AGPLv3 sections 7(b), 7(c)).
+# See LICENSE and NOTICE for attribution and warranty terms.
 # See LICENSE and NOTICE; distributed without warranty.
 """Offline tests for tools/perplexity-worker.py against a fake perplexity_web_mcp.
 
@@ -218,7 +217,14 @@ class PerplexityWorker(unittest.TestCase):
     def run_worker(self, *args, mode='ok', python=None, token=SECRET, env=None, timeout=60):
         log = self.base / 'events.jsonl'
         log.unlink(missing_ok=True)
-        full = {k: v for k, v in os.environ.items() if k != 'TASKFILE'}
+        # Local offline fixture only: never inherit the active outer worker's
+        # live task inputs or its separate status destinations (an occupied
+        # report channel makes the adapter's exclusive receipt publication
+        # fail closed). Cases that need a channel pass their own synthetic
+        # destination via env.
+        dropped = {'TASKFILE', 'UNIO_TASK_REPORT', 'UNIO_DELIVERY_DIR',
+                   'UNIO_DELIVERY_BINDING', 'UNIO_ADAPTER_OUTCOME'}
+        full = {k: v for k, v in os.environ.items() if k not in dropped}
         full.update(FAKE_PPLX_LOG=str(log), FAKE_PPLX_MODE=mode, FAKE_PPLX_TOKEN=token, **(env or {}))
         result = subprocess.run([str(python or self.python), '-B', str(WORKER), *args], env=full,
                                 capture_output=True, text=True, timeout=timeout)

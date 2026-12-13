@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Embed canonical role startup cards and the lead review policy byte-identically.
 
 The canonical copies live at docs/ai/WORKER-STARTUP-CARD.md,

@@ -4,6 +4,21 @@ Release notes for Unio. Between releases, each task writes a short
 fragment in `changelog.d/`; the fragments are rolled into this file when a
 version is released.
 
+## 0.5.37 — live worker check-ins and guided setup
+
+- Use `unio check-in WORKER` to see recent activity and send a status question to a supported managed worker. The command shows live delivery acknowledgement, a correlated reply, and other activity separately.
+- An interactive managed lead start offers guided setup with a preview and confirmation. A confirmed goal edit applies to that session, and noninteractive starts keep their existing behavior.
+- Preserve worker cleanup identity and the original exit when a ledger append fails. Add audited ledger staging, optional review context, exact external-work evidence, and a read-only publication preview.
+- Keep offline checks isolated from live task reports and preserve the reason when AUTO refuses to change effort outside its workspace. The Rust worker supervisor is available as an opt-in pilot.
+
+See the [0.5.37 operator guide](docs/RELEASE-0.5.37.md).
+
+## 0.5.36 — focused save inspection — 2026-12-05
+
+- Save inspection removes a duplicate metadata pass while retaining full validation of the selected save.
+- The save lookup tests run from a source archive without private Git history.
+- This release includes the Apache-2.0 licensing and attribution already on the main branch.
+
 ## 0.5.35 — automatic lead effort and managed recovery — 2026-11-30
 
 - Opt in to automatic Low and XHigh on a supported, already open Codex conversation. A verified worker wait selects Low. An exact worker completion selects XHigh for a future turn, within the owner’s ceiling.

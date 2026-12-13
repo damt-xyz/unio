@@ -1,0 +1,1 @@
+- The Antigravity regression test now verifies each attempt against the receipt returned by that attempt.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
+# Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: AGPL-3.0-only
 """Installed, offline static audit fixtures: configured commands never run."""
 import hashlib

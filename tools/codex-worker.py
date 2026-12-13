@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
-"""Owned native Codex app-server Source and bounded local effort client."""
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
+"""Owned native managed app-server Source (Codex and opt-in Vibe) and control client."""
 import argparse
 import fcntl
 import hashlib
@@ -18,11 +18,38 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 import uuid
 
 LEVELS = ('low', 'medium', 'high', 'xhigh')
+VIBE_LEVELS = ('off', 'low', 'medium', 'high', 'xhigh', 'max')
+BACKENDS = ('codex', 'vibe')
+ROUTE_FOR_BACKEND = {'codex': 'codex-app-server', 'vibe': 'vibe-app-server'}
+ROUTE_LEVELS = {'codex-app-server': LEVELS, 'vibe-app-server': VIBE_LEVELS}
+ROUTE_CAPABILITIES = {
+    'codex-app-server': ('status', 'output', 'steer_now', 'worker_effort'),
+    'vibe-app-server': ('status', 'output', 'steer_now'),
+}
+VIBE_MISTRAL_HOSTS = frozenset({'api.mistral.ai', 'api.eu.mistral.ai', 'api.us.mistral.ai'})
+VIBE_CREDENTIAL_KINDS = frozenset({'process_env', 'vibe_home_env_file', 'os_keyring', 'cli_oidc'})
+VIBE_CREDENTIAL_STATES = frozenset({'in_use', 'available', 'unavailable'})
+VIBE_REJECT_CODES = frozenset({
+    'invalid_request', 'invalid_params', 'not_initialized', 'not_found',
+    'conflict', 'stale_turn', 'not_steerable', 'unauthorized', 'forbidden',
+    'method_not_found', 'not_implemented',
+})
+VIBE_TURN_STATUSES = frozenset({'in_progress', 'completed', 'failed', 'interrupted'})
+VIBE_STOP_REASONS = frozenset({'limit', 'length'})
+VIBE_MAX_ENTRIES = 512
 BOUND = 16384
 MAX_STEER_TEXT = 8192
+CHECKIN_TEXT = ('Operator live check-in: reply with one short line describing what you '
+                'are doing right now, beginning with the token {marker} so the reply can '
+                'be matched to this check-in. Do not start new work, do not change your '
+                'plan, and do not treat this as a new task.\n')
+CHECKIN_WAIT_MAX = 300
+CHECKIN_TAIL_MAX = 100
+CHECKIN_ACTIVITY_BOUND = 512
 WIRE_BOUND = 65536
 ARCHIVE_BOUND = 16 * 1024 * 1024
 RECORD_BOUND = 65536
@@ -169,13 +196,96 @@ def endpoint(root, worker):
     return safe_path(Path(root) / 'coord/.locks' / ('codex-worker-' + worker + '.json'))
 
 
+def validate_vibe_provider_auth(result):
+    """Require a typed first-party Mistral provider with active CLI OIDC."""
+    if not isinstance(result, dict):
+        raise Refusal('invalid providerAuth/read response')
+    auth = result.get('auth')
+    if not isinstance(auth, dict):
+        raise Refusal('missing Vibe provider auth snapshot')
+    if (auth.get('providerName') != 'mistral'
+            or auth.get('authKind') != 'api_key'
+            or auth.get('apiKeyEnvVar') != 'MISTRAL_API_KEY'):
+        raise Refusal('Vibe first-party Mistral subscription source required')
+    api_base = auth.get('apiBase')
+    if not isinstance(api_base, str) or not api_base:
+        raise Refusal('Vibe first-party Mistral API base required')
+    try:
+        parsed = urlsplit(api_base)
+        port = parsed.port
+    except ValueError:
+        raise Refusal('invalid Vibe API base')
+    host = (parsed.hostname or '').rstrip('.').lower()
+    if (parsed.scheme != 'https' or parsed.username is not None or parsed.password is not None
+            or port is not None or parsed.query or parsed.fragment
+            or host not in VIBE_MISTRAL_HOSTS):
+        raise Refusal('Vibe first-party Mistral API host required')
+    sources = auth.get('sources')
+    if not isinstance(sources, list) or not sources:
+        raise Refusal('Vibe CLI OIDC credential required')
+    in_use = []
+    for source in sources:
+        if (not isinstance(source, dict)
+                or source.get('kind') not in VIBE_CREDENTIAL_KINDS
+                or source.get('state') not in VIBE_CREDENTIAL_STATES):
+            raise Refusal('invalid Vibe credential source snapshot')
+        if source['state'] == 'unavailable':
+            raise Refusal('Vibe credential source unavailable')
+        if source['state'] == 'in_use':
+            in_use.append(source['kind'])
+    if in_use != ['cli_oidc']:
+        raise Refusal('Vibe active CLI OIDC subscription required')
+
+
+class TextCursor:
+    """Bounded cursor tracking character length and incremental UTF-8 SHA-256."""
+
+    def __init__(self, initial=''):
+        self.length = 0
+        self._hash = self._sha256()
+        if initial:
+            self.append(initial)
+
+    @staticmethod
+    def _sha256(value=''):
+        return hashlib.sha256(value.encode('utf-8'))
+
+    def hexdigest(self):
+        return self._hash.hexdigest()
+
+    def append(self, value):
+        if value:
+            self._hash.update(value.encode('utf-8'))
+            self.length += len(value)
+        return value
+
+    def replace(self, value):
+        if self.length == 0:
+            return self.append(value)
+        if len(value) >= self.length:
+            prefix = value[:self.length]
+            if self._sha256(prefix).digest() == self._hash.digest():
+                suffix = value[self.length:]
+                return self.append(suffix)
+        self.length = len(value)
+        self._hash = self._sha256(value)
+        return ''
+
+
 class Server:
     def __init__(self, args):
         self.args = args
+        self.backend = getattr(args, 'backend', 'codex')
+        if self.backend not in ROUTE_FOR_BACKEND:
+            raise Refusal('unsupported backend')
+        self.route = ROUTE_FOR_BACKEND[self.backend]
+        self.capabilities = list(ROUTE_CAPABILITIES[self.route])
+        self.binary = getattr(args, 'binary', None) or ('vibe-app-server' if self.backend == 'vibe' else 'codex')
         self.child = None
         self.listener = None
         self.directory = None
         self.manifest = None
+        self.manifest_fd = None
         self.manifest_inode = None
         self.buffer = b''
         self.counter = 0
@@ -195,6 +305,8 @@ class Server:
         self.steer_history = {}
         self.output_bytes = 0
         self.archive_limited = False
+        self.vibe_entries = {}
+        self.vibe_completed_turns = {}
 
     def stop(self, number, frame):
         # Native supervision and timeout can both forward cancellation. A
@@ -219,7 +331,8 @@ class Server:
             'session_id': self.session_id,
             'worker': self.doc['worker'],
             'task': self.doc['task'],
-            'route': 'codex-app-server',
+            'route': self.route,
+            'capabilities': list(self.capabilities),
             'model': self.args.model,
             'requested': self.requested,
             'configured': self.configured,
@@ -273,11 +386,165 @@ class Server:
         except OSError:
             self.archive_limited = True
 
+    def _emit_delta(self, kind, delta):
+        if isinstance(delta, str) and delta:
+            print(delta, end='', flush=True)
+            self.record_output(kind, {'delta': delta})
+
+    def _vibe_turn_completion(self, turn):
+        status = turn.get('status')
+        stop_reason = turn.get('stopReason')
+        clean_completed = (
+            status == 'completed'
+            and stop_reason is None
+            and turn.get('rejectReason') is None
+            and turn.get('skipReason') is None
+            and turn.get('error') is None
+        )
+        if clean_completed:
+            code = 0
+        elif status == 'interrupted':
+            code = 130
+        else:
+            code = 1
+        data = {'event': 'turn_completed', 'status': status if isinstance(status, str) else 'unknown'}
+        if stop_reason in VIBE_STOP_REASONS:
+            data['stop_reason'] = stop_reason
+        return code, data
+
+    def _vibe_event(self, method, p):
+        if not method or self.thread is None or p.get('sessionId') != self.thread:
+            return
+
+        def parse_index(raw):
+            if raw and len(raw) <= 6 and raw.isascii() and raw.isdigit():
+                return int(raw)
+            return None
+
+        def track_entry(entry_id, record):
+            if entry_id not in self.vibe_entries and len(self.vibe_entries) >= VIBE_MAX_ENTRIES:
+                self.vibe_entries.pop(next(iter(self.vibe_entries)))
+            self.vibe_entries[entry_id] = record
+
+        if method == 'session/snapshot':
+            state = p.get('state')
+            session = state.get('session') if isinstance(state, dict) else None
+            if isinstance(session, dict) and session.get('id') == self.thread:
+                effort = session.get('reasoningEffort')
+                if effort in VIBE_LEVELS and effort != self.configured:
+                    self.configured = effort
+                    self.write_meta()
+        elif method == 'session/updated':
+            patch = p.get('patch')
+            if isinstance(patch, list):
+                for op in patch:
+                    if (isinstance(op, dict) and op.get('op') in ('add', 'replace')
+                            and op.get('path') == '/reasoningEffort'
+                            and op.get('value') in VIBE_LEVELS):
+                        self.configured = op['value']
+                        self.write_meta()
+        elif method == 'history/entryAdded':
+            entry = p.get('entry')
+            if not isinstance(entry, dict):
+                return
+            entry_id = entry.get('id')
+            if not isinstance(entry_id, str) or not entry_id:
+                return
+            if entry.get('type') == 'message' and entry.get('role') == 'assistant':
+                texts = {}
+                content = entry.get('content')
+                if isinstance(content, list):
+                    for idx, block in enumerate(content):
+                        if (isinstance(block, dict) and block.get('type') == 'text'
+                                and isinstance(block.get('text'), str)):
+                            if len(texts) >= 128:
+                                break
+                            texts[idx] = TextCursor(block['text'])
+                            self._emit_delta('agent_message', block['text'])
+                if entry.get('generationStatus') != 'completed':
+                    track_entry(entry_id, {'kind': 'agent_message', 'texts': texts})
+            elif entry.get('type') == 'effect':
+                state = entry.get('state')
+                output = state.get('outputText') if isinstance(state, dict) and isinstance(state.get('outputText'), str) else ''
+                if output:
+                    self._emit_delta('command_output', output)
+                if entry.get('generationStatus') != 'completed':
+                    track_entry(entry_id, {'kind': 'command_output', 'output': TextCursor(output)})
+        elif method == 'history/entryUpdated':
+            entry_id = p.get('entryId')
+            patch = p.get('patch')
+            tracked = self.vibe_entries.get(entry_id) if isinstance(entry_id, str) else None
+            if tracked is None or not isinstance(patch, list):
+                return
+            for op in patch:
+                if not isinstance(op, dict):
+                    continue
+                kind_op, path, value = op.get('op'), op.get('path'), op.get('value')
+                if not isinstance(path, str):
+                    continue
+                if tracked['kind'] == 'agent_message':
+                    if path.startswith('/content/') and path.endswith('/text'):
+                        idx = parse_index(path[len('/content/'):-len('/text')])
+                        if idx is not None and isinstance(value, str) and kind_op in ('append', 'add', 'replace'):
+                            cursor = tracked['texts'].get(idx)
+                            if cursor is None:
+                                if len(tracked['texts']) >= 128:
+                                    continue
+                                cursor = TextCursor()
+                                tracked['texts'][idx] = cursor
+                            delta = cursor.append(value) if kind_op == 'append' else cursor.replace(value)
+                            self._emit_delta('agent_message', delta)
+                    elif path.startswith('/content/') and path.count('/') == 2 and kind_op in ('add', 'replace'):
+                        idx_raw = path[len('/content/'):]
+                        if isinstance(value, dict) and value.get('type') == 'text' and isinstance(value.get('text'), str):
+                            idx = (max(tracked['texts'], default=-1) + 1) if idx_raw == '-' else parse_index(idx_raw)
+                            if idx is not None and (idx in tracked['texts'] or len(tracked['texts']) < 128):
+                                text = value['text']
+                                tracked['texts'][idx] = TextCursor(text)
+                                self._emit_delta('agent_message', text)
+                elif tracked['kind'] == 'command_output':
+                    if path == '/state/outputText' and isinstance(value, str):
+                        if kind_op == 'append':
+                            self._emit_delta('command_output', tracked['output'].append(value))
+                        elif kind_op in ('add', 'replace'):
+                            self._emit_delta('command_output', tracked['output'].replace(value))
+                    elif path == '/state' and kind_op in ('add', 'replace') and isinstance(value, dict):
+                        text = value.get('outputText')
+                        if isinstance(text, str):
+                            self._emit_delta('command_output', tracked['output'].replace(text))
+                if path == '/generationStatus' and kind_op in ('add', 'replace') and value == 'completed':
+                    self.vibe_entries.pop(entry_id, None)
+                    break
+        elif method == 'turn/completed':
+            turn = p.get('turn')
+            if not isinstance(turn, dict):
+                return
+            if turn.get('sessionId') not in (None, self.thread):
+                return
+            if turn.get('status') == 'in_progress':
+                return
+            turn_id = turn.get('id')
+            code, data = self._vibe_turn_completion(turn)
+            if self.turn is None:
+                if isinstance(turn_id, str) and turn_id and len(self.vibe_completed_turns) < 16:
+                    self.vibe_completed_turns[turn_id] = (code, data)
+            elif turn_id == self.turn:
+                self.done = code
+                self.record_output('lifecycle', data)
+
     def event(self, msg):
         method, p = msg.get('method'), msg.get('params', {})
         if 'id' in msg and method:
             # Noninteractive Source never auto-approves requests from provider.
-            self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Noninteractive Source request unsupported'}})
+            if self.backend == 'vibe':
+                self.send({'jsonrpc': '2.0', 'id': msg['id'],
+                           'error': {'code': 'method_not_found', 'message': 'Noninteractive Source request unsupported'}})
+            else:
+                self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Noninteractive Source request unsupported'}})
+            return
+        if self.backend == 'vibe':
+            self._vibe_event(method, p)
+            return
         if p.get('threadId') != self.thread:
             return
         if method == 'thread/settings/updated':
@@ -328,20 +595,53 @@ class Server:
 
     def rpc(self, method, params):
         self.counter += 1
-        request_id = self.counter
-        self.send({'id': request_id, 'method': method, 'params': params})
+        if self.backend == 'vibe':
+            request_id = f'unio-{self.counter}'
+            self.send({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
+        else:
+            request_id = self.counter
+            self.send({'id': request_id, 'method': method, 'params': params})
         deadline = time.monotonic() + 8
         while True:
             msg = self.message(deadline)
-            if msg.get('id') == request_id and 'method' not in msg:
+            if type(msg.get('id')) is type(request_id) and msg.get('id') == request_id and 'method' not in msg:
+                if self.backend == 'vibe':
+                    if msg.get('jsonrpc') != '2.0' or ('error' in msg and 'result' in msg):
+                        raise Refusal('invalid provider response envelope')
+                    if 'error' in msg:
+                        err = msg['error']
+                        if isinstance(err, dict) and err.get('code') in VIBE_REJECT_CODES:
+                            raise RPCRejected('provider rejected RPC')
+                        raise Refusal('provider RPC error')
+                    result = msg.get('result')
+                    if not isinstance(result, dict):
+                        raise Refusal('invalid provider response result')
+                    return result
                 if 'error' in msg:
                     raise RPCRejected('provider rejected RPC')
                 return msg.get('result', {})
             self.event(msg)
 
+    def _steer_turn(self, text):
+        if self.backend == 'vibe':
+            ack = self.rpc('turn/steer', {
+                'sessionId': self.thread, 'expectedTurnId': self.turn,
+                'message': [{'type': 'text', 'text': text}]
+            })
+            if (not isinstance(ack, dict) or ack.get('accepted') is not True
+                    or ('lastEventId' in ack and (type(ack['lastEventId']) is not int or ack['lastEventId'] < 0))):
+                raise Refusal('unverified steering acknowledgement')
+            return
+        ack = self.rpc('turn/steer', {
+            'threadId': self.thread, 'expectedTurnId': self.turn,
+            'input': [{'type': 'text', 'text': text}]
+        })
+        if not isinstance(ack, dict) or ack.get('turnId') != self.turn:
+            raise Refusal('unverified steering acknowledgement')
+
     def view(self, state='observed'):
         return {'worker': self.doc['worker'], 'task': self.doc['task'],
-                'route': 'codex-app-server', 'model': self.args.model,
+                'route': self.route, 'model': self.args.model,
                 'requested': self.requested, 'configured': self.configured,
                 'pending_next_turn': self.pending, 'effective': 'Unknown',
                 'supported': self.supported, 'state': state}
@@ -404,12 +704,7 @@ class Server:
                             result['state'] = 'rejected'
                             raise
                         try:
-                            ack = self.rpc('turn/steer', {
-                                'threadId': self.thread, 'expectedTurnId': self.turn,
-                                'input': [{'type': 'text', 'text': text}]
-                            })
-                            if not isinstance(ack, dict) or ack.get('turnId') != self.turn:
-                                raise Refusal('unverified steering acknowledgement')
+                            self._steer_turn(text)
                         except RPCRejected:
                             result['state'] = 'rejected'
                         except (Refusal, OSError, ValueError, TypeError, KeyError):
@@ -422,29 +717,34 @@ class Server:
                             pass  # An acknowledged delivery stays acknowledged.
 
                 else:
-                    state = 'observed'
-                    if 'effort' in req:
-                        effort = req['effort']
-                        if effort not in self.supported:
+                    if self.backend == 'vibe':
+                        if 'effort' in req:
                             raise Refusal('unsupported effort')
-                        if self.done is not None:
-                            raise Refusal('turn already finished')
-                        self.requested = effort
-                        self.rpc('thread/settings/update', {'threadId': self.thread, 'effort': effort})
-                        self.pending = True
-                        # Empty response is only RPC success; readback establishes configuration.
-                        state = 'unverified'
-                    try:
-                        thread = self.rpc('thread/read', {'threadId': self.thread, 'includeTurns': False}).get('thread', {})
-                        if thread.get('reasoningEffort') in LEVELS:
-                            self.configured = thread['reasoningEffort']
-                            self.write_meta()
-                    except Refusal:
-                        if self.done is not None:
-                            raise
-                    if 'effort' in req and self.configured == req['effort']:
-                        state = 'acknowledged'
-                    result = self.view(state)
+                        result = self.view('unsupported')
+                    else:
+                        state = 'observed'
+                        if 'effort' in req:
+                            effort = req['effort']
+                            if effort not in self.supported:
+                                raise Refusal('unsupported effort')
+                            if self.done is not None:
+                                raise Refusal('turn already finished')
+                            self.requested = effort
+                            self.rpc('thread/settings/update', {'threadId': self.thread, 'effort': effort})
+                            self.pending = True
+                            # Empty response is only RPC success; readback establishes configuration.
+                            state = 'unverified'
+                        try:
+                            thread = self.rpc('thread/read', {'threadId': self.thread, 'includeTurns': False}).get('thread', {})
+                            if thread.get('reasoningEffort') in LEVELS:
+                                self.configured = thread['reasoningEffort']
+                                self.write_meta()
+                        except Refusal:
+                            if self.done is not None:
+                                raise
+                        if 'effort' in req and self.configured == req['effort']:
+                            state = 'acknowledged'
+                        result = self.view(state)
             except (Refusal, OSError, ValueError, KeyError, TypeError, RecursionError):
                 if is_steer:
                     result = {
@@ -460,72 +760,25 @@ class Server:
                 receipt = dict(result, recorded_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
                 print('unio session receipt: ' + json.dumps(receipt), file=sys.stderr, flush=True)
             else:
+                cli_name = 'Vibe app-server' if self.backend == 'vibe' else 'Codex app-server'
                 receipt = dict(result, recorded_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                               cli='Codex app-server', cli_version='Unknown', effective_model='Unknown')
+                               cli=cli_name, cli_version='Unknown', effective_model='Unknown')
                 print('unio worker-effort receipt: ' + json.dumps(receipt), file=sys.stderr, flush=True)
             try:
                 conn.sendall((json.dumps(result) + '\n').encode())
             except OSError:
                 pass  # Client disappearance cannot cancel the assigned provider turn.
 
-    def run(self):
-        env = os.environ
-        root, worker, task, slot, holder = [env.get('UNIO_CODEX_' + k) for k in ('PROJECT', 'WORKER', 'TASK', 'SLOT', 'HOLDER')]
-        if not all((root, worker, task, slot, holder)):
-            raise Refusal('managed native run required')
-        _, inode = read_private(slot)
-        self.doc = {'project': root, 'worker': worker, 'task': task, 'slot': slot,
-                    'slot_inode': list(inode), 'holder': int(holder), 'holder_stamp': process_stamp(int(holder)),
-                    'pid': os.getpid(), 'pid_stamp': process_stamp(os.getpid()), 'nonce': uuid.uuid4().hex}
-        identity(self.doc)
-        self.session_id = f"sess-{uuid.uuid4().hex[:16]}"
-        self.doc['session_id'] = self.session_id
-        supervisor = int(env.get('UNIO_CODEX_SUPERVISOR', '0'))
-        ancestor = os.getppid()
-        while ancestor > 1 and ancestor != supervisor:
-            ancestor = int(Path('/proc', str(ancestor), 'stat').read_text().rsplit(')', 1)[1].split()[1])
-        if supervisor <= 1 or ancestor != supervisor or Path.cwd() != Path(root) / 'wt' / worker:
-            raise Refusal('not owned by native Source supervisor')
-        prompt_path = safe_path(env['TASKFILE'])
-        if prompt_path != Path(root) / 'coord/reports' / (task + '.prompt.md'):
-            raise Refusal('task binding mismatch')
-        prompt_fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(prompt_fd, 'rb') as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
-                raise Refusal('unsafe task file')
-            prompt = f.read(2 * 1024 * 1024 + 1)
-        if len(prompt) > 2 * 1024 * 1024:
-            raise Refusal('task too large')
+    def _check_provider_env(self, env):
+        if self.backend == 'vibe':
+            if env.get('MISTRAL_API_KEY'):
+                raise Refusal('subscription Source refuses API-key environment')
+            return
         if env.get('OPENAI_API_KEY') or env.get('CODEX_API_KEY'):
             raise Refusal('subscription Source refuses API-key environment')
-        # Explicitly retain child zombies even if the launcher ignored SIGCHLD.
-        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        signal.signal(signal.SIGTERM, self.stop)
-        signal.signal(signal.SIGINT, self.stop)
-        self.directory = Path(tempfile.mkdtemp(prefix='unio-codex-'))
-        self.listener = socket.socket(socket.AF_UNIX)
-        socket_path = self.directory / 'control.sock'
-        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            # Resolve through our own directory fd to honor even a long TMPDIR.
-            self.listener.bind(f'/proc/self/fd/{directory_fd}/control.sock')
-        finally:
-            os.close(directory_fd)
-        os.chmod(socket_path, 0o600)
-        self.listener.listen(4)
-        self.doc['socket'] = str(socket_path)
-        self.manifest = endpoint(root, worker)
-        fd = os.open(self.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(self.doc, f)
-        _, self.manifest_inode = read_private(self.manifest)
-        self.sessions_directory = sessions_dir(root)
-        self.output_file = self.sessions_directory / f"{self.session_id}.output.jsonl"
-        self.output_fd = os.open(self.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        self.doc['session_id'] = self.session_id
-        self.write_meta('active')
-        self.child = subprocess.Popen([self.args.binary, 'app-server', '--listen', 'stdio://'],
+
+    def _start_codex(self, prompt_text):
+        self.child = subprocess.Popen([self.binary, 'app-server', '--listen', 'stdio://'],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       start_new_session=True)
         self.rpc('initialize', {'clientInfo': {'name': 'unio-managed-source', 'version': '1'},
@@ -558,9 +811,164 @@ class Server:
         configured = started['thread'].get('reasoningEffort')
         self.configured = configured if configured in LEVELS else None
         turn = self.rpc('turn/start', {'threadId': self.thread, 'effort': self.args.effort,
-                                     'input': [{'type': 'text', 'text': prompt.decode('utf-8')}]})
+                                     'input': [{'type': 'text', 'text': prompt_text}]})
         self.turn = turn['turn']['id']
         self.record_output('lifecycle', {'event': 'turn_started', 'model': self.args.model, 'effort': self.args.effort})
+
+    def _start_vibe(self, prompt_text):
+        self.child = subprocess.Popen([self.binary],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        init = self.rpc('initialize', {
+            'clientInfo': {
+                'name': 'unio-managed-source',
+                'version': '1',
+                'entrypoint': 'programmatic',
+            },
+            'capabilities': {},
+        })
+        server_info = init.get('serverInfo')
+        if (not isinstance(server_info, dict)
+                or server_info.get('name') != 'vibe-app-server'
+                or not isinstance(server_info.get('version'), str)
+                or not server_info['version']):
+            raise Refusal('invalid Vibe app-server initialize response')
+        self.send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+        cwd = str(Path.cwd())
+        started = self.rpc('session/start', {
+            'agentConfig': {'cwd': cwd, 'headless': True},
+            'model': self.args.model,
+            'reasoningEffort': self.args.effort,
+            'sessionOnly': True,
+        })
+        state = started.get('state')
+        session = state.get('session') if isinstance(state, dict) else None
+        if not isinstance(session, dict):
+            raise Refusal('invalid Vibe session/start response')
+        provider_sid = session.get('id')
+        if not isinstance(provider_sid, str) or not provider_sid:
+            raise Refusal('missing Vibe session identity')
+        if session.get('cwd') != cwd:
+            raise Refusal('Vibe session cwd mismatch')
+        if session.get('model') is not None and session.get('model') != self.args.model:
+            raise Refusal('Vibe session model mismatch')
+        configured = session.get('reasoningEffort')
+        if configured is not None:
+            if configured not in VIBE_LEVELS or configured != self.args.effort:
+                raise Refusal('Vibe session startup effort mismatch')
+            self.configured = configured
+        else:
+            self.configured = None
+        self.thread = provider_sid
+        self.supported = []
+        self.write_meta('active')
+        validate_vibe_provider_auth(self.rpc('providerAuth/read', {'sessionId': self.thread}))
+        turn_resp = self.rpc('turn/start', {
+            'sessionId': self.thread,
+            'message': [{'type': 'text', 'text': prompt_text}],
+        })
+        turn = turn_resp.get('turn')
+        if (not isinstance(turn, dict)
+                or not isinstance(turn.get('id'), str) or not turn['id']
+                or turn.get('sessionId') != self.thread
+                or turn.get('status') not in VIBE_TURN_STATUSES):
+            raise Refusal('invalid Vibe turn/start response')
+        self.turn = turn['id']
+        self.record_output('lifecycle', {'event': 'turn_started', 'model': self.args.model, 'effort': self.args.effort})
+        early = self.vibe_completed_turns.pop(self.turn, None)
+        if early is not None:
+            self.done, early_data = early
+            self.record_output('lifecycle', early_data)
+        elif turn['status'] != 'in_progress':
+            self.done, turn_data = self._vibe_turn_completion(turn)
+            self.record_output('lifecycle', turn_data)
+
+    def _start_provider(self, prompt_text):
+        if self.backend == 'vibe':
+            self._start_vibe(prompt_text)
+        else:
+            self._start_codex(prompt_text)
+
+    def publish_manifest(self):
+        payload = json.dumps(self.doc).encode()
+        # Refuse overbound serialized metadata before creating anything, so
+        # the private BOUND is honored without leaving an oversized artifact.
+        if len(payload) > BOUND:
+            raise Refusal('metadata bound exceeded')
+        # Pin the exclusively created manifest with an open descriptor from
+        # creation until shutdown. The descriptor is a lifetime identity: the
+        # owned file is this creation file, so an unlinked original can never
+        # be recycled into a later false ownership match while the adapter
+        # still uses its identity. This is not atomicity against concurrent
+        # path swaps; every endpoint reader revalidates the path itself.
+        self.manifest_fd = os.open(self.manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        view = memoryview(payload)
+        while view:
+            view = view[os.write(self.manifest_fd, view):]
+        st = os.fstat(self.manifest_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refusal('unsafe manifest')
+        self.manifest_inode = (st.st_dev, st.st_ino)
+        # Startup validation contract, before the provider launch: the
+        # endpoint path must resolve through read_private's bounded private
+        # metadata checks to this same pinned creation file.
+        if read_private(self.manifest)[1] != self.manifest_inode:
+            raise Refusal('replaced manifest')
+
+    def run(self):
+        env = os.environ
+        root, worker, task, slot, holder = [env.get('UNIO_CODEX_' + k) for k in ('PROJECT', 'WORKER', 'TASK', 'SLOT', 'HOLDER')]
+        if not all((root, worker, task, slot, holder)):
+            raise Refusal('managed native run required')
+        _, inode = read_private(slot)
+        self.doc = {'project': root, 'worker': worker, 'task': task, 'slot': slot,
+                    'slot_inode': list(inode), 'holder': int(holder), 'holder_stamp': process_stamp(int(holder)),
+                    'pid': os.getpid(), 'pid_stamp': process_stamp(os.getpid()), 'nonce': uuid.uuid4().hex}
+        identity(self.doc)
+        self.session_id = f"sess-{uuid.uuid4().hex[:16]}"
+        self.doc['session_id'] = self.session_id
+        supervisor = int(env.get('UNIO_CODEX_SUPERVISOR', '0'))
+        ancestor = os.getppid()
+        while ancestor > 1 and ancestor != supervisor:
+            ancestor = int(Path('/proc', str(ancestor), 'stat').read_text().rsplit(')', 1)[1].split()[1])
+        if supervisor <= 1 or ancestor != supervisor or Path.cwd() != Path(root) / 'wt' / worker:
+            raise Refusal('not owned by native Source supervisor')
+        prompt_path = safe_path(env['TASKFILE'])
+        if prompt_path != Path(root) / 'coord/reports' / (task + '.prompt.md'):
+            raise Refusal('task binding mismatch')
+        prompt_fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(prompt_fd, 'rb') as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise Refusal('unsafe task file')
+            prompt = f.read(2 * 1024 * 1024 + 1)
+        if len(prompt) > 2 * 1024 * 1024:
+            raise Refusal('task too large')
+        self._check_provider_env(env)
+        # Explicitly retain child zombies even if the launcher ignored SIGCHLD.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, self.stop)
+        signal.signal(signal.SIGINT, self.stop)
+        self.directory = Path(tempfile.mkdtemp(prefix='unio-codex-'))
+        self.listener = socket.socket(socket.AF_UNIX)
+        socket_path = self.directory / 'control.sock'
+        directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Resolve through our own directory fd to honor even a long TMPDIR.
+            self.listener.bind(f'/proc/self/fd/{directory_fd}/control.sock')
+        finally:
+            os.close(directory_fd)
+        os.chmod(socket_path, 0o600)
+        self.listener.listen(4)
+        self.doc['socket'] = str(socket_path)
+        self.manifest = endpoint(root, worker)
+        self.publish_manifest()
+        self.sessions_directory = sessions_dir(root)
+        self.output_file = self.sessions_directory / f"{self.session_id}.output.jsonl"
+        self.output_fd = os.open(self.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        self.doc['session_id'] = self.session_id
+        self.write_meta('active')
+        self._start_provider(prompt.decode('utf-8'))
         while self.done is None:
             if b'\n' in self.buffer:
                 self.event(self.message(time.monotonic() + 8))
@@ -610,12 +1018,27 @@ class Server:
                 self.child.wait()
         if self.listener:
             self.listener.close()
-        if self.manifest_inode:
+        if self.manifest is not None:
             try:
-                if read_private(self.manifest)[1] == self.manifest_inode:
-                    self.manifest.unlink()
+                path = safe_path(self.manifest)
+                if self.manifest_fd is not None:
+                    # Ownership identity is the pinned creation descriptor, so
+                    # only the genuine file's own name is removed; a replacement
+                    # at the same path never matches and always survives.
+                    pinned = os.fstat(self.manifest_fd)
+                    if read_private(path)[1] != (pinned.st_dev, pinned.st_ino):
+                        raise Refusal('replaced manifest')
+                elif not self.manifest_inode or read_private(path)[1] != self.manifest_inode:
+                    raise Refusal('replaced manifest')
+                path.unlink()
             except (OSError, Refusal, ValueError):
                 pass
+        if self.manifest_fd is not None:
+            try:
+                os.close(self.manifest_fd)
+            except OSError:
+                pass
+            self.manifest_fd = None
         if self.directory:
             try:
                 (self.directory / 'control.sock').unlink()
@@ -774,11 +1197,17 @@ def client(args):
     allowed = {'worker', 'task', 'route', 'model', 'requested', 'configured', 'pending_next_turn', 'effective', 'supported', 'state'}
     if not isinstance(result, dict) or set(result) != allowed or result['worker'] != args.worker or result['task'] != doc['task']:
         raise Refusal('invalid response')
-    if (result['state'] not in ('observed', 'acknowledged', 'unverified', 'rejected')
-            or result['route'] != 'codex-app-server' or result['effective'] != 'Unknown'
-            or result['requested'] not in LEVELS or result['configured'] not in (*LEVELS, None)
+    route = result.get('route')
+    if route not in ROUTE_LEVELS:
+        raise Refusal('invalid response settings')
+    valid_levels = ROUTE_LEVELS[route]
+    allowed_states = ('unsupported', 'rejected') if route == 'vibe-app-server' else ('observed', 'acknowledged', 'unverified', 'rejected')
+    if (result['state'] not in allowed_states
+            or result['effective'] != 'Unknown'
+            or result['requested'] not in valid_levels or result['configured'] not in (*valid_levels, None)
             or type(result['pending_next_turn']) is not bool
-            or not isinstance(result['supported'], list) or any(v not in LEVELS for v in result['supported'])
+            or not isinstance(result['supported'], list) or any(v not in valid_levels for v in result['supported'])
+            or (route == 'vibe-app-server' and result['supported'])
             or not isinstance(result['model'], str)
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', result['model'])):
         raise Refusal('invalid response settings')
@@ -804,17 +1233,21 @@ def session_binding(args, manifest):
         raise Refusal('invalid latest binding')
     sid = latest['session_id']
     meta, _ = read_private(safe_path(latest_path.parent / f'{sid}.json'))
+    base_keys = {'session_id', 'worker', 'task', 'route', 'model', 'requested',
+                 'configured', 'effective', 'state', 'exit_code', 'output_cursor'}
+    route = meta.get('route') if isinstance(meta, dict) else None
+    valid_levels = ROUTE_LEVELS.get(route)
     if (not isinstance(meta, dict)
-            or set(meta) != {'session_id', 'worker', 'task', 'route', 'model', 'requested',
-                             'configured', 'effective', 'state', 'exit_code', 'output_cursor'}
+            or set(meta) not in (base_keys, base_keys | {'capabilities'})
+            or valid_levels is None
+            or ('capabilities' in meta and meta['capabilities'] != list(ROUTE_CAPABILITIES[route]))
             or meta.get('effective') != 'Unknown'
             or latest['active'] != (meta.get('state') == 'active')
             or latest['exit_code'] != meta.get('exit_code')
             or any(meta.get(k) != latest[k] for k in ('session_id', 'worker', 'task'))
-            or meta.get('route') != 'codex-app-server'
             or meta.get('state') not in ('active', 'completed', 'failed', 'interrupted')
             or type(meta.get('output_cursor')) is not int or meta['output_cursor'] < 0
-            or meta.get('requested') not in LEVELS or meta.get('configured') not in (*LEVELS, None)
+            or meta.get('requested') not in valid_levels or meta.get('configured') not in (*valid_levels, None)
             or not isinstance(meta.get('model'), str)
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', meta['model'])
             or (meta.get('exit_code') is not None and type(meta['exit_code']) is not int)
@@ -829,6 +1262,210 @@ def session_binding(args, manifest):
     return meta
 
 
+def read_steer_text(path):
+    """Read bounded private steer input through an owned regular descriptor."""
+    file_path = safe_path(path)
+    fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_mode & 0o077):
+            raise Refusal('unsafe file permissions')
+        if st.st_size <= 0 or st.st_size > MAX_STEER_TEXT:
+            raise Refusal('invalid file bounds')
+        data = os.read(fd, MAX_STEER_TEXT + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_STEER_TEXT or not data:
+        raise Refusal('invalid file bounds')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Refusal('invalid utf-8 text')
+    if not text:
+        raise Refusal('empty text')
+    return text
+
+
+def session_activity(args, meta, count):
+    """Latest observable records of the exact session, honestly bounded."""
+    output_file = safe_path(Path(args.project) / 'coord/sessions' / f"{meta['session_id']}.output.jsonl")
+    if not os.path.lexists(output_file):
+        gap = meta['output_cursor'] > 0
+        return [], meta['output_cursor'], gap, gap
+    # One bounded scan establishes the validated prefix cursor, so the shown
+    # window is the newest contiguous history, never a fabricated tail.
+    _, _, last, _, _ = read_session_output(output_file, after=0, limit=1)
+    after = max(0, last - count)
+    records, _, last, truncated, gap = read_session_output(output_file, after=after, limit=count)
+    if last < meta['output_cursor']:
+        gap = truncated = True
+    return records, last, truncated, gap
+
+
+def checkin_marker(request_id):
+    """Small unique per-request token; only the built-in question asks for it back."""
+    return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
+
+
+def checkin_status_text(text, marker):
+    """Marker-led status text: the marker must begin a new output line (with
+    optional leading whitespace), so a marker quoted mid-line -- an echoed
+    check-in question -- is never a reply. A marker-only chunk, a marker
+    still split across deltas, or punctuation/formatting only is not yet a
+    useful check-in reply."""
+    if marker is None:
+        return None
+    match = re.search(r'(?:^|\n)[ \t]*' + re.escape(marker), text)
+    if match is None or not any(ch.isalnum() for ch in text[match.end():]):
+        return None
+    return text[match.end() - len(marker):]
+
+
+def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
+    """Observe a demonstrably correlated reply with status text; unconfirmed output stays activity."""
+    output_file = safe_path(Path(args.project) / 'coord/sessions' / f'{session_id}.output.jsonl')
+    deadline = time.monotonic() + wait
+    sent_sha = hashlib.sha256(sent_text.encode('utf-8')).hexdigest()
+    ack_cursor = None
+    activity = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(.2, remaining))
+        if not os.path.lexists(output_file):
+            continue
+        records, _, _, _, _ = read_session_output(output_file, after=after, limit=500)
+        if ack_cursor is None:
+            # The acknowledgement must be the exact native record for these bytes.
+            intent_seen = False
+            for rec in records:
+                if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
+                    continue
+                state = rec['data'].get('state')
+                if state == 'intent' and rec['data'].get('sha256') == sent_sha:
+                    intent_seen = True
+                elif state == 'accepted' and intent_seen:
+                    ack_cursor = rec['cursor']
+                    break
+        if ack_cursor is not None:
+            deltas = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
+            if deltas:
+                text = ''.join(r['data'].get('delta', '') for r in deltas)
+                status = checkin_status_text(text, marker)
+                if status is not None:
+                    return {'state': 'observed', 'cursor': deltas[-1]['cursor'],
+                            'text': status}
+                # A stream can hold only the marker so far: without status
+                # text after it there is no useful reply yet, so the bounded
+                # wait continues and the partial output stays activity.
+                # Caller-owned --file bytes stay intact, and the transport
+                # attaches no response to this request, so assistant text --
+                # even an exact echo inside unrelated output -- is unconfirmed
+                # activity, never a claimed reply.
+                activity = {'cursor': deltas[-1]['cursor'],
+                            'text': text[-CHECKIN_ACTIVITY_BOUND:]}
+        # A finished turn will not reply; stop instead of claiming one later.
+        try:
+            fresh = session_binding(args, manifest)
+        except (Refusal, OSError, ValueError, KeyError):
+            break
+        if fresh is None or fresh['state'] != 'active':
+            break
+    follow_after = (activity['cursor'] if activity is not None
+                    else ack_cursor if ack_cursor is not None else after)
+    result = {'state': 'unknown', 'waited': wait,
+              'follow': f'unio session output {args.worker} --after {follow_after}'}
+    if activity is not None:
+        result['activity'] = activity
+    return result
+
+
+def checkin_client(args, meta, manifest):
+    """Exact-session live check-in: observe, ask once live, never queue or start work."""
+    wait = 30 if args.wait is None else args.wait
+    tail = 20 if args.tail is None else args.tail
+    if wait < 0 or wait > CHECKIN_WAIT_MAX or tail < 1 or tail > CHECKIN_TAIL_MAX:
+        raise Refusal('invalid check-in bounds')
+    request_id = args.request_id or ('ci-' + uuid.uuid4().hex[:16])
+    if not LABEL.fullmatch(request_id):
+        raise Refusal('invalid request id')
+    if meta is None:
+        return {'worker': args.worker, 'task': None, 'session_id': None, 'route': None,
+                'state': 'unsupported', 'exit_code': None, 'effective': 'Unknown',
+                'activity': None, 'checkin': {'request_id': None, 'state': 'unsupported'},
+                'reply': None, 'follow': f'unio session status {args.worker}',
+                'note': 'no managed session record; this route cannot receive live input'}
+    state = meta['state']
+    if state == 'active':
+        try:
+            doc, _ = read_private(manifest)
+            if any(doc.get(k) != meta[k] for k in ('session_id', 'worker', 'task')):
+                raise Refusal('replaced archive binding')
+            if process_stamp(doc['pid']) != doc['pid_stamp']:
+                raise Refusal('stale backend')
+            identity(doc)
+        except (Refusal, OSError, KeyError, ValueError):
+            state = 'stale'
+    records, cursor, truncated, gap = session_activity(args, meta, tail)
+    result = {'worker': args.worker, 'task': meta['task'], 'session_id': meta['session_id'],
+              'route': meta['route'], 'state': state, 'exit_code': meta['exit_code'],
+              'effective': 'Unknown',
+              'activity': {'records': records, 'output_cursor': cursor,
+                           'truncated': truncated, 'gap': gap},
+              'checkin': {'request_id': None, 'state': 'unsupported'}, 'reply': None}
+    if state != 'active' or 'steer_now' not in (meta.get('capabilities') or []):
+        result['note'] = ('this session cannot receive live input' if state != 'active'
+                          else 'this route cannot receive live input')
+        result['follow'] = f'unio session output {args.worker} --after {cursor}'
+        return result
+    if args.file is not None:
+        # Caller-supplied bytes stay intact: no marker is added, and the
+        # transport attaches no response to this request, so a reply to these
+        # bytes can never be confirmed from assistant text alone.
+        message_path, created = args.file, None
+        marker, sent_text = None, read_steer_text(args.file)
+    else:
+        marker = checkin_marker(request_id)
+        sent_text = CHECKIN_TEXT.format(marker=marker)
+        fd, created = tempfile.mkstemp(prefix='unio-checkin-')
+        message_path = created
+        try:
+            os.write(fd, sent_text.encode('utf-8'))
+        finally:
+            os.close(fd)
+    try:
+        # Reuse the hardened live send contract: exact session pin, private
+        # input validation, idempotent request id, no queueing or new turns.
+        send_args = argparse.Namespace(project=args.project, worker=args.worker, session_action='send',
+                                       after=0, limit=100, request_id=request_id, file=message_path,
+                                       expect_session_id=meta['session_id'], now=True, json=args.json)
+        try:
+            send_result = session_client(send_args)
+        except Refusal:
+            # The turn ended between observation and delivery; never queue.
+            send_result = {'session_id': meta['session_id'], 'worker': args.worker,
+                           'task': meta['task'], 'request_id': request_id, 'state': 'rejected'}
+    finally:
+        if created is not None:
+            try:
+                os.unlink(created)
+            except OSError:
+                pass
+    result['checkin'] = {'request_id': request_id, 'state': send_result['state']}
+    if send_result['state'] == 'accepted':
+        result['reply'] = checkin_reply(args, manifest, meta['session_id'], cursor,
+                                        request_id, wait, marker, sent_text)
+        if result['reply'].get('state') == 'observed':
+            result['follow'] = f"unio session output {args.worker} --after {result['reply']['cursor']}"
+        else:
+            result['follow'] = result['reply'].get('follow') or f"unio session output {args.worker} --after {cursor}"
+    else:
+        result['follow'] = f'unio session status {args.worker}'
+    return result
+
+
 def session_client(args):
     if not LABEL.fullmatch(args.worker):
         raise Refusal('invalid worker')
@@ -836,6 +1473,13 @@ def session_client(args):
     manifest = endpoint(args.project, args.worker)
 
     meta = session_binding(args, manifest)
+    if args.session_action == 'checkin':
+        return checkin_client(args, meta, manifest)
+    if args.session_action == 'send' and getattr(args, 'expect_session_id', None) is not None:
+        if meta is None:
+            return {'worker': args.worker, 'state': 'unsupported', 'effective': 'Unknown'}
+        if meta['session_id'] != args.expect_session_id:
+            return {'worker': args.worker, 'state': 'stale', 'effective': 'Unknown'}
     if args.session_action == 'status':
         if meta is None:
             return {'worker': args.worker, 'state': 'unsupported', 'effective': 'Unknown'}
@@ -889,26 +1533,7 @@ def session_client(args):
             raise Refusal('turn already finished')
         if not LABEL.fullmatch(args.request_id):
             raise Refusal('invalid request id')
-        file_path = safe_path(args.file)
-        fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            st = os.fstat(fd)
-            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
-                    or st.st_uid != os.getuid() or st.st_mode & 0o077):
-                raise Refusal('unsafe file permissions')
-            if st.st_size <= 0 or st.st_size > MAX_STEER_TEXT:
-                raise Refusal('invalid file bounds')
-            data = os.read(fd, MAX_STEER_TEXT + 1)
-        finally:
-            os.close(fd)
-        if len(data) > MAX_STEER_TEXT or not data:
-            raise Refusal('invalid file bounds')
-        try:
-            text = data.decode('utf-8')
-        except UnicodeDecodeError:
-            raise Refusal('invalid utf-8 text')
-        if not text:
-            raise Refusal('empty text')
+        text = read_steer_text(args.file)
 
         if not os.path.lexists(manifest):
             raise Refusal('turn already finished')
@@ -975,18 +1600,73 @@ def session_client(args):
 
 
 
+def checkin_present(result):
+    """Text view: status observation, latest activity, ack distinct from reply."""
+    checkin = result.get('checkin') or {}
+    reply = result.get('reply')
+    lines = []
+    if result.get('session_id') is None:
+        # The binding decides the state, not the view: an unreadable or stale
+        # binding is reported as such, never relabelled as unsupported.
+        state = result.get('state', 'unsupported')
+        note = result.get('note')
+        if note is None:
+            note = ('this route cannot receive live input' if state == 'unsupported'
+                    else 'no readable managed session binding')
+        lines.append(f"worker={result['worker']} state={state} effective=Unknown")
+        lines.append(f"check-in: not delivered ({note})")
+    else:
+        exit_code = result.get('exit_code')
+        lines.append(' '.join((
+            f"worker={result['worker']}", f"task={result['task']}",
+            f"session_id={result['session_id']}", f"route={result['route']}",
+            f"state={result['state']}",
+            f"exit_code={'Unknown' if exit_code is None else exit_code}", 'effective=Unknown')))
+        activity = result.get('activity') or {}
+        records = activity.get('records') or []
+        lines.append(f"activity: {len(records)} latest records up to cursor "
+                     f"{activity.get('output_cursor', 0)} (truncated={activity.get('truncated')} "
+                     f"gap={activity.get('gap')})")
+        for rec in records:
+            kind, data = rec.get('kind', 'unknown'), rec.get('data', {})
+            if 'delta' in data:
+                lines.append(f"[{rec.get('cursor')}] {kind}: {data['delta']}".rstrip())
+            else:
+                lines.append(f"[{rec.get('cursor')}] {kind}: {json.dumps(data)}")
+        state = checkin.get('state')
+        if state == 'accepted':
+            lines.append(f"check-in: request_id={checkin.get('request_id')} state=accepted "
+                         "(channel acknowledgement; an assistant reply is separate)")
+            if reply and reply.get('state') == 'observed':
+                lines.append(f"reply: observed at cursor {reply['cursor']}: {reply['text']}".rstrip())
+            elif reply:
+                lines.append(f"reply: not observed within {reply.get('waited')}s "
+                             "(Unknown; it may still arrive later)")
+                if reply.get('activity'):
+                    lines.append(f"latest activity: [{reply['activity']['cursor']}] "
+                                  f"{reply['activity']['text']}".rstrip()
+                                  + ' (unconfirmed activity, not a check-in reply)')
+        else:
+            lines.append(f"check-in: not delivered (state={state}; "
+                         f"{result.get('note', 'live input unavailable')})")
+    if result.get('follow'):
+        lines.append('follow: ' + result['follow'])
+    return '\n'.join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
     run = sub.add_parser('run')
+    run.add_argument('--backend', default='codex', choices=BACKENDS)
     run.add_argument('--model', required=True)
-    run.add_argument('--effort', required=True, choices=LEVELS)
+    run.add_argument('--effort', required=True, choices=VIBE_LEVELS)
     # Fixed string variants from Codex CLI 0.162.1 ThreadStartParams.
     run.add_argument('--sandbox', choices=('read-only', 'workspace-write', 'danger-full-access'),
                      help='explicit startup sandbox; omitted inherits CLI settings')
     run.add_argument('--approval-policy', choices=('untrusted', 'on-request', 'never'),
                      help='explicit startup approval policy; omitted inherits CLI settings')
-    run.add_argument('--binary', default='codex')
+    run.add_argument('--binary', default=None)
     get = sub.add_parser('effort')
     get.add_argument('worker')
     get.add_argument('effort', nargs='?', choices=LEVELS)
@@ -1012,20 +1692,40 @@ def main():
     snd.add_argument('worker')
     snd.add_argument('--file', required=True)
     snd.add_argument('--request-id', required=True)
+    snd.add_argument('--expect-session-id')
+    snd.add_argument('--now', action='store_true', help='Send immediately')
     snd.add_argument('--json', action='store_true')
 
+    chk = sess_sub.add_parser('checkin')
+    chk.add_argument('worker')
+    chk.add_argument('--file', default=None,
+                     help='check-in message file; default is the built-in status question')
+    chk.add_argument('--request-id', default=None)
+    chk.add_argument('--wait', type=int, default=None,
+                    help='bounded seconds to wait for a visible assistant reply (0-%d)' % CHECKIN_WAIT_MAX)
+    chk.add_argument('--tail', type=int, default=None,
+                    help='latest activity records to show (1-%d)' % CHECKIN_TAIL_MAX)
+    chk.add_argument('--json', action='store_true')
+
     args = parser.parse_args()
+    if args.action == 'session' and args.session_action == 'send' and args.now and not args.expect_session_id:
+        parser.error('--now requires an explicit session ID; use: unio steer WORKER SESSION_ID --now')
     if args.action == 'effort' and args.audit_json is not None:
         parser.error('--audit-json is not accepted from callers')
     if args.action == 'run' and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', args.model):
         parser.error('invalid model label')
+    if args.action == 'run' and args.backend == 'codex' and args.effort not in LEVELS:
+        parser.error('codex backend effort must be one of: ' + ', '.join(LEVELS))
+    if args.action == 'run' and args.backend == 'vibe' and (args.sandbox is not None or args.approval_policy is not None):
+        parser.error('--sandbox and --approval-policy are not supported for the vibe backend')
     if args.action == 'run':
         server = Server(args)
         try:
             return server.run()
         except (Cancelled, Refusal, OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             reason = str(error) if isinstance(error, (Cancelled, Refusal)) else 'invalid or unavailable provider transport'
-            print('unio codex Source: failed (no replay): ' + reason, file=sys.stderr)
+            label = 'vibe' if args.backend == 'vibe' else 'codex'
+            print(f'unio {label} Source: failed (no replay): ' + reason, file=sys.stderr)
             return server.stop_code or server.done or 2
         finally:
             server.close()
@@ -1036,26 +1736,29 @@ def main():
             result = {'worker': args.worker, 'state': 'stale-or-invalid', 'effective': 'Unknown'}
         if args.json:
             print(json.dumps(result))
+        elif args.session_action == 'checkin':
+            print(checkin_present(result))
+        elif args.session_action == 'output' and 'records' in result:
+            for rec in result['records']:
+                kind = rec.get('kind', 'unknown')
+                data = rec.get('data', {})
+                if 'delta' in data:
+                    print(f"[{rec.get('cursor')}] {kind}: {data['delta']}", end='')
+                    if not data['delta'].endswith('\n'):
+                        print()
+                else:
+                    print(f"[{rec.get('cursor')}] {kind}: {json.dumps(data)}")
+            print(f"session_id={result['session_id']} next_cursor={result['next_cursor']} output_cursor={result['output_cursor']} count={len(result['records'])}")
         else:
-            if args.session_action == 'output' and 'records' in result:
-                for rec in result['records']:
-                    kind = rec.get('kind', 'unknown')
-                    data = rec.get('data', {})
-                    if 'delta' in data:
-                        print(f"[{rec.get('cursor')}] {kind}: {data['delta']}", end='')
-                        if not data['delta'].endswith('\n'):
-                            print()
-                    else:
-                        print(f"[{rec.get('cursor')}] {kind}: {json.dumps(data)}")
-                print(f"session_id={result['session_id']} next_cursor={result['next_cursor']} output_cursor={result['output_cursor']} count={len(result['records'])}")
-            else:
-                print(' '.join(f'{k}={v}' for k, v in result.items()))
+            print(' '.join(f'{k}={v}' for k, v in result.items()))
         if args.session_action == 'status':
             return 0 if result.get('state') in ('active', 'completed', 'failed', 'interrupted') else 2
         elif args.session_action == 'output':
             return 0 if 'records' in result else 2
         elif args.session_action == 'send':
             return 0 if result.get('state') == 'accepted' else 2
+        elif args.session_action == 'checkin':
+            return 0 if (result.get('checkin') or {}).get('state') == 'accepted' else 2
         return 2
 
     try:

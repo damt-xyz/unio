@@ -1,6 +1,6 @@
 # Try Unio on a new project
 
-[Unio on GitHub](https://github.com/danielmevit/unio)
+[Unio on GitHub](https://github.com/damt-xyz/unio)
 
 Two basic prompts for starting Unio on a **different project**: one for a
 single AI subscription, one for several. Paste one into your AI coding CLI,
@@ -143,6 +143,17 @@ Requirements:
   apply. The trial adds no allowance.
 
 Commands, from the project folder:
+
+The first time you run `unio lead-session start` in a workspace, on a
+terminal, it offers a guided setup before starting: the same four
+questions as `unio onboard` (subscriptions/tools, lead, goal — with
+your goal file kept as the default answer — and pace), a
+current-versus-proposed preview, and an explicit confirmation. Only the
+confirmed pace/tier/lead/account commands run, through the real native
+policy engine; skipping or declining changes nothing and never touches
+your requested model. Redirected input, `--json` and later starts never
+wait for answers. See
+[quick onboarding](../QUICK-ONBOARDING.md#guided-setup-at-a-managed-lead-start).
 
 ```sh
 # 1. Start: owned session; its thread is created by the first turn (policy adaptive: LOW coordination, XHIGH planning/review)

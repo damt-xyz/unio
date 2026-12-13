@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev; Daniel Mevit (@danielmevit).
-# https://github.com/danielmevit/unio
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE. No warranty.
+# Unio — Copyright (C) 2026 damt.xyz and contributors.
+# https://github.com/damt-xyz/unio
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE. No warranty.
 """Offline installed archival workflows and protected-history boundaries.
 
 Pressure fixtures clone a real native save, changing only its ID, worker and

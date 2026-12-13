@@ -168,6 +168,50 @@ precreated or persisted by this command.
 - Goal text is opaque data: it is copied verbatim into the starter
   prompt and never interpolated into or evaluated as a shell command.
 
+## Guided setup at a managed lead start
+
+`unio onboard` itself stays read-only. The one place confirmed setup
+is applied is an interactive managed lead start: the first
+`unio lead-session start` run on a terminal (TTY stdin and stdout,
+human text output, no existing workspace owner session) offers the
+same guided flow before admission.
+
+- The offer is explicit: run guided setup or skip. Skipping applies
+  nothing, calls no provider, starts no worker and changes neither the
+  requested `--model` nor the lead registration; the start proceeds
+  exactly as before. Every required start argument is validated before
+  the offer, so an invalid start can never mutate policy.
+- Accepting reuses this planner's four basic questions verbatim, with
+  the requested goal file offered as the editable goal default (press
+  Enter to keep it). A confirmed typed goal is used for that start only,
+  with the exact native goal semantics; the requested goal file itself
+  is never rewritten. Declining, skipping, an invalid answer, ended
+  input and every noninteractive path keep the requested goal exactly.
+- A current-versus-proposed preview is shown before anything can
+  change: pace (with its stored schema-1 mode), tier, lead and budget
+  groups, plus the exact native commands and this route's requirement
+  that the registered lead stays `codex`. Coordination pace and tier
+  are presented as separate from the managed lead's requested reasoning
+  effort (`--ceiling`/`--effort` are untouched).
+- Nothing is applied until you explicitly confirm. The confirmation
+  covers a goal-only change as well as the policy setters. Declining
+  applies nothing and the start proceeds.
+- On confirmation, only the proposed native `unio mode`, `unio tier`,
+  `unio account` and `unio lead` commands run — through the real
+  native policy engine, so its transaction lock, busy-state guards,
+  real account mappings, owner holds and capacity limits always
+  decide. Proposals that would strand this start (a non-`codex` lead,
+  or a `codex` account remap away from an explicit requested
+  `--budget-label`) are refused without running, so the original lead
+  registration and account mappings are preserved. Every applied and
+  every refused command is reported honestly, including partial
+  applies; the native admission still decides the start afterwards.
+- Later interactive managed starts show a short current-choices summary
+  and may reopen the same setup.
+- Noninteractive invocations never wait: redirected input, `--json`,
+  an existing started session, attach flows, `--help` and automation
+  behave exactly as before.
+
 ## Exits
 
 | Exit | Meaning |

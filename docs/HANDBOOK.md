@@ -445,7 +445,7 @@ fifteen seconds, and it exits red if the machinery broke.
 It's a normal project of yours: new features = new task cycles through
 its foreman (backlog: multi-project scan, HTML output, bench watching);
 code updates on another machine = `git clone`/`git pull` from
-github.com/danielmevit/myapp. No dependencies to maintain — standard
+github.com/your-name/myapp. No dependencies to maintain — standard
 library only, by design.
 
 ### Backups, standing policy
@@ -488,7 +488,7 @@ documented and acceptable.
 
 ## 10. The document map
 
-Everything lives in [Unio](https://github.com/danielmevit/unio),
+Everything lives in [Unio](https://github.com/damt-xyz/unio),
 the repository historically called Frugal Flock and `agentteam-docs`. Clone it, run
 `bash unio-install.sh`, and sign in to the coding CLIs you choose
 to use. You can start with one; all five are not required.

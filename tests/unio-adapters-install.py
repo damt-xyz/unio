@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Unio — Copyright (C) 2026 Daniel Mitev
-# SPDX-License-Identifier: AGPL-3.0-only; additional terms in NOTICE.
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
 """Packaged optional adapters and read-only `unio integrations`; offline, no auth."""
 import hashlib
 import json
@@ -146,7 +146,7 @@ class AdapterInstallTests(unittest.TestCase):
                 self.assertIs(adapter['installed'], True)
                 self.assertTrue(adapter['role'])
                 self.assertEqual((adapter['authentication'], adapter['capacity']), ('unknown', 'unknown'))
-                self.assertTrue(adapter['setup_guide'].startswith('https://github.com/danielmevit/unio/'))
+                self.assertTrue(adapter['setup_guide'].startswith('https://github.com/damt-xyz/unio/'))
         self.assertEqual(snapshot(self.base), before)
         self.assertTrue((project / 'coord' / 'STOP').exists())
         self.assert_no_sentinel()

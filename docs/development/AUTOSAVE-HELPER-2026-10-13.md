@@ -135,6 +135,112 @@ retention, real periodic capture and bounded cancellation. Installer syntax,
 CLI environment-help smoke and unrelated-payload byte checks also passed.
 The broad saving suites were not replayed during this implementation task.
 
+## Save benchmark probe repair and mounted baseline
+
+Task `M4-SAVE-BENCHMARK-20261204` repaired `tools/save-benchmark.py` against
+the current engine (0.5.35). The fixture no longer seeds `core.hooksPath`:
+any value, whether from the environment or local Git configuration, makes
+`init` refuse to install the guard. User and system Git configuration stay
+isolated through `/dev/null` config files, so no externally installed hooks
+leak in, the engine installs its own guard inside the fixture repository's
+default hooks directory, and the hand-written template set now carries a
+generic stub for every stock template `init` copies (`WORK-WIP.md`,
+`LEAD-BUDGET-CONSENT.md`, `WORKER-STARTUP-CARD.md` and
+`REVIEWER-STARTUP-CARD.md` were missing; the user's real templates are never
+read). The fixture-backed regression suite now mirrors that init contract in
+its stub engine and adds one end-to-end run against the installed engine
+when available; the frozen probe suite passed 46 checks.
+
+Initial measurement on the mounted Windows filesystem (v9fs/9p mount, WSL)
+with the small deterministic fixture (two workers, four tracked paths,
+staged, unstaged and untracked changes): three consecutive `save create`
+calls took 4.36–4.74 s each (every one confirmed by its published manifest),
+`save inspect --worker --json` 2.3 s, and `save usage --json` and
+`watch --once --json` under 0.4 s each; whole-probe runs of 22.6–24.1 s
+with zero failures and zero provider calls. This is an exploratory baseline
+on one host: no speedup is claimed and no runtime optimization was
+implemented here. Receipts are retained privately in the task's benchmark
+workspace.
+
+The probe bounds itself to at most three saves of a deliberately small
+workload, so repeated-store instrumentation stays out of its scope. The
+first comparison to run under #17 is the same fixture and capture budget
+run on the host's native Linux filesystem versus the mounted Windows
+filesystem with an equally populated save store (the diagnostic's 32-save
+store), recording phase latency, controller signals, memory events and I/O
+alongside the probe timings.
+## Save inspection reuse (one redundant pass removed)
+
+Task `M4-SAVE-INSPECTION-REUSE-20261204` (#17) removed exactly one confirmed
+redundant inspection pass from a single runtime hot path. In the embedded
+save helper, `last_good(store, worker, deep=True)` — used by
+`save inspect --worker` and the periodic-unchanged check — validated the
+selected newest candidate once in metadata mode and then again in deep mode,
+comparing the two manifests. A deep load already performs every metadata
+check (directory layout, manifest schema and fingerprint, stored-size
+accounting) and returns the manifest itself, so the extra metadata pass
+duplicated all of that work per lookup. The candidate is now loaded once,
+with the caller's requested depth.
+
+Drift handling is unchanged: the loaded manifest is still compared against
+the discovery-time hint, and the post-selection discovery recheck still
+brackets the view, so any persistent drift — including duplicate IDs,
+appearing/disappearing candidates and changed manifests — still fails closed
+to the bounded full scan. A stale candidate is now detected during the deep
+pass itself; that rare fallback path performs one extra deep validation of
+the drifted candidate instead of the metadata pass, with identical results,
+refusals and exit statuses. Shallow lookups, retention, restore, usage,
+archive handling, STOP and provider isolation are untouched; full content
+hashing, Git object verification and payload checks for the selected save
+remain exactly as before.
+
+Deterministic before/after evidence (same fixture, counted operations, no
+timing): during the fix run the lookup suite compared the installed helper
+against the frozen base helper `13f991e` loaded from that task's local Git
+history. On a three-save store the deep
+lookup previously performed 2 loads for a clean selection (one metadata, one
+deep) and now performs 1; with a byte-corrupt newest candidate it performed 4
+and now performs 2. Per eliminated metadata pass: one manifest reread, one
+duplicate schema/fingerprint validation (the only hash work removed — one
+fingerprint recomputation), one directory traversal of stored-size stats and
+four fewer opens, while deep, Git object and bundle-header counts are
+unchanged. Result fields are equal before/after/reference in every scenario,
+and the stale-hint and corrupt-newest cases still fall back exactly once to
+the older save through the same full scan.
+
+The numbers above are the retained regression evidence. Because the frozen
+ancestor `13f991e` is private history — absent from origin/main and from any
+release archive or shallow checkout — the default suite no longer loads any
+helper from Git history (`M4-SAVE-INSPECTION-PORTABLE-20261204`). It counts
+the checked-out installer's own helper and asserts the post-fix fast-path
+shape absolutely: one full deep validation per candidate the fast path tries,
+never a metadata-mode duplicate of the selected validation, one schema
+validation per load, full hashing and Git work kept for the winner, and the
+stale-hint drift falling back exactly once (one deep pass on the fast path,
+then the bounded full scan's metadata sweep and one deep reload of the
+winner). The exact old/new timing benchmark stays opt-in and now requires
+explicit input (`UNIO_LOOKUP_MEASURE` plus a saved prototype installer in
+`UNIO_LOOKUP_PROTOTYPE_INSTALLER`), so nothing in the default suite references
+a local Git object. Verified from a history-less export containing only the
+installer and the suite (no `.git` anywhere): the identical 330 checks pass
+there, with the suite still building its own synthetic Git fixture for the
+save-creation cases.
+
+Native runner numbers, only as an honest single-host observation: three
+`tools/save-benchmark.py` runs per side, each against an explicitly installed
+engine (one from the frozen base installer, one from the fixed installer),
+small probe fixture, mounted Windows filesystem (9p). `save inspect --worker
+--json` measured 1.950–2.302 s (median 2.077 s) on the base engine and
+1.937–2.122 s (median 2.046 s) on the fixed engine; every run exited 0 with
+valid JSON and no provider call. The median difference is smaller than the
+0.35 s run-to-run spread of the base engine itself: on this tiny fixture the
+eliminated pass is a small fraction of a roughly two-second command, so no
+speedup is claimed from wall-clock data — the counted operations above are
+the proof of eliminated work. These numbers include filesystem and cache
+noise, were taken on one host, and say nothing about other workloads, the
+native Linux filesystem or any non-Python implementation. Probe receipts are
+retained privately in the task's benchmark workspace under `tmp/`.
+
 ## Validation
 
 All frozen checks passed: installer syntax; 61 automatic-save checks; 186
