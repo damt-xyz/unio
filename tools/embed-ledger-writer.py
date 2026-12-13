@@ -16,6 +16,10 @@ Both regions sit between the same marker comments and are regenerated
 from the one source file on every run, so the engine copy and the hook
 copy can never diverge. The hook region must stay inside the
 HOOK_MERGE_EOF heredoc; this tool refuses otherwise.
+
+Run without arguments to refresh both regions; --check verifies that
+BOTH embedded regions are byte-identical to tools/ledger-writer.py
+without writing anything.
 """
 from pathlib import Path
 import sys
@@ -76,9 +80,18 @@ def replace_regions(installer, block):
 
 
 def main():
+    args = sys.argv[1:]
+    if args not in ([], ['--check']):
+        raise SystemExit('usage: embed-ledger-writer.py [--check]')
     block = BEGIN + module_text() + END
     installer = INSTALLER.read_bytes().decode('utf-8')
     updated = replace_regions(installer, block)
+    if args == ['--check']:
+        if updated != installer:
+            raise SystemExit('embedded ledger writer differs in one or both regions; '
+                             'run tools/embed-ledger-writer.py')
+        print('embedded ledger writer: byte-identical (%d regions)' % REGIONS)
+        return
     if updated != installer:
         INSTALLER.write_bytes(updated.encode('utf-8'))
         print('embedded ledger writer: 2 regions updated')
