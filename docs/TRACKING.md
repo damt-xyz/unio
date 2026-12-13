@@ -19,15 +19,23 @@ The command resolves three read-only facts with the GitHub CLI (`gh`):
 
 - the published release for the exact tag (drafts and unpublished releases
   are refused);
-- the exact tag commit via the commits endpoint (a full commit id);
+- the exact tag commit via the fully qualified `refs/tags/<tag>` endpoint,
+  requesting the raw-sha media type (`Accept: application/vnd.github.sha`),
+  so the response is just the full commit id and a same-named branch cannot
+  shadow the tag;
 - the current issue (closed issues and pull requests are refused).
 
 Every call is `gh api --hostname github.com --method GET <endpoint>` through
-an argument array, with stdin closed (no interactive auth) and a time limit
-(`UNIO_TRACK_TIMEOUT`, whole seconds 1-600, default 30). Unavailable, timed
-out, unbounded or malformed responses are refused; gh error output is never
-printed. No writes happen anywhere: no posts, no edits, no merge, no
-publish, no config change, no local state change.
+an argument array, with stdin closed and interactive prompts disabled
+(`GH_PROMPT_DISABLED`), stderr discarded, and a time limit
+(`UNIO_TRACK_TIMEOUT`, whole seconds 1-600, default 30) that holds even
+when no bytes arrive. stdout is read streaming under a hard byte bound
+(1 MiB), so an oversized response is refused without ever being buffered
+whole; the one gh child process is terminated and reaped on any refusal.
+Unavailable, timed out, unbounded or malformed responses are refused —
+including deeply nested JSON, which is refused without a traceback; gh
+error output is never printed. No writes happen anywhere: no posts, no
+edits, no merge, no publish, no config change, no local state change.
 
 ## Gate check counts
 
@@ -58,6 +66,11 @@ Contributors' text is respected: only the owned marker is parsed and
 compared, it is never altered or removed by this command, and no remote body
 text is echoed. A line carrying the marker signature that does not parse
 exactly, or more than one marker, is refused as ambiguous.
+
+The marker comparison reads the issue body only. The suggested update is a
+comment, and posting a comment does not update the issue body: the owned
+marker line lives in the body, so comparing against comments would never
+see it, and a posted comment never refreshes it.
 
 ## Output
 

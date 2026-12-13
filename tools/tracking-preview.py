@@ -13,12 +13,18 @@ alone, and it never applies the suggested comment itself.
 
 The preview resolves three read-only facts with the GitHub CLI:
 the published release for the exact tag (drafts are refused), the exact
-tag commit via the commits endpoint, and the current issue (closed issues
-and pull requests are refused). Every call is `gh api` with an explicit
-github.com hostname and an explicit GET method, run through an argument
-array with stdin closed (no interactive auth, no secrets are passed,
-printed or stored) and a time limit. Anything unavailable, timed out,
-unbounded or malformed is refused; gh error output is never echoed.
+tag commit via the fully qualified `refs/tags/<tag>` endpoint with the
+raw-sha media type (a same-named branch cannot shadow the tag), and the
+current issue (closed issues and pull requests are refused). Every call is
+`gh api` with an explicit github.com hostname and an explicit GET method,
+run through an argument array with stdin closed and interactive prompts
+disabled (`GH_PROMPT_DISABLED`; no interactive auth, no secrets are
+passed, printed or stored). stdout is read streaming under a hard byte
+bound, so an unbounded response is refused without being buffered whole,
+stderr is discarded, and the time limit holds even when no bytes arrive.
+Anything unavailable, timed out, unbounded or malformed - including
+deeply nested JSON - is refused without a traceback; gh error output is
+never echoed.
 
 Gate check counts are independent operator-supplied numbers. They are
 never treated as native proof: without them the gate status is reported as
@@ -27,11 +33,12 @@ unknown, never guessed, and with them the status is exactly `partial` or
 tag commit resolved from the published release, or the preview refuses.
 
 The suggested update respects contributors' text: only Unio's own status
-marker line (`<!-- unio:tracking v1 ... -->`) is parsed and compared for
-the no-op decision, missing or unreadable or duplicated markers are
-refused as ambiguous, and no remote body text, account id, path, URL or
-authentication data is ever printed. This is a first slice, not a full
-delivery of issue #30.
+marker line (`<!-- unio:tracking v1 ... -->`) in the issue body is parsed
+and compared for the no-op decision - against the issue body only, because
+posting a comment never updates that body - missing or unreadable or
+duplicated markers are refused as ambiguous, and no remote body text,
+account id, path, URL or authentication data is ever printed. This is a
+first slice, not a full delivery of issue #30.
 
 This module is embedded into the standalone installer by
 tools/embed-tracking-preview.py.
@@ -39,18 +46,22 @@ tools/embed-tracking-preview.py.
 import json
 import os
 import re
+import selectors
 import subprocess
 import sys
+import time
 
 SCHEMA_VERSION = 1
 MAX_ARGV = 32
 USAGE = ("usage: unio track preview --repo OWNER/REPO --release TAG --issue NUMBER "
          "[--gate-revision FULL_SHA --passed N --total N] [--json]")
-DEFAULT_TIMEOUT = 30
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 600
 TIMEOUT_ENV = "UNIO_TRACK_TIMEOUT"
 MAX_RESPONSE_BYTES = 1 << 20
+CHUNK_BYTES = 65536
+JSON_ACCEPT = "application/vnd.github+json"
+SHA_ACCEPT = "application/vnd.github.sha"
 MAX_BODY_CHARS = 65536
 MAX_COUNT_DIGITS = 7
 GH_HOSTNAME = "github.com"
@@ -168,6 +179,9 @@ def validate_tag(tag):
     if tag.startswith(("/", ".")) or tag.endswith(("/", ".", ".lock")) \
             or any(part in tag for part in TAG_FORBIDDEN):
         raise TrackingError(f"--release tag '{tag}' is not a safe git tag name")
+    for part in tag.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            raise TrackingError(f"--release tag '{tag}' is not a safe git tag name")
     return tag
 
 
@@ -208,29 +222,84 @@ def validate_gate(gate):
     return gate_sha, passed, total
 
 
-def gh_api(endpoint, timeout):
-    """One read-only gh api GET to github.com; fail closed on any anomaly."""
-    argv = ["gh", "api", "--hostname", GH_HOSTNAME, "--method", "GET", endpoint]
+def _refuse_child(child, message):
+    """Terminate and reap the one gh child, then refuse with message."""
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+    raise TrackingError(message)
+
+
+def gh_api(endpoint, timeout, accept):
+    """One read-only gh api GET to github.com; fail closed on any anomaly.
+
+    Interactive prompts are disabled, stdin is closed and stderr is
+    discarded. stdout is read streaming under a hard byte bound, so an
+    oversized response is refused without ever being buffered whole, and
+    the deadline holds even when no bytes arrive. The one child process is
+    terminated and reaped whenever the preview refuses.
+    """
+    argv = ["gh", "api", "--hostname", GH_HOSTNAME, "--method", "GET",
+            "-H", f"Accept: {accept}", endpoint]
+    env = dict(os.environ)
+    env["GH_PROMPT_DISABLED"] = "1"
     try:
-        cp = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL,
-                            timeout=timeout)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=env)
     except FileNotFoundError:
         raise TrackingError("GitHub CLI (gh) is not available; the tracking preview "
-                             "requires gh for read-only GET requests") from None
-    except subprocess.TimeoutExpired:
-        raise TrackingError("a gh api GET request exceeded the time limit; refusing to "
-                            "continue the preview (no partial response is used)") from None
-    if cp.returncode != 0:
-        raise TrackingError(
-            f"a gh api GET request failed (gh exit {cp.returncode}); gh error output is "
-            "never printed - check authentication, the repository and the network yourself")
-    if len(cp.stdout) > MAX_RESPONSE_BYTES:
-        raise TrackingError(
-            f"a gh api GET response exceeds the response size bound ({MAX_RESPONSE_BYTES} "
-            "bytes); unbounded responses are refused")
+                            "requires gh for read-only GET requests") from None
+    sel = selectors.DefaultSelector()
     try:
-        doc = json.loads(cp.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        sel.register(child.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not sel.select(remaining):
+                _refuse_child(child, "a gh api GET request exceeded the time limit; "
+                                    "refusing to continue the preview "
+                                    "(no partial response is used)")
+            chunk = child.stdout.read1(CHUNK_BYTES)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > MAX_RESPONSE_BYTES:
+                _refuse_child(child, f"a gh api GET response exceeds the response "
+                                    f"size bound ({MAX_RESPONSE_BYTES} bytes); "
+                                    "unbounded responses are refused")
+        try:
+            child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _refuse_child(child, "a gh api GET request exceeded the time limit; "
+                                "refusing to continue the preview "
+                                "(no partial response is used)")
+        if child.returncode != 0:
+            raise TrackingError(
+                f"a gh api GET request failed (gh exit {child.returncode}); gh error "
+                "output is never printed - check authentication, the repository and "
+                "the network yourself")
+        return bytes(buf)
+    finally:
+        sel.close()
+        child.stdout.close()
+
+
+def gh_json(endpoint, timeout):
+    """One read-only GET parsed as one JSON object; malformed input refused.
+
+    Deeply nested responses exhaust the parser's recursion and are refused
+    like any other malformed JSON, never with a traceback.
+    """
+    raw = gh_api(endpoint, timeout, JSON_ACCEPT)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise TrackingError("a gh api GET response was not valid UTF-8 JSON; malformed "
                             "responses are refused") from None
     if not isinstance(doc, dict):
@@ -240,7 +309,7 @@ def gh_api(endpoint, timeout):
 
 
 def fetch_release(repo, tag, timeout):
-    doc = gh_api(f"repos/{repo}/releases/tags/{tag}", timeout)
+    doc = gh_json(f"repos/{repo}/releases/tags/{tag}", timeout)
     draft = doc.get("draft")
     if draft is not True and draft is not False:
         raise TrackingError("the release response is malformed: the draft flag is missing")
@@ -257,16 +326,26 @@ def fetch_release(repo, tag, timeout):
 
 
 def fetch_tag_commit(repo, tag, timeout):
-    doc = gh_api(f"repos/{repo}/commits/{tag}", timeout)
-    sha = doc.get("sha")
-    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
-        raise TrackingError("the tag commit response is malformed: no exact full commit id "
-                            "for the release tag")
+    """Resolve the exact tag commit from the fully qualified refs/tags/<tag>.
+
+    The Accept header requests the raw-sha media type, so the response is
+    just the exact full commit id and a same-named branch cannot shadow
+    the tag.
+    """
+    raw = gh_api(f"repos/{repo}/commits/refs/tags/{tag}", timeout, SHA_ACCEPT)
+    try:
+        sha = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise TrackingError("the tag commit response was not valid UTF-8 text; "
+                            "malformed responses are refused") from None
+    if not FULL_SHA.fullmatch(sha):
+        raise TrackingError("the tag commit response is malformed: no exact full commit "
+                            "id for the release tag")
     return sha
 
 
 def fetch_issue(repo, number, timeout):
-    doc = gh_api(f"repos/{repo}/issues/{number}", timeout)
+    doc = gh_json(f"repos/{repo}/issues/{number}", timeout)
     if doc.get("number") != number:
         raise TrackingError("the issue response is malformed: it reports a different issue")
     state = doc.get("state")
@@ -447,7 +526,6 @@ def preview(argv):
     body = fetch_issue(repo, number, timeout)
     body_marker = find_marker(body)
 
-    proposed = marker_line(tag, sha, passed, total)
     if body_marker is None:
         action = "add"
         comment = suggested_comment(number, tag, sha, passed, total)
@@ -467,6 +545,8 @@ def preview(argv):
         f"issue #{number} is open and is not a pull request",
         "only Unio's own tracking marker was parsed and compared; contributor text is "
         "never echoed, altered or removed",
+        "the owned marker was compared against the issue body only; posting a comment "
+        "never updates that body",
     ]
     if passed is None:
         checked.append("no gate counts supplied: the gate status is unknown and never guessed")

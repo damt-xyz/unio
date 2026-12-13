@@ -760,8 +760,10 @@ def main():
         # ---- tracking preview: offline stub gh (issue #30, first slice) ----
         # The installed `unio track preview` is exercised against a stub gh
         # on PATH. The stub answers only explicit GET requests to
-        # github.com from fixture JSON, refuses every other method, logs its
-        # full argv, and never contacts any network service.
+        # github.com from fixture JSON, requires disabled interactive
+        # prompts, requires the raw-sha Accept header for tag commit
+        # lookups, refuses every other method, logs its full argv, and
+        # never contacts any network service.
         gh_stub_dir = base / "gh stub"
         gh_stub_dir.mkdir()
         gh_stub = gh_stub_dir / "gh"
@@ -785,9 +787,16 @@ def main():
             "if option('--hostname') != 'github.com' or option('--method') != 'GET':\n"
             "    sys.stderr.write('stub gh: only explicit GET to github.com is supported\\n')\n"
             "    sys.exit(3)\n"
+            "if os.environ.get('GH_PROMPT_DISABLED') != '1':\n"
+            "    sys.stderr.write('stub gh: interactive prompts must be disabled\\n')\n"
+            "    sys.exit(7)\n"
             "with open(os.environ['UNIO_GH_STUB_FIXTURES'], encoding='utf-8') as fh:\n"
             "    fixtures = json.load(fh)\n"
             "endpoint = argv[-1]\n"
+            "if '/commits/refs/tags/' in endpoint \\\n"
+            "        and option('-H') != 'Accept: application/vnd.github.sha':\n"
+            "    sys.stderr.write('stub gh: tag commit lookups must request the raw sha media type\\n')\n"
+            "    sys.exit(6)\n"
             "if endpoint not in fixtures:\n"
             "    sys.stderr.write('stub gh: unexpected endpoint\\n')\n"
             "    sys.exit(4)\n"
@@ -809,7 +818,7 @@ def main():
         TRK_SHA = "f" * 40
         TRK_ISSUE = 30
         EP_RELEASE = f"repos/{TRK_REPO}/releases/tags/{TRK_TAG}"
-        EP_COMMIT = f"repos/{TRK_REPO}/commits/{TRK_TAG}"
+        EP_COMMIT = f"repos/{TRK_REPO}/commits/refs/tags/{TRK_TAG}"
         EP_ISSUE = f"repos/{TRK_REPO}/issues/{TRK_ISSUE}"
         # Distinctive strings that must never reach any output surface.
         CONTRIB_SECRET = "UNIQUE-CONTRIBUTOR-TEXT-987654321"
@@ -838,8 +847,7 @@ def main():
                             "published_at": published, "id": 13579}}
 
         def commit_item(sha=TRK_SHA):
-            return {"json": {"sha": sha, "commit": {"message": "release"},
-                             "html_url": "https://github.com/owner/repo/commit/x"}}
+            return {"raw": sha + "\n"}
 
         def issue_item(body=CONTRIB_SECRET, state="open", number=TRK_ISSUE):
             doc = {"number": number, "state": state, "id": 987654321,
@@ -894,6 +902,10 @@ def main():
             ("issue text", ("--issue", "abc"), "positive issue number"),
             ("tag with space", ("--release", "v1 0"), "safe git tag name"),
             ("tag parent escape", ("--release", "../x"), "safe git tag name"),
+            ("tag dot component", ("--release", "foo/./v1"), "safe git tag name"),
+            ("tag empty component", ("--release", "foo//v1"), "safe git tag name"),
+            ("tag hidden component", ("--release", "foo/.v1"), "safe git tag name"),
+            ("tag lock component", ("--release", "foo/v1.lock/bar"), "safe git tag name"),
             ("short gate revision", ("--gate-revision", "f" * 12, "--passed", "1",
                                      "--total", "2"), "full lowercase hex"),
             ("total zero", ("--gate-revision", TRK_SHA, "--passed", "0",
@@ -940,6 +952,9 @@ def main():
         check("tracking pending list keeps the human in charge",
               len(doc["pending"]) >= 3
               and any("never closed" in item for item in doc["pending"]))
+        check("marker comparison stated as body-only",
+              any("issue body only" in item and "never updates that body" in item
+                  for item in doc["checked"]))
         cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30")
         check("tracking text output is human readable",
               cp.stdout.startswith("tracking preview (observation")
@@ -1069,7 +1084,7 @@ def main():
                    codes=(1,))
         check("release response naming another tag refused",
               "reports a different tag" in cp.stderr)
-        set_gh_fixtures(release_item(), {"json": {"sha": "not-a-sha"}}, issue_item())
+        set_gh_fixtures(release_item(), {"raw": "not-a-sha"}, issue_item())
         cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
                    codes=(1,))
         check("commit response without exact sha refused",
@@ -1103,6 +1118,13 @@ def main():
         cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
                    codes=(1,))
         check("malformed response refused", "not valid UTF-8 JSON" in cp.stderr)
+        set_gh_fixtures({"raw": "[" * 100000 + "]" * 100000}, commit_item(),
+                        issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("deeply nested JSON refused without a traceback",
+              "not valid UTF-8 JSON" in cp.stderr
+              and "Traceback" not in cp.stderr)
         set_gh_fixtures(release_item(), commit_item(),
                        issue_item(body="a" * 65537))
         cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
@@ -1126,6 +1148,13 @@ def main():
                   for call in calls))
         check("gh calls hit exactly the three read-only endpoints",
               [call[-1] for call in calls] == [EP_RELEASE, EP_COMMIT, EP_ISSUE])
+        check("every gh call pins an Accept header",
+              all("-H" in call for call in calls))
+        check("tag commit resolved via the fully qualified ref with the raw sha media type",
+              calls[1][calls[1].index("-H") + 1] == "Accept: application/vnd.github.sha")
+        check("release and issue calls request JSON",
+              all(call[call.index("-H") + 1] == "Accept: application/vnd.github+json"
+                  for call in (calls[0], calls[2])))
         cp = run([str(gh_stub), "api", "--hostname", "github.com",
                   "--method", "POST", EP_RELEASE], codes=(3,))
         check("stub gh refuses non-GET methods",
