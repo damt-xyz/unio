@@ -102,6 +102,23 @@ def sessions_dir(root):
     return path
 
 
+def parse_session_record(line, last):
+    """One archive line: the next cursor of a supported kind with a dict
+    payload. Anything else -- oversized, unterminated, unparseable,
+    unsupported or unordered -- is corruption, never skipped."""
+    if len(line) > RECORD_BOUND or not line.endswith(b'\n'):
+        raise ValueError('unterminated or oversized record')
+    rec = json.loads(line)
+    cur = rec.get('cursor') if isinstance(rec, dict) else None
+    if (type(cur) is not int or cur != last + 1
+            or rec.get('kind') not in ('agent_message', 'command_output', 'lifecycle', 'steer', 'archive_limit')
+            or not isinstance(rec.get('data'), dict)
+            or (rec['kind'] in ('agent_message', 'command_output')
+                and not isinstance(rec['data'].get('delta'), str))):
+        raise ValueError('unsupported or unordered record')
+    return rec
+
+
 def read_session_output(path, after=0, limit=100):
     safe_path(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -121,21 +138,12 @@ def read_session_output(path, after=0, limit=100):
                     break
                 size += len(line)
                 # Stop at the first unknown byte range. Never skip corruption.
-                if len(line) > RECORD_BOUND or not line.endswith(b'\n'):
-                    gap = truncated = True
-                    break
                 try:
-                    rec = json.loads(line)
-                    cur = rec.get('cursor') if isinstance(rec, dict) else None
-                    if (type(cur) is not int or cur != last + 1
-                            or rec.get('kind') not in ('agent_message', 'command_output', 'lifecycle', 'steer', 'archive_limit')
-                            or not isinstance(rec.get('data'), dict)
-                            or (rec['kind'] in ('agent_message', 'command_output')
-                                and not isinstance(rec['data'].get('delta'), str))):
-                        raise ValueError('unsupported or unordered record')
+                    rec = parse_session_record(line, last)
                 except (ValueError, UnicodeError, RecursionError):
                     gap = truncated = True
                     break
+                cur = rec['cursor']
                 last = cur
                 if rec['kind'] == 'archive_limit':
                     gap = truncated = True
@@ -1308,48 +1316,122 @@ def checkin_marker(request_id):
     return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
 
 
-def checkin_status_match(text, marker):
-    """The reply anchor: the first marker that begins a new output line (with
+def checkin_status_scan(text, marker, anchored):
+    """Ordered reply anchors: every marker that begins a new output line (with
     optional leading whitespace) as an exact standalone token. A marker
     quoted mid-line -- an echoed check-in question -- or extended into a
-    longer token is never this check-in's marker, so the search continues
-    past it."""
+    longer token is never this check-in's marker, so the scan continues
+    past it. The view's first character only counts as a line start when it
+    truly begins one (`anchored`), so a cropped tail can never manufacture a
+    reply."""
     if marker is None:
-        return None
-    for match in re.finditer(r'(?:^|\n)[ \t]*' + re.escape(marker), text):
-        # A word character, underscore or the marker's own hyphen directly
-        # after the token lengthens it; that occurrence is not the marker.
-        if re.match(r'[A-Za-z0-9_-]', text[match.end():]):
+        return
+    lead = r'(?:^|\n)' if anchored else r'\n'
+    for match in re.finditer(lead + r'[ \t]*' + re.escape(marker), text):
+        # A word character -- any Unicode letter, digit or underscore -- or
+        # the marker's own hyphen directly after the token lengthens it;
+        # that occurrence is not the marker.
+        if re.match(r'[\w-]', text[match.end():]):
             continue
+        yield match
+
+
+def checkin_status_match(text, marker, anchored=True):
+    """The first reply anchor of the bounded scan; None when there is none."""
+    for match in checkin_status_scan(text, marker, anchored):
         return match
     return None
 
 
-def checkin_status_text(text, marker):
+def checkin_status_text(text, marker, anchored=True):
     """Marker-led status text: the marker must begin a new output line (with
     optional leading whitespace) as an exact standalone token, so a marker
     quoted mid-line -- an echoed check-in question -- or lengthened into a
-    longer token is never a reply. A marker-only chunk, a marker still split
-    across deltas, or punctuation/formatting only is not yet a useful
-    check-in reply."""
-    match = checkin_status_match(text, marker)
-    if match is None or not any(ch.isalnum() for ch in text[match.end():]):
-        return None
-    return text[match.end() - len(marker):]
+    longer token is never a reply. The status itself is substantive text on
+    the marker's own line, and a marker alone on its line never masks a
+    later marker-led line, in the same or a later delta. The reply is that
+    single correlated line only -- never unrelated following lines. A marker
+    still split across deltas or followed by punctuation/formatting only is
+    not yet a useful check-in reply."""
+    for match in checkin_status_scan(text, marker, anchored):
+        line = text[match.end():].split('\n', 1)[0]
+        if not any(ch.isalnum() for ch in line):
+            continue
+        reply = text[match.end() - len(marker):]
+        end = reply.find('\n')
+        return reply if end < 0 else reply[:end]
+    return None
 
 
-def checkin_window(text, marker):
-    """Bounded window of assistant text since the acknowledgement: a marker
-    that already leads its own line stays anchored while the whole pending
-    region is short enough to still become the promised one-line reply;
-    anything else keeps only the unconfirmed-activity tail."""
+def checkin_retain(text, marker, anchored):
+    """Bounded retention of the pending view: a marker that already leads its
+    own line stays anchored while the whole pending region is short enough to
+    still become the promised one-line reply; anything else keeps only the
+    tail. The tail remembers whether its first character truly begins a line,
+    so clipping never manufactures a line start, even across deltas."""
     if len(text) <= CHECKIN_ACTIVITY_BOUND:
-        return text
-    match = checkin_status_match(text, marker)
+        return text, anchored
+    match = checkin_status_match(text, marker, anchored)
     if (match is not None and not any(ch.isalnum() for ch in text[match.end():])
             and len(text) - match.start() <= CHECKIN_ACTIVITY_BOUND):
-        return text[match.start():]
-    return text[-CHECKIN_ACTIVITY_BOUND:]
+        return text[match.start():], True
+    cut = len(text) - CHECKIN_ACTIVITY_BOUND
+    return text[cut:], text[cut - 1] == '\n'
+
+
+def checkin_display(view, anchored):
+    """Bounded display of the retained view: a tail that begins mid-line is
+    introduced by an ellipsis, so a cropped window itself can never be read
+    as the start of a fresh output line."""
+    if anchored or not view:
+        return view
+    return '\u2026' + view[1:]
+
+
+def checkin_archive_pass(path, key, offset, last, scan, consume):
+    """One bounded forward pass over the valid archive prefix: validates only
+    the bytes appended since the previous pass -- the whole file again when
+    it was replaced -- through the shared record validation, and hands every
+    valid record past `scan` to `consume` in order until it asks to stop. The
+    pass never advances past an unknown byte range, so corruption is never
+    skipped, and it stays bounded by the archive and record byte caps. A
+    file already seen that was replaced or shrank below the validated
+    prefix is a different archive: the pass reads nothing and reports the
+    change, so the caller rejects correlation conservatively."""
+    safe_path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.getuid() or st.st_mode & 0o077):
+            raise Refusal('unsafe output file')
+        identity = (st.st_dev, st.st_ino)
+        if key is not None and (identity != key or st.st_size < offset):
+            return key, offset, last, True
+        if identity != key or st.st_size < offset:
+            key, offset, last = identity, 0, 0
+        with os.fdopen(fd, 'rb') as stream:
+            fd = None
+            stream.seek(offset)
+            size = offset
+            while size < ARCHIVE_BOUND:
+                line = stream.readline(min(RECORD_BOUND + 1, ARCHIVE_BOUND - size))
+                if not line:
+                    break
+                # Stop at the first unknown byte range. Never skip corruption.
+                try:
+                    rec = parse_session_record(line, last)
+                except (ValueError, UnicodeError, RecursionError):
+                    break
+                size += len(line)
+                offset = size
+                last = rec['cursor']
+                if rec['cursor'] > scan and not consume(rec):
+                    break
+        return key, offset, last, False
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
@@ -1360,7 +1442,43 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
     ack_cursor = None
     intent_seen = False
     activity = None
-    scan, text = after, ''
+    observed = None
+    scan = after
+    # The retained view is bounded and remembers whether its first character
+    # truly begins a line; classification always runs on the full pending
+    # view BEFORE any clipping, so a long reply or a mid-line quote is judged
+    # on the real line structure, never on a cropped window.
+    view, anchored, key, offset, last = '', True, None, 0, 0
+
+    def consume(rec):
+        nonlocal ack_cursor, intent_seen, activity, view, anchored, observed
+        if ack_cursor is None:
+            # The acknowledgement must be the exact native record for these bytes.
+            if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
+                return True
+            state = rec['data'].get('state')
+            if state == 'intent' and rec['data'].get('sha256') == sent_sha:
+                intent_seen = True
+            elif state == 'accepted' and intent_seen:
+                ack_cursor = rec['cursor']
+        elif rec['kind'] == 'agent_message':
+            # A stream can hold only the marker so far: without status text
+            # after it there is no useful reply yet, so the bounded wait
+            # continues and the partial output stays activity. Caller-owned
+            # --file bytes stay intact, and the transport attaches no
+            # response to this request, so assistant text -- even an exact
+            # echo inside unrelated output -- is unconfirmed activity, never
+            # a claimed reply.
+            view += rec['data'].get('delta', '')
+            status = checkin_status_text(view, marker, anchored)
+            if status is not None:
+                observed = {'state': 'observed', 'cursor': rec['cursor'],
+                            'text': status[:CHECKIN_ACTIVITY_BOUND]}
+                return False
+            view, anchored = checkin_retain(view, marker, anchored)
+            activity = {'cursor': rec['cursor'], 'text': checkin_display(view, anchored)}
+        return True
+
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1369,41 +1487,22 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
         if not os.path.lexists(output_file):
             continue
         # A busy stream pages the acknowledgement away from the reply, so
-        # each poll consumes only unread records: full pages -- bounded by
-        # rows or bytes -- advance a high-water cursor and every record is
-        # examined exactly once, never rescanned from the start. A gap stops
-        # the validated prefix, so no reply is ever matched across one.
-        while True:
-            records, _, last, _, _ = read_session_output(output_file, after=scan, limit=500)
-            for rec in records:
-                if ack_cursor is None:
-                    # The acknowledgement must be the exact native record for these bytes.
-                    if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
-                        continue
-                    state = rec['data'].get('state')
-                    if state == 'intent' and rec['data'].get('sha256') == sent_sha:
-                        intent_seen = True
-                    elif state == 'accepted' and intent_seen:
-                        ack_cursor = rec['cursor']
-                elif rec['kind'] == 'agent_message':
-                    # A stream can hold only the marker so far: without status
-                    # text after it there is no useful reply yet, so the bounded
-                    # wait continues and the partial output stays activity.
-                    # Caller-owned --file bytes stay intact, and the transport
-                    # attaches no response to this request, so assistant text --
-                    # even an exact echo inside unrelated output -- is unconfirmed
-                    # activity, never a claimed reply.
-                    text = checkin_window(text + rec['data'].get('delta', ''), marker)
-                    activity = {'cursor': rec['cursor'], 'text': text}
-                    status = checkin_status_text(text, marker)
-                    if status is not None:
-                        return {'state': 'observed', 'cursor': rec['cursor'],
-                                'text': status}
-            if not records:
-                break
-            scan = records[-1]['cursor']
-            if scan >= last:
-                break
+        # each poll makes one bounded forward pass that consumes only the
+        # records appended since the previous pass: every record is examined
+        # exactly once, never rescanned from the start, and an invalid byte
+        # range stops the validated prefix, so no reply is ever matched
+        # across one. A file that was already seen and then replaced or
+        # shrunk is a different archive -- an ack from the previous one can
+        # never confirm a reply in it -- so correlation stops as Unknown.
+        key, offset, last, replaced = checkin_archive_pass(output_file, key, offset, last, scan, consume)
+        if replaced:
+            break
+        # The scan floor never drops, and never below the original --after,
+        # so a small or partially written archive cannot replay records.
+        if last > scan:
+            scan = last
+        if observed is not None:
+            return observed
         # A finished turn will not reply; stop instead of claiming one later.
         try:
             fresh = session_binding(args, manifest)
