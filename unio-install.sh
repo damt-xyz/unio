@@ -53624,10 +53624,10 @@ cmd_integrations() {
   local pplx_file="$adapters_dir/perplexity-worker.py"
   local copilot_file="$adapters_dir/copilot-worker.py"
   local agy_file="$adapters_dir/antigravity-worker.py"
-  local vibe_role="implementation worker (Mistral Vibe 2.26.1; pinned GLM 5.3 / Mistral Medium 3.5, high effort)"
+  local vibe_role="implementation worker (Mistral Vibe; your installed tool's own version, model and effort settings apply)"
   local pplx_role="research and code-proposal adapter (Perplexity Pro web; proposals need a separate implementation agent)"
   local copilot_role="routine proposal worker (GitHub Copilot Free / Auto Balance; no local or BYOK models)"
-  local agy_role="implementation worker (Antigravity CLI 1.3.5; pinned Gemini 3.8 Flash high/medium/low, truthful terminal verdict)"
+  local agy_role="implementation worker (Antigravity; your installed tool's own version, model and effort selectors apply)"
   local vibe_installed=false pplx_installed=false copilot_installed=false agy_installed=false
   if [ -f "$vibe_file" ] && [ ! -L "$vibe_file" ]; then vibe_installed=true; fi
   if [ -f "$pplx_file" ] && [ ! -L "$pplx_file" ]; then pplx_installed=true; fi
