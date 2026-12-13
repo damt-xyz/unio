@@ -22,6 +22,17 @@ still references its transitive suites instead of rerunning them, and it is
 exercised against synthetic fixtures (an unregistered suite, a missing
 nested reference) before it is trusted on the real tree.
 
+Coverage only counts real invocations. A direct registration is the script
+operand of a gate command shape the catalogue actually uses ("bash
+<script>", "python3 [-B] <script>"); an argv element that merely names a
+suite (an echo message) is text, not execution. A wrapper reference is an
+invocation line — python3 or bash with the suite as its script operand,
+including command-substitution forms like out=$(python3 -B "$HERE/x.py"
+2>&1) and variable-prefixed paths like python3
+"$QUALITY_REPO/tests/x.py"; comment lines and echo text never count. The
+inventory also reports a directly registered suite whose file has vanished
+and a nested suite that is executed directly as well (double execution).
+
 Correction regressions (review 2026-11-16, REQUEST-CHANGES): a catalogue
 override can never print the canonical full-gate success string; an outer
 QUALITY_TIMINGS file survives nested gate runs (including a nested real
@@ -31,6 +42,7 @@ without touching unrelated processes.
 """
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -122,22 +134,73 @@ def marker_command(cid, marker, lanes):
     return {"id": cid, "argv": ["touch", str(marker)], "lanes": lanes}
 
 
+# Direct gate command shapes the catalogue actually uses: "bash <script>"
+# and "python3 [-B] <script>". Any other argv — echo, touch, a -c command
+# string — runs no suite file, so it can never register one.
+DIRECT_RUNNERS = ("bash", "python3", "python")
+# A wrapper invocation line: python3 (or bash) with optional dash flags,
+# then one non-space token for the script. Matches plain invocations,
+# command substitutions like out=$(python3 -B "$HERE/x.py" 2>&1) and
+# variable-prefixed paths like "$QUALITY_REPO/tests/x.py".
+WRAPPER_CALL = re.compile(r"\b(?:bash|python3?)\b(?:\s+-{1,2}[\w-]+)*\s+(\S+)")
+
+
+def direct_suite_path(entry):
+    """The script path a catalogue entry runs directly, or None.
+
+    Pragmatic shape recognition, not a shell parser: the runner program
+    must be bash or python3/python, dash flags are skipped, and the first
+    remaining argument is the script operand. An argument that merely
+    names a suite (echo text) never reaches that position.
+    """
+    argv = entry["argv"]
+    if not argv or argv[0] not in DIRECT_RUNNERS:
+        return None
+    rest = argv[1:]
+    while rest and rest[0].startswith("-"):
+        rest = rest[1:]
+    return rest[0] if rest else None
+
+
+def wrapper_references(wrapper_text, suite):
+    """True when a wrapper line invokes the suite, not merely mentions it.
+
+    Comment lines and echo text never count. Any other line counts when it
+    carries a recognized invocation whose script token ends with the suite
+    path — the forms the tracked wrappers actually use.
+    """
+    name = suite.rsplit("/", 1)[-1]
+    for raw in wrapper_text.splitlines():
+        line = raw.strip()
+        if (not line or line.startswith("#")
+                or line.split(None, 1)[0] == "echo"):
+            continue
+        for match in WRAPPER_CALL.finditer(line):
+            candidate = match.group(1).strip("\"'")
+            if candidate == name or candidate.endswith("/" + name):
+                return True
+    return False
+
+
 def inventory_problems(tests_dir, catalogue_path, wrapper_nested, standalone_opt_in):
     """Suites in tests_dir that no gate line reaches, and stale references.
 
-    A tests/unio-*.py or .sh suite is reachable when the catalogue registers
-    it directly, when a registered wrapper runs it transitively (the wrapper
-    must still exist and still reference it — checked, never rerun), or when
-    it is explicitly documented as a standalone opt-in suite.
+    A tests/unio-*.py or .sh suite is reachable when the catalogue runs it
+    directly under a recognized command shape (bash or python3 [-B], never
+    an echo argument), when a registered wrapper invokes it transitively on
+    a real, non-comment, non-echo invocation line (checked, never rerun), or
+    when it is explicitly documented as a standalone opt-in suite. A
+    directly registered suite whose file has vanished, and a nested suite
+    that the catalogue also executes directly, are reported as problems.
     """
     problems = []
     suites = sorted("tests/" + p.name for p in tests_dir.glob("unio-*.py"))
     suites += sorted("tests/" + p.name for p in tests_dir.glob("unio-*.sh"))
     registered = set()
     for entry in json.loads(Path(catalogue_path).read_text(encoding="utf-8"))["commands"]:
-        for arg in entry["argv"]:
-            if arg.startswith("tests/"):
-                registered.add(arg)
+        script = direct_suite_path(entry)
+        if script and script.startswith("tests/"):
+            registered.add(script)
     covered = set()
     for wrapper, nested in wrapper_nested.items():
         wrapper_path = tests_dir / wrapper.rsplit("/", 1)[-1]
@@ -150,11 +213,16 @@ def inventory_problems(tests_dir, catalogue_path, wrapper_nested, standalone_opt
             for suite in nested:
                 if not (tests_dir / suite.rsplit("/", 1)[-1]).exists():
                     problems.append(f"nested suite {suite} of wrapper {wrapper} is missing")
-                elif suite.rsplit("/", 1)[-1] not in text:
+                elif not wrapper_references(text, suite):
                     problems.append(f"wrapper {wrapper} no longer references "
                                     f"nested suite {suite}")
                 else:
                     covered.add(suite)
+    for suite in sorted(registered):
+        if not (tests_dir / suite.rsplit("/", 1)[-1]).exists():
+            problems.append(f"registered suite {suite} no longer exists")
+    for suite in sorted(covered & registered):
+        problems.append(f"nested suite {suite} is also executed directly")
     for suite, note in standalone_opt_in.items():
         if not (tests_dir / suite.rsplit("/", 1)[-1]).exists():
             problems.append(f"documented opt-in suite {suite} is missing ({note})")
@@ -248,6 +316,110 @@ def main():
             {})
         check("a wrapper that dropped its nested reference is detected",
               any("no longer references" in p for p in problems), problems)
+
+        print("inventory: echo text and comment lines cannot fake coverage")
+        echo_dir = root / "inventory echo tests"
+        echo_dir.mkdir()
+        (echo_dir / "unio-echo-unused.py").write_text("pass\n")
+        (echo_dir / "unio-echo-live.py").write_text("pass\n")
+        echo_catalogue = root / "inventory echo catalogue.json"
+        echo_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [
+                {"id": "mention", "argv": ["echo", "tests/unio-echo-unused.py"],
+                 "lanes": ["alpha"]},
+                {"id": "run", "argv": ["python3", "-B", "tests/unio-echo-live.py"],
+                 "lanes": ["alpha"]},
+            ],
+        }))
+        problems = inventory_problems(echo_dir, echo_catalogue, {}, {})
+        check("an echo argument does not register a suite",
+              problems == ["suite tests/unio-echo-unused.py is reached by no gate "
+                           "command, wrapper or documented opt-in"], problems)
+        comment_dir = root / "inventory comment tests"
+        comment_dir.mkdir()
+        (comment_dir / "unio-comment-wrapper.sh").write_text(
+            '# python3 "$HERE/unio-comment-inner.py"\n'
+            'echo "python3 unio-comment-inner.py"\n')
+        (comment_dir / "unio-comment-inner.py").write_text("pass\n")
+        comment_catalogue = root / "inventory comment catalogue.json"
+        comment_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [{"id": "wrap",
+                          "argv": ["bash", "tests/unio-comment-wrapper.sh"],
+                          "lanes": ["alpha"]}],
+        }))
+        problems = inventory_problems(
+            comment_dir, comment_catalogue,
+            {"tests/unio-comment-wrapper.sh": ["tests/unio-comment-inner.py"]}, {})
+        check("a comment-only or echo-only wrapper mention is not a reference",
+              any("no longer references" in p for p in problems), problems)
+
+        print("inventory: real wrapper invocation forms are recognized")
+        forms_dir = root / "inventory forms tests"
+        forms_dir.mkdir()
+        (forms_dir / "unio-forms-wrapper.sh").write_text(
+            '# python3 "$HERE/unio-forms-echoed.py"\n'
+            'echo "python3 unio-forms-echoed.py"\n'
+            'out=$(python3 -B "$HERE/unio-forms-substituted.py" 2>&1) || rc=$?\n'
+            'python3 "$QUALITY_REPO/tests/unio-forms-plain.py"\n')
+        for name in ("unio-forms-substituted.py", "unio-forms-plain.py",
+                     "unio-forms-echoed.py"):
+            (forms_dir / name).write_text("pass\n")
+        forms_catalogue = root / "inventory forms catalogue.json"
+        forms_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [{"id": "wrap",
+                          "argv": ["bash", "tests/unio-forms-wrapper.sh"],
+                          "lanes": ["alpha"]}],
+        }))
+        problems = inventory_problems(
+            forms_dir, forms_catalogue,
+            {"tests/unio-forms-wrapper.sh": ["tests/unio-forms-substituted.py",
+                                            "tests/unio-forms-plain.py"]}, {})
+        check("command-substitution and variable-prefixed invocations count",
+              problems == ["suite tests/unio-forms-echoed.py is reached by no gate "
+                           "command, wrapper or documented opt-in"], problems)
+
+        print("inventory: stale and doubly executed registrations are detected")
+        stale_dir = root / "inventory stale tests"
+        stale_dir.mkdir()
+        (stale_dir / "unio-stale-live.py").write_text("pass\n")
+        stale_catalogue = root / "inventory stale catalogue.json"
+        stale_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [
+                {"id": "gone", "argv": ["python3", "-B", "tests/unio-stale-gone.py"],
+                 "lanes": ["alpha"]},
+                {"id": "live", "argv": ["python3", "-B", "tests/unio-stale-live.py"],
+                 "lanes": ["alpha"]},
+            ],
+        }))
+        problems = inventory_problems(stale_dir, stale_catalogue, {}, {})
+        check("a registered suite whose file has vanished is reported",
+              problems == ["registered suite tests/unio-stale-gone.py "
+                           "no longer exists"], problems)
+        dup_dir = root / "inventory duplicate tests"
+        dup_dir.mkdir()
+        (dup_dir / "unio-dup-wrapper.sh").write_text(
+            'python3 -B "$HERE/unio-dup-inner.py"\n')
+        (dup_dir / "unio-dup-inner.py").write_text("pass\n")
+        dup_catalogue = root / "inventory duplicate catalogue.json"
+        dup_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [
+                {"id": "wrap", "argv": ["bash", "tests/unio-dup-wrapper.sh"],
+                 "lanes": ["alpha"]},
+                {"id": "again", "argv": ["python3", "-B", "tests/unio-dup-inner.py"],
+                 "lanes": ["alpha"]},
+            ],
+        }))
+        problems = inventory_problems(
+            dup_dir, dup_catalogue,
+            {"tests/unio-dup-wrapper.sh": ["tests/unio-dup-inner.py"]}, {})
+        check("a nested suite also executed directly is reported",
+              problems == ["nested suite tests/unio-dup-inner.py "
+                           "is also executed directly"], problems)
 
         print("planted drift is caught by the baseline comparison")
         check("an omitted command is detected",

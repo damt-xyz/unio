@@ -16,3 +16,10 @@ quality-coverage, `unio-probes.sh` → index-lock; never rerun), and
 `tests/unio-rust-worker-supervisor.py` is documented standalone opt-in with
 a Cargo prerequisite (no normal Rust dependency). VALIDATION-MATRIX.md drops
 brittle prose counts in favour of `--list` as the authoritative listing.
+Follow-up (GATE-REACH-37): the inventory now counts only real invocations —
+direct registration requires the script operand of a `bash`/`python3 [-B]`
+gate command (an `echo` argument is text, not execution) and a wrapper
+reference must be a non-comment, non-echo invocation line (including
+`$(python3 -B "$HERE/x.py" 2>&1)` and `python3
+"$QUALITY_REPO/tests/x.py"` forms) — and it reports stale direct
+registrations plus nested suites that are also executed directly.
