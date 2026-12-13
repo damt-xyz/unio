@@ -1316,16 +1316,16 @@ def checkin_marker(request_id):
     return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
 
 
-def checkin_status_match(text, marker, anchored=True):
-    """The reply anchor: the first marker that begins a new output line (with
+def checkin_status_scan(text, marker, anchored):
+    """Ordered reply anchors: every marker that begins a new output line (with
     optional leading whitespace) as an exact standalone token. A marker
     quoted mid-line -- an echoed check-in question -- or extended into a
-    longer token is never this check-in's marker, so the search continues
+    longer token is never this check-in's marker, so the scan continues
     past it. The view's first character only counts as a line start when it
     truly begins one (`anchored`), so a cropped tail can never manufacture a
     reply."""
     if marker is None:
-        return None
+        return
     lead = r'(?:^|\n)' if anchored else r'\n'
     for match in re.finditer(lead + r'[ \t]*' + re.escape(marker), text):
         # A word character -- any Unicode letter, digit or underscore -- or
@@ -1333,6 +1333,12 @@ def checkin_status_match(text, marker, anchored=True):
         # that occurrence is not the marker.
         if re.match(r'[\w-]', text[match.end():]):
             continue
+        yield match
+
+
+def checkin_status_match(text, marker, anchored=True):
+    """The first reply anchor of the bounded scan; None when there is none."""
+    for match in checkin_status_scan(text, marker, anchored):
         return match
     return None
 
@@ -1342,16 +1348,19 @@ def checkin_status_text(text, marker, anchored=True):
     optional leading whitespace) as an exact standalone token, so a marker
     quoted mid-line -- an echoed check-in question -- or lengthened into a
     longer token is never a reply. The status itself is substantive text on
-    the marker's own line: a marker alone followed by an unrelated line is
-    not a reply, and a marker still split across deltas or followed by
-    punctuation/formatting only is not yet a useful check-in reply."""
-    match = checkin_status_match(text, marker, anchored)
-    if match is None:
-        return None
-    line = text[match.end():].split('\n', 1)[0]
-    if not any(ch.isalnum() for ch in line):
-        return None
-    return text[match.end() - len(marker):]
+    the marker's own line, and a marker alone on its line never masks a
+    later marker-led line, in the same or a later delta. The reply is that
+    single correlated line only -- never unrelated following lines. A marker
+    still split across deltas or followed by punctuation/formatting only is
+    not yet a useful check-in reply."""
+    for match in checkin_status_scan(text, marker, anchored):
+        line = text[match.end():].split('\n', 1)[0]
+        if not any(ch.isalnum() for ch in line):
+            continue
+        reply = text[match.end() - len(marker):]
+        end = reply.find('\n')
+        return reply if end < 0 else reply[:end]
+    return None
 
 
 def checkin_retain(text, marker, anchored):
@@ -1385,7 +1394,10 @@ def checkin_archive_pass(path, key, offset, last, scan, consume):
     it was replaced -- through the shared record validation, and hands every
     valid record past `scan` to `consume` in order until it asks to stop. The
     pass never advances past an unknown byte range, so corruption is never
-    skipped, and it stays bounded by the archive and record byte caps."""
+    skipped, and it stays bounded by the archive and record byte caps. A
+    file already seen that was replaced or shrank below the validated
+    prefix is a different archive: the pass reads nothing and reports the
+    change, so the caller rejects correlation conservatively."""
     safe_path(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -1394,6 +1406,8 @@ def checkin_archive_pass(path, key, offset, last, scan, consume):
                 or st.st_uid != os.getuid() or st.st_mode & 0o077):
             raise Refusal('unsafe output file')
         identity = (st.st_dev, st.st_ino)
+        if key is not None and (identity != key or st.st_size < offset):
+            return key, offset, last, True
         if identity != key or st.st_size < offset:
             key, offset, last = identity, 0, 0
         with os.fdopen(fd, 'rb') as stream:
@@ -1414,7 +1428,7 @@ def checkin_archive_pass(path, key, offset, last, scan, consume):
                 last = rec['cursor']
                 if rec['cursor'] > scan and not consume(rec):
                     break
-        return key, offset, last
+        return key, offset, last, False
     finally:
         if fd is not None:
             os.close(fd)
@@ -1477,9 +1491,16 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
         # records appended since the previous pass: every record is examined
         # exactly once, never rescanned from the start, and an invalid byte
         # range stops the validated prefix, so no reply is ever matched
-        # across one.
-        key, offset, last = checkin_archive_pass(output_file, key, offset, last, scan, consume)
-        scan = last
+        # across one. A file that was already seen and then replaced or
+        # shrunk is a different archive -- an ack from the previous one can
+        # never confirm a reply in it -- so correlation stops as Unknown.
+        key, offset, last, replaced = checkin_archive_pass(output_file, key, offset, last, scan, consume)
+        if replaced:
+            break
+        # The scan floor never drops, and never below the original --after,
+        # so a small or partially written archive cannot replay records.
+        if last > scan:
+            scan = last
         if observed is not None:
             return observed
         # A finished turn will not reply; stop instead of claiming one later.

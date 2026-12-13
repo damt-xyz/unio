@@ -615,9 +615,9 @@ def regressions():
             self.assertIsNone(status(echo, marker))
             self.assertIsNone(status(echo + marker, marker))
             # The marker leads its own output line, with optional leading whitespace.
-            reply = marker + ' still on the assigned turn\n'
-            self.assertEqual(status(reply, marker), reply)
-            self.assertEqual(status('intro\n  ' + reply, marker), reply)
+            reply = marker + ' still on the assigned turn'
+            self.assertEqual(status(reply + '\n', marker), reply)
+            self.assertEqual(status('intro\n  ' + reply + '\n', marker), reply)
             # A marker split across deltas or without substantive status is not yet a reply.
             self.assertIsNone(status('line\n' + marker, marker))
             self.assertIsNone(status('line\n' + marker + ' -\n', marker))
@@ -635,7 +635,7 @@ def regressions():
             # A longer token elsewhere is not the marker, so it never masks
             # a later genuine marker-led reply line.
             self.assertEqual(status('line\n' + marker + 'X typo\n' + marker + ' still on turn\n', marker),
-                             marker + ' still on turn\n')
+                             marker + ' still on turn')
 
         def test_unicode_extended_marker_token_is_never_a_reply(self):
             status = m['checkin_status_text']
@@ -648,8 +648,8 @@ def regressions():
                     self.assertIsNone(status('line\n' + marker + extension + ' still working\n', marker))
             for separator in (':', ',', ' \u2014 '):
                 with self.subTest(separator=separator):
-                    reply = marker + separator + 'still on the assigned turn\n'
-                    self.assertEqual(status('line\n' + reply, marker), reply)
+                    reply = marker + separator + 'still on the assigned turn'
+                    self.assertEqual(status('line\n' + reply + '\n', marker), reply)
 
         def test_status_must_share_the_markers_own_line(self):
             status = m['checkin_status_text']
@@ -657,9 +657,30 @@ def regressions():
             # A marker alone followed by an unrelated line is not a reply:
             # the substantive status must sit on the marker's own line.
             self.assertIsNone(status('line\n' + marker + '\nunrelated chatter\n', marker))
-            # A split marker/status pair on a single line is a reply.
+            # A split marker/status pair on a single line is a reply, shown
+            # as that single correlated line only.
             self.assertEqual(status('line\n' + marker + ' still\nworking\n', marker),
-                             marker + ' still\nworking\n')
+                             marker + ' still')
+
+        def test_marker_alone_never_masks_a_later_marker_led_line(self):
+            status = m['checkin_status_text']
+            marker = 'ci-abc123def456'
+            # A marker alone on its line is not yet a reply, but it never
+            # masks a later marker-led line with status in the same view.
+            self.assertEqual(status(marker + '\n' + marker + ' still on turn\n', marker),
+                             marker + ' still on turn')
+            self.assertEqual(status('line\n' + marker + '\n' + marker + ' drafting\n', marker),
+                             marker + ' drafting')
+
+        def test_reply_displays_only_the_single_correlated_line(self):
+            status = m['checkin_status_text']
+            marker = 'ci-abc123def456'
+            # The reply is the marker's own line only; unrelated following
+            # lines are never displayed as part of the reply.
+            self.assertEqual(status(marker + ' status\nunrelated following line\n', marker),
+                             marker + ' status')
+            self.assertEqual(status('line\n  ' + marker + ' drafting\nnext line\n', marker),
+                             marker + ' drafting')
 
         def test_classification_runs_before_clipping(self):
             # A genuine marker-led reply longer than the display bound is
@@ -718,6 +739,96 @@ def regressions():
             self.assertEqual(result['state'], 'unknown')
             self.assertEqual(result['activity']['text'], marker + '\nunrelated chatter\n')
 
+        def test_marker_alone_delta_then_marker_led_status_delta(self):
+            # End to end: a marker alone in one delta never masks the
+            # marker-led status line of a later delta.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            raw = (self.busy_rows(marker, 0, 40)
+                   + json.dumps({'cursor': 3, 'kind': 'agent_message',
+                                 'data': {'delta': marker + '\n'}}) + '\n'
+                   + json.dumps({'cursor': 4, 'kind': 'agent_message',
+                                 'data': {'delta': marker + ' still on the assigned turn\n'}}) + '\n')
+            result = self.busy_checkin(raw, marker)
+            self.assertEqual(result, {'state': 'observed', 'cursor': 4,
+                                      'text': marker + ' still on the assigned turn'})
+
+        def test_reply_shows_only_the_correlated_line_end_to_end(self):
+            # End to end: the observed reply is the single correlated line,
+            # never the unrelated line that follows it.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            result = self.busy_checkin(self.busy_rows(marker, 0, 40,
+                                                      marker + ' status\nunrelated following line\n'), marker)
+            self.assertEqual(result['state'], 'observed')
+            self.assertEqual(result['text'], marker + ' status')
+
+        def test_replaced_or_shrunk_archive_stops_correlation_as_unknown(self):
+            # End to end: once polling has seen the file, a replacement or an
+            # observed shrink is a different archive -- an ack from the
+            # previous one never confirms the reply in the new one.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            self.archive('active')
+            output = self.root / 'coord/sessions/sess-test.output.jsonl'
+            head = self.busy_rows(marker, 0, 40)
+            reply = json.dumps({'cursor': 1, 'kind': 'agent_message',
+                                'data': {'delta': marker + ' still on the assigned turn\n'}}) + '\n'
+            for mode in ('replaced', 'shrunk'):
+                with self.subTest(mode=mode):
+                    output.write_text(head); output.chmod(0o600)
+                    def binding(*args, mode=mode):
+                        if mode == 'replaced':
+                            tmp = output.with_suffix('.tmp')
+                            tmp.write_text(reply); tmp.chmod(0o600)
+                            os.replace(tmp, output)
+                        else:
+                            output.write_text(reply); output.chmod(0o600)
+                        return {'state': 'active'}
+                    with patch.dict(g, session_binding=binding):
+                        result = m['checkin_reply'](self.args('checkin'),
+                                                    self.root / 'coord/.locks/none.json',
+                                                    'sess-test', 0, 'req', 0.5, marker, 'asking\n')
+                    self.assertEqual(result['state'], 'unknown')
+                    self.assertNotIn('activity', result)
+
+        def test_scan_floor_never_drops_below_original_after(self):
+            # A partially written archive below --after never drops the scan
+            # floor, so records at or below the original --after -- including
+            # an ack pair and a marker-led reply -- are never replayed into a
+            # claimed correlation, while a reply past the floor with its own
+            # ack is still observed.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            sent_sha = hashlib.sha256(b'asking\n').hexdigest()
+            self.archive('active')
+            output = self.root / 'coord/sessions/sess-test.output.jsonl'
+            head = self.busy_rows(marker, 1, 40)
+            output.write_text(head); output.chmod(0o600)
+            def row(cursor, kind, data):
+                return json.dumps({'cursor': cursor, 'kind': kind, 'data': data}) + '\n'
+            reply = lambda cursor: row(cursor, 'agent_message',
+                                       {'delta': marker + ' still on the assigned turn\n'})
+            cases = (
+                ('ack-below-floor',
+                 row(4, 'steer', {'request_id': 'req', 'sha256': sent_sha, 'state': 'intent'})
+                 + row(5, 'steer', {'request_id': 'req', 'state': 'accepted'})
+                 + reply(6), 'unknown'),
+                ('reply-past-floor',
+                 row(4, 'command_output', {'delta': 'x' * 40})
+                 + row(5, 'command_output', {'delta': 'x' * 40})
+                 + row(6, 'steer', {'request_id': 'req', 'sha256': sent_sha, 'state': 'intent'})
+                 + row(7, 'steer', {'request_id': 'req', 'state': 'accepted'})
+                 + reply(8), 'observed'),
+            )
+            for name, grown, expected in cases:
+                with self.subTest(case=name):
+                    output.write_text(head); output.chmod(0o600)
+                    def binding(*args, grown=grown):
+                        output.write_text(head + grown); output.chmod(0o600)
+                        return {'state': 'active'}
+                    with patch.dict(g, session_binding=binding):
+                        result = m['checkin_reply'](self.args('checkin'),
+                                                    self.root / 'coord/.locks/none.json',
+                                                    'sess-test', 5, 'req', 0.5, marker, 'asking\n')
+                    self.assertEqual(result['state'], expected)
+
         def busy_rows(self, marker, count, size, reply=None):
             """Ack rows, then a busy run of command output, then the reply."""
             sent_sha = hashlib.sha256(b'asking\n').hexdigest()
@@ -742,7 +853,7 @@ def regressions():
             result = self.busy_checkin(self.busy_rows(marker, 510, 40,
                                                       marker + ' still on the assigned turn\n'), marker)
             self.assertEqual(result, {'state': 'observed', 'cursor': 513,
-                                       'text': marker + ' still on the assigned turn\n'})
+                                       'text': marker + ' still on the assigned turn'})
 
         def test_byte_full_page_before_reply_is_observed(self):
             # The page bound cuts by bytes long before 500 rows: 25 x 60 KiB.
@@ -766,7 +877,7 @@ def regressions():
             result = m['checkin_reply'](self.args('checkin'), self.root / 'coord/.locks/none.json',
                                         'sess-test', 0, 'req', 1.0, marker, 'asking\n')
             self.assertEqual(result, {'state': 'observed', 'cursor': 501,
-                                       'text': marker + ' still on the assigned turn\n'})
+                                       'text': marker + ' still on the assigned turn'})
 
         def test_busy_stream_without_exact_ack_stays_unknown(self):
             # Without the accepted record the reply is never correlated, and
@@ -1360,7 +1471,7 @@ def main():
                                          '--wait', '5', '--json').stdout)
             assert streamed['checkin'] == {'request_id': 'ci-stream', 'state': 'accepted'}
             assert streamed['reply']['state'] == 'observed'
-            assert streamed['reply']['text'] == stream_marker + ' still on the assigned turn after the marker\n'
+            assert streamed['reply']['text'] == stream_marker + ' still on the assigned turn after the marker'
             h.terminate()
             h.start('hold', extra={'FAKE_STEER_REPLY_STREAM': 'marker_only'})
             mark_marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:ci-mark').hexdigest()[:12]
@@ -1384,7 +1495,7 @@ def main():
                                        '--wait', '5', '--json').stdout)
             assert echoed['checkin'] == {'request_id': 'ci-echo', 'state': 'accepted'}
             assert echoed['reply']['state'] == 'observed'
-            assert echoed['reply']['text'] == echo_marker + ' finishing the assigned turn\n'
+            assert echoed['reply']['text'] == echo_marker + ' finishing the assigned turn'
             h.terminate()
             print('ok an echoed question stays unconfirmed while a later marker-led reply is observed', flush=True)
 
@@ -1398,7 +1509,7 @@ def main():
                                      '--wait', '5', '--json').stdout)
             assert busy['checkin'] == {'request_id': 'ci-busy', 'state': 'accepted'}
             assert busy['reply']['state'] == 'observed'
-            assert busy['reply']['text'] == busy_marker + ' still on the assigned turn\n'
+            assert busy['reply']['text'] == busy_marker + ' still on the assigned turn'
             assert busy['follow'] == 'unio session output mock --after ' + str(busy['reply']['cursor'])
             h.terminate()
             print('ok busy-stream check-in observes a reply beyond the first output page', flush=True)
@@ -1592,7 +1703,8 @@ def main():
             ack_recs = [r for r in vci_out['records'] if r['kind'] == 'steer' and r['data'].get('state') == 'accepted']
             assert ack_recs and vci['reply']['cursor'] > ack_recs[-1]['cursor']
             reply_recs = [r for r in vci_out['records'] if r['kind'] == 'agent_message' and r['cursor'] > ack_recs[-1]['cursor']]
-            assert ''.join(r['data']['delta'] for r in reply_recs) == vci['reply']['text']
+            # The displayed reply is the single correlated line of those records.
+            assert ''.join(r['data']['delta'] for r in reply_recs).split('\n', 1)[0] == vci['reply']['text']
             ci_msgs = [m for m in h.vibe_messages()[before_ci:] if m.get('method') == 'turn/steer']
             assert len(ci_msgs) == 1 and 'one short line' in ci_msgs[0]['params']['message'][0]['text']
             # Text mode labels acknowledgement and reply separately with a copyable follow command.
