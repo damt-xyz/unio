@@ -53621,6 +53621,29 @@ cmd_sync() { # after merges: bring base's new work into worker branches
   done
 }
 
+wt_summary() { # $1 = worker path; sets WT_BRANCH/WT_UNC; 0 = readable worktree
+  # One machine-readable call per worker: git status --porcelain=v2 --branch
+  # reports the branch and every uncommitted entry (tracked, untracked and
+  # renames each count once), streamed line by line, nothing stored. A folder
+  # without a .git entry is not a worktree (it would otherwise inherit an
+  # enclosing repository's status) and an unreadable worktree prints no
+  # branch header; both return 1 so the caller shows ? (Unknown) instead of
+  # a guessed zero or a raw Git error.
+  WT_BRANCH='?' WT_UNC='?'
+  [ -e "$1/.git" ] || return 1
+  local unc=0 seen=0 line
+  while IFS= read -r line; do
+    case "$line" in
+      '# branch.head '*) WT_BRANCH=${line#"# branch.head "}; seen=1 ;;
+      '#'*) ;;
+      *) unc=$((unc + 1)) ;;
+    esac
+  done < <(git --no-optional-locks -C "$1" status --porcelain=v2 --branch 2>/dev/null)
+  [ "$seen" = 1 ] || return 1
+  if [ "$WT_BRANCH" = '(detached)' ]; then WT_BRANCH=HEAD; fi
+  WT_UNC=$unc
+}
+
 cmd_status() {
   local root; root=$(find_root) || die "not inside a Unio project"
   local base; base=$(get_base "$root")
@@ -53647,10 +53670,11 @@ cmd_status() {
   for wt in "$root"/wt/*/; do
     [ -d "$wt" ] || continue
     w=$(basename "$wt")
-    br=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
-    ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo '?')
-    unc=$(git -C "$wt" status --porcelain=v1 2>/dev/null | wc -l)
-    run=""
+    br='?' ahead='?' unc='?' run=''
+    if wt_summary "$wt"; then
+      br=$WT_BRANCH unc=$WT_UNC
+      ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo '?')
+    fi
     lock_probe "$root" "$w" || run="   << RUNNING"
     printf '  %-14s [%s]  unreviewed commits: %-3s uncommitted files: %-3s%s\n' \
       "$w" "$br" "$ahead" "$unc" "$run"
