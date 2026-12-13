@@ -81,14 +81,13 @@ machine without important keys. AI tools send your prompts and code to their pro
 
 ## Contributing
 
-- Issues and ideas are welcome.
+- [Report or find issues](https://github.com/damt-xyz/unio/issues); include your Unio version and a small
+  reproduction so the problem can be tracked down.
 - Keep `bash tools/quality-check.sh` passing; none of the checks call a live provider.
 - [Build from source and contribute](docs/development/build-from-source.md) has the steps; the
   [development index](docs/development/README.md) has the project's working rules.
 
 ## Development & AI disclosure
-
-Report and track bugs on the [official Unio bug board](https://github.com/danielmevit/unio/issues). Include the Unio version and a small example of what happened.
 
 Unio is designed, directed and maintained by [damt.xyz](https://damt.xyz) with extensive use of generative AI tools, from start to finish: most of the code and tests, the documentation, packaging and build automation, the website, other marketing materials, and ongoing maintenance.
 

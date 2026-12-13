@@ -55,16 +55,6 @@ enclosing workspace. It is local, shared by every worktree, and not pushed.
 - Never edit or delete older entries. Without the local workspace (a fresh
   clone), the continuation prompt and M1 status carry the same facts.
 
-## Official bug board
-
-[GitHub Issues](https://github.com/danielmevit/unio/issues) is the official Unio bug board.
-Follow the [pinned tracking rule](https://github.com/danielmevit/unio/issues/7). Check for an existing
-issue before filing. Create or update one issue for each confirmed defect,
-link it from task and handoff records, and keep public evidence sanitized.
-Use enhancement issues for planned work. Close a bug after recording the
-fixing commit or pull request and verification. Record the first released
-version that includes the fix when it becomes available.
-
 ## Tools and credentials are different
 
 Installed CLIs, native authentication stores and shared tool-managed caches
@@ -97,6 +87,24 @@ Before assigning any provider, read [docs/PROVIDER-CAPACITY.md](../PROVIDER-CAPA
 and the newest log entries. Existing owner authorization for available AI
 work on Unio and milestones persists; do not request it again for routine
 assignments. Preserve invocation budgets, no-retry rules and review evidence.
+
+## One official issue board
+
+The single official board is
+[github.com/damt-xyz/unio/issues](https://github.com/damt-xyz/unio/issues),
+with the board policy pinned as
+[issue #7](https://github.com/damt-xyz/unio/issues/7):
+
+- Search existing issues first; open one issue for the work instead of
+  starting a second thread.
+- Mark it in progress while you work, and update that same issue at every
+  checkpoint and at handoff.
+- Keep private details out of the issue: no credentials, local paths, private
+  task text or other sensitive specifics.
+- Close only after the fix is verified on the default branch, with the exact
+  fix, the tests that prove it and the first release that carries it recorded.
+- When a newer PR supersedes an older one, reconcile them by ancestry so the
+  surviving PR is explicit; keep PRs with unique, still-needed work open.
 
 ## Lead continuity
 
