@@ -14,7 +14,14 @@ same bounded ``UNIO_LEDGER_LOCK_WAIT``.
 
 The lease is held for revalidation, the atomic replacement and the
 durable audit. The command refuses unless the project STOP file is set:
-applying a recovery is maintenance on a quiesced project. It never runs
+applying a recovery is maintenance on a quiesced project, and the STOP
+must be one regular file — a directory, symlink or any other
+non-regular STOP is unsafe — whose lstat identity is captured before
+the lease wait and rechecked after the lease is acquired, directly
+before the replacement and directly before any reconciliation, so a
+STOP that changes or disappears during the window refuses, cleans the
+temporary file, preserves the ledger and reports that a durable
+intent record exists. It never runs
 on data outside this project's own ``coord/reports/ledger.jsonl`` and
 only ever replaces it with the byte-exact archived backup from one
 package under ``coord/ledger-recoveries/`` whose receipt was produced by
@@ -26,10 +33,15 @@ overwritten: a changed live ledger cannot confirm the plan.
 
 The audit trail is one private ``apply.json`` in the package: a durable
 ``intent`` record is written (and fsynced) before the replacement, and
-the success record is written only after the fsynced same-directory
-temp has atomically replaced the journal. An interruption between the
+the success record replaces it only after the fsynced same-directory
+temp has atomically replaced the journal and the journal's directory
+sync has succeeded. If that directory sync fails, the result is
+``applied_unverified`` and the intent record stays: a repeat reconciles
+only after the sync succeeds, so a persistent fsync error can never be
+re-reported as a verified success. An interruption between the
 two leaves a truthful state: a repeat either reconciles (the journal
-already hashes to the backup digest) or reports exactly what is known.
+already hashes to the backup digest, after re-syncing the directory
+and rechecking the STOP identity) or reports exactly what is known.
 The staged receipt, the archived copies and the STOP file are never
 modified. No ledger row content is ever disclosed; results carry
 digests, counts and identities only.
@@ -68,6 +80,30 @@ def refuse(reason, package_id=None, **extra):
 def _identity(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
             st.st_ctime_ns, stat.S_IFMT(st.st_mode))
+
+
+def _stop_identity(root):
+    """Return (identity, reason) for the project STOP file.
+
+    The identity belongs to the original regular, non-symlink STOP file;
+    a directory, symlink or any other non-regular STOP is unsafe. The
+    reason is the refusal reason, or None when the identity is valid.
+    """
+    try:
+        st = os.lstat(os.path.join(root, 'coord', 'STOP'))
+    except FileNotFoundError:
+        return None, 'stop_not_set'
+    except OSError:
+        return None, 'unsafe_stop'
+    if not stat.S_ISREG(st.st_mode):
+        return None, 'unsafe_stop'
+    return _identity(st), None
+
+
+def _stop_unchanged(root, stop_identity):
+    """True when STOP is still the same regular file it was first."""
+    current, problem = _stop_identity(root)
+    return problem is None and current == stop_identity
 
 
 def _open_verified(path):
@@ -424,12 +460,9 @@ def ledger_recovery_apply(root, package_id, expect_ledger_sha256,
             or not os.path.isabs(root):
         return refuse('unsafe_ledger_root')
 
-    try:
-        stop_st = os.lstat(os.path.join(root, 'coord', 'STOP'))
-    except OSError:
-        return refuse('stop_not_set', package_id)
-    if stat.S_ISLNK(stop_st.st_mode):
-        return refuse('unsafe_stop', package_id)
+    stop_identity, problem = _stop_identity(root)
+    if problem is not None:
+        return refuse(problem, package_id)
 
     try:
         ledger_path = safe(root, 'coord', 'reports', 'ledger.jsonl')
@@ -448,7 +481,8 @@ def ledger_recovery_apply(root, package_id, expect_ledger_sha256,
         return refuse('unsafe_writer_lease', package_id, detail=problem)
     try:
         return _apply_under_lease(root, ledger_path, package_dir, package_id,
-                                  expect_ledger_sha256, expect_backup_sha256)
+                                  expect_ledger_sha256, expect_backup_sha256,
+                                  stop_identity)
     finally:
         try:
             fcntl.flock(lease_fd, fcntl.LOCK_UN)
@@ -461,7 +495,13 @@ def ledger_recovery_apply(root, package_id, expect_ledger_sha256,
 
 
 def _apply_under_lease(root, ledger_path, package_dir, package_id,
-                       expect_ledger, expect_backup):
+                       expect_ledger, expect_backup, stop_identity):
+    if not _stop_unchanged(root, stop_identity):
+        # STOP changed, disappeared or lost its regular type while the
+        # lease was waited for: the quiesce the operator confirmed is
+        # gone, so nothing is validated further, written or reconciled.
+        return refuse('stop_changed', package_id)
+
     receipt, reason = _validate_package(package_dir, package_id,
                                         expect_ledger, expect_backup)
     if reason is not None:
@@ -521,6 +561,20 @@ def _apply_under_lease(root, ledger_path, package_dir, package_id,
             and live_sha == expect_backup:
         # The replacement happened but the success record was interrupted:
         # reconcile truthfully; the journal already matches the backup.
+        if not _stop_unchanged(root, stop_identity):
+            return refuse('stop_changed', package_id, intent_recorded=True,
+                          ledger_sha256_after=expect_backup)
+        try:
+            _fsync_dir(os.path.dirname(ledger_path))
+        except OSError:
+            # The replacement content is still not durable: keep the
+            # intent record and refuse to claim a verified success.
+            return {
+                'schema_version': SCHEMA_VERSION,
+                'state': 'applied_unverified',
+                'reason': 'replacement_fsync_failed',
+                'package_id': package_id,
+            }
         applied_at = stamp()
         record = _write_audit(package_dir, package_id, expect_ledger,
                               expect_backup, 'applied',
@@ -528,7 +582,15 @@ def _apply_under_lease(root, ledger_path, package_dir, package_id,
                               ledger_bytes=backup_copy_bytes,
                               created_at=audit.get('created_at'))
         if record is None:
-            return refuse('audit_write_failed', package_id)
+            # The journal was replaced and synced but the durable record
+            # of that fact is missing: this is unverified, not a refusal
+            # that would claim nothing changed.
+            return {
+                'schema_version': SCHEMA_VERSION,
+                'state': 'applied_unverified',
+                'reason': 'audit_write_failed',
+                'package_id': package_id,
+            }
         return {
             'schema_version': SCHEMA_VERSION,
             'state': 'applied',
@@ -590,6 +652,14 @@ def _apply_under_lease(root, ledger_path, package_dir, package_id,
         except OSError:
             pass
         return refuse('unsafe_or_changed_ledger', package_id)
+    if not _stop_unchanged(root, stop_identity):
+        # The quiesce ended while the replacement was copied: clean the
+        # temp, preserve the ledger and report the recorded intent.
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return refuse('stop_changed', package_id, intent_recorded=True)
     try:
         os.replace(tmp, ledger_path)
     except OSError:
@@ -598,11 +668,19 @@ def _apply_under_lease(root, ledger_path, package_dir, package_id,
         except OSError:
             pass
         return refuse('replacement_failed', package_id)
-    unverified = None
     try:
         _fsync_dir(reports_dir)
     except OSError:
-        unverified = 'replacement_fsync_failed'
+        # The replacement is not yet durable. Keep the intent record and
+        # report an unverified apply: a repeat reconciles only after the
+        # directory sync succeeds, so a persistent fsync error can never
+        # be re-reported as a verified success.
+        return {
+            'schema_version': SCHEMA_VERSION,
+            'state': 'applied_unverified',
+            'reason': 'replacement_fsync_failed',
+            'package_id': package_id,
+        }
     applied_at = stamp()
     record = _write_audit(package_dir, package_id, expect_ledger,
                           expect_backup, 'applied', applied_at=applied_at,
@@ -613,13 +691,6 @@ def _apply_under_lease(root, ledger_path, package_dir, package_id,
             'schema_version': SCHEMA_VERSION,
             'state': 'applied_unverified',
             'reason': 'audit_write_failed',
-            'package_id': package_id,
-        }
-    if unverified is not None:
-        return {
-            'schema_version': SCHEMA_VERSION,
-            'state': 'applied_unverified',
-            'reason': unverified,
             'package_id': package_id,
         }
     return {

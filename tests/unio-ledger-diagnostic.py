@@ -29,7 +29,12 @@ recomputed plan, the journal is replaced byte-exactly from the archived
 backup through an fsynced atomic replacement, and an interruption
 between the durable intent and the success record reconciles
 truthfully (fresh re-apply, reconciled success, or a refused unknown
-state). Subsequent appended rows are never overwritten.
+state). Subsequent appended rows are never overwritten. The STOP file
+must be a regular file whose identity survives the lease wait and is
+rechecked directly before the replacement or any reconciliation, and a
+persistent reports-directory fsync failure stays ``applied_unverified``
+with the intent record kept until a retry syncs successfully, so an
+unverified apply can never be re-reported as a verified success.
 
 Every case asserts the fixture journal is byte-identical afterwards (no
 ledger mutation) and a subprocess guard proves zero provider launches.
@@ -665,8 +670,206 @@ def check_recovery_apply(ns, root):
     expect_refusal("tampered archived backup", case_root, staged, ledger,
                    ("archived_digest_mismatch", "archived_bytes_mismatch"))
 
-    # 8. End-to-end: replay the exact `quality ledger-recovery-apply`
-    #    entry the bash engine performs, including option parsing.
+    # 8. The STOP identity window: the quiesce must be the same regular
+    #    file from before the lease wait to directly before the
+    #    replacement or any reconciliation.
+    case_root, ledger, backup, staged = setup("apply-stop-dir")
+    stop = case_root / "coord" / "STOP"
+    stop.unlink()
+    stop.mkdir()
+    expect_refusal("directory STOP", case_root, staged, ledger,
+                   ("unsafe_stop",))
+
+    case_root, ledger, backup, staged = setup("apply-stop-symlink")
+    stop = case_root / "coord" / "STOP"
+    stop_target = case_root / "stop-target"
+    stop_target.write_text("")
+    stop.unlink()
+    stop.symlink_to(stop_target)
+    expect_refusal("symlinked STOP", case_root, staged, ledger,
+                   ("unsafe_stop",))
+
+    case_root, ledger, backup, staged = setup("apply-stop-wait")
+    stop = case_root / "coord" / "STOP"
+    lease_seam = ns["ledger_recovery_ns"]["writer_lease"]
+    real_open_lease = lease_seam["open_lease"]
+
+    def open_lease_removing_stop(root, wait):
+        stop.unlink()
+        return real_open_lease(root, wait)
+
+    lease_seam["open_lease"] = open_lease_removing_stop
+    try:
+        result = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+    finally:
+        lease_seam["open_lease"] = real_open_lease
+    check("STOP removed while waiting for the lease refuses",
+          result["state"] == "refused" and result["reason"] == "stop_changed",
+          json.dumps(result))
+    check("lease-wait refusal preserves the damaged ledger",
+          ledger.read_bytes() == b"\n".join(damaged) + b"\n")
+    check("lease-wait refusal records no intent",
+          not audit_of(case_root, staged).exists())
+
+    case_root, ledger, backup, staged = setup("apply-stop-copy")
+    stop = case_root / "coord" / "STOP"
+    package = package_of(case_root, staged)
+    receipt_before = (package / "receipt.json").read_bytes()
+    recovery_ns = ns["ledger_recovery_ns"]
+    real_copy = recovery_ns["_copy_replacement"]
+
+    def copy_removing_stop(src, dest):
+        copied = real_copy(src, dest)
+        stop.unlink()
+        return copied
+
+    recovery_ns["_copy_replacement"] = copy_removing_stop
+    try:
+        result = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+    finally:
+        recovery_ns["_copy_replacement"] = real_copy
+    check("STOP removed while copying the replacement refuses",
+          result["state"] == "refused" and result["reason"] == "stop_changed",
+          json.dumps(result))
+    check("copy-window refusal reports the recorded intent",
+          result.get("intent_recorded") is True, json.dumps(result))
+    check("copy-window refusal preserves the damaged ledger",
+          ledger.read_bytes() == b"\n".join(damaged) + b"\n")
+    check("copy-window refusal cleans the replacement temp",
+          sorted(p.name for p in (case_root / "coord" / "reports").iterdir())
+          == ["ledger.jsonl", "trusted-backup.jsonl"])
+    audit = json.loads(audit_of(case_root, staged).read_text())
+    check("copy-window refusal leaves the honest intent record",
+          audit["state"] == "intent", json.dumps(audit))
+    check("copy-window refusal preserves the stage receipt",
+          (package / "receipt.json").read_bytes() == receipt_before)
+    stop.write_text("")
+    result = apply_(str(case_root), staged["package_id"],
+                    staged["ledger_sha256"], staged["backup_sha256"])
+    check("repeat after the STOP window re-applies freshly",
+          result["state"] == "applied" and result["reconciled"] is False,
+          json.dumps(result))
+    check("repeat after the STOP window replaces the journal",
+          ledger.read_bytes() == payload)
+
+    case_root, ledger, backup, staged = setup("apply-stop-reconcile")
+    craft_audit(case_root, staged, "intent")
+    ledger.write_bytes(payload)
+    stop = case_root / "coord" / "STOP"
+    real_read_audit = recovery_ns["_read_audit"]
+
+    def read_audit_swapping_stop(*args, **kwargs):
+        stop.unlink()
+        stop.write_text("")
+        return real_read_audit(*args, **kwargs)
+
+    recovery_ns["_read_audit"] = read_audit_swapping_stop
+    try:
+        result = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+    finally:
+        recovery_ns["_read_audit"] = real_read_audit
+    check("STOP changed before reconciliation refuses",
+          result["state"] == "refused" and result["reason"] == "stop_changed",
+          json.dumps(result))
+    check("refused reconciliation reports the recorded intent",
+          result.get("intent_recorded") is True, json.dumps(result))
+    check("refused reconciliation keeps the intent audit",
+          json.loads(audit_of(case_root, staged).read_text())["state"] == "intent")
+    check("refused reconciliation preserves the replaced journal",
+          ledger.read_bytes() == payload)
+    result = apply_(str(case_root), staged["package_id"],
+                    staged["ledger_sha256"], staged["backup_sha256"])
+    check("reconciliation proceeds once STOP is stable again",
+          result["state"] == "applied" and result["reconciled"] is True,
+          json.dumps(result))
+
+    # 9. Durability: a persistent reports-directory fsync failure stays
+    #    applied_unverified with the intent record kept; reconciliation
+    #    happens only once the directory sync succeeds, so an unverified
+    #    apply can never be re-reported as already_applied.
+    case_root, ledger, backup, staged = setup("apply-fsync")
+    reports_dir = os.path.join(str(case_root), "coord", "reports")
+    real_fsync = recovery_ns["_fsync_dir"]
+    remaining = {"reports": 2}
+
+    def flaky_fsync_dir(path):
+        if (os.path.realpath(path) == os.path.realpath(reports_dir)
+                and remaining["reports"] > 0):
+            remaining["reports"] -= 1
+            raise OSError("simulated directory sync failure")
+        return real_fsync(path)
+
+    recovery_ns["_fsync_dir"] = flaky_fsync_dir
+    try:
+        result = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+        check("reports fsync failure is applied_unverified",
+              result["state"] == "applied_unverified"
+              and result["reason"] == "replacement_fsync_failed",
+              json.dumps(result))
+        check("fsync failure keeps the intent record",
+              json.loads(audit_of(case_root, staged).read_text())["state"]
+              == "intent")
+        check("fsync failure leaves the replacement content in place",
+              ledger.read_bytes() == payload)
+        repeat = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+        check("persistent fsync failure never claims verified success",
+              repeat["state"] == "applied_unverified"
+              and repeat["reason"] == "replacement_fsync_failed",
+              json.dumps(repeat))
+        check("persistent fsync failure keeps the intent record",
+              json.loads(audit_of(case_root, staged).read_text())["state"]
+              == "intent")
+        recovered = apply_(str(case_root), staged["package_id"],
+                           staged["ledger_sha256"], staged["backup_sha256"])
+        check("recovery once the sync succeeds reconciles",
+              recovered["state"] == "applied" and recovered["reconciled"] is True,
+              json.dumps(recovered))
+        record = json.loads(audit_of(case_root, staged).read_text())
+        check("reconciled audit records the verified success",
+              record["state"] == "applied" and record["reconciled"] is True
+              and record["applied_at"], json.dumps(record))
+        settled = apply_(str(case_root), staged["package_id"],
+                         staged["ledger_sha256"], staged["backup_sha256"])
+        check("verified apply repeats as already_applied",
+              settled["state"] == "already_applied", json.dumps(settled))
+    finally:
+        recovery_ns["_fsync_dir"] = real_fsync
+
+    # 10. A persistent audit failure on the reconcile path is
+    #     unverified, never a refusal that claims nothing changed.
+    case_root, ledger, backup, staged = setup("apply-reconcile-audit")
+    craft_audit(case_root, staged, "intent")
+    ledger.write_bytes(payload)
+    real_write_audit = recovery_ns["_write_audit"]
+    recovery_ns["_write_audit"] = lambda *args, **kwargs: None
+    try:
+        result = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+    finally:
+        recovery_ns["_write_audit"] = real_write_audit
+    check("reconcile audit failure is applied_unverified",
+          result["state"] == "applied_unverified"
+          and result["reason"] == "audit_write_failed", json.dumps(result))
+    check("reconcile audit failure is not a nothing-changed refusal",
+          result["state"] != "refused", json.dumps(result))
+    check("reconcile audit failure keeps the journal replacement",
+          ledger.read_bytes() == payload)
+    check("reconcile audit failure keeps the intent record",
+          json.loads(audit_of(case_root, staged).read_text())["state"]
+          == "intent")
+    result = apply_(str(case_root), staged["package_id"],
+                    staged["ledger_sha256"], staged["backup_sha256"])
+    check("reconciliation succeeds once the audit write recovers",
+          result["state"] == "applied" and result["reconciled"] is True,
+          json.dumps(result))
+
+    # 11. End-to-end: replay the exact `quality ledger-recovery-apply`
+    #     entry the bash engine performs, including option parsing.
     case_root, ledger, backup, staged = setup("apply-engine")
     env = {k: v for k, v in os.environ.items() if not k.startswith("UNIO_")}
     env["UNIO_QUALITY_CONF"] = str(root / "conf")
