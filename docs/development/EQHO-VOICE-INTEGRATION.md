@@ -81,4 +81,4 @@ enters an AI task. Actual source reuse retains Eqho attribution/notices.
 These are planning ranges, not measured reuse savings. Keep the native host
 and desktop foundation first, then ship voice in a bounded 0.5.x follow-up if
 it would otherwise delay that foundation. See the
-[Windows release track](RELEASE-OUTLOOK-0.5.19-0.5.24.md#0523--native-windows).
+[Windows release track](RELEASE-OUTLOOK-0.5.19-0.5.24.md#optional-eqho-transcription-and-history-logic).

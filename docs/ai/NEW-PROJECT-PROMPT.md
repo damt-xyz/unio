@@ -357,4 +357,4 @@ For an existing checkout or remote repository, see
 The [work modes guide](../WORK-MODES.md) explains native controls, and
 [parallel review collection](../REVIEW-COLLECTION.md) explains review receipts.
 To continue Unio development later, use its separate
-[development handoff prompt](../development/continue-with-ai-prompt.md#prompt-for-the-next-unio-development-lead).
+[development handoff](../development/continue-with-ai-prompt.md).

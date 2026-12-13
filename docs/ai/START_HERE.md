@@ -26,7 +26,7 @@ project's checkout. This is a fresh conversation with its own task; it does
 not take over a lead on another project. Existing sessions can stay open.
 
 For a project already initialized with Unio, use its `repo/` folder and
-the [README startup prompt](../../README.md#start-with-your-ai). For a
+the [existing-project prompt](../user/start-with-your-ai.md#an-existing-project). For a
 repository you want to clone into a new workspace, for example:
 
 ```bash
@@ -70,7 +70,7 @@ claude
 ```
 
 Use your actual project path and preferred CLI. Then paste the
-[README startup prompt](../../README.md#start-with-your-ai) and describe your
+[existing-project prompt](../user/start-with-your-ai.md#an-existing-project) and describe your
 task. The lead should:
 
 1. Read applicable `AGENTS.md`, `MASTER.md`, the guides below, the newest
