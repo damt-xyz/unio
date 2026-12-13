@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: Apache-2.0; see LICENSE and NOTICE.
-"""Offline tests for the allowlisted publication preview (issue #16).
+"""Offline tests for the allowlisted publication preview (issue #16) and the
+read-only GitHub tracking preview (issue #30, first slice).
 
 Uses only private synthetic bare remotes, injected local remote-tracking
-facts and ordinary offline mock files. Never pushes, fetches or contacts a
-provider; the preview itself is proven offline through a git command
-wrapper and an in-process recorder.
+facts, ordinary offline mock files and a stub gh that answers read-only GET
+requests. Never pushes, fetches or contacts a provider; both previews are
+proven offline through a git command wrapper and an in-process recorder, and
+the tracking preview is proven against a stub gh on PATH.
 """
 import contextlib
 import importlib.util
@@ -755,7 +757,409 @@ def main():
         check("source change refused",
               code == 1 and "source change" in err.getvalue())
 
-    print(f"publication preview: {passed} checks passed")
+        # ---- tracking preview: offline stub gh (issue #30, first slice) ----
+        # The installed `unio track preview` is exercised against a stub gh
+        # on PATH. The stub answers only explicit GET requests to
+        # github.com from fixture JSON, refuses every other method, logs its
+        # full argv, and never contacts any network service.
+        gh_stub_dir = base / "gh stub"
+        gh_stub_dir.mkdir()
+        gh_stub = gh_stub_dir / "gh"
+        gh_log = base / "gh-calls.log"
+        gh_fixtures = base / "gh-fixtures.json"
+        gh_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            "argv = sys.argv[1:]\n"
+            "log = os.environ.get('UNIO_GH_STUB_LOG')\n"
+            "if log:\n"
+            "    with open(log, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps(argv) + '\\n')\n"
+            "if argv[:1] != ['api']:\n"
+            "    sys.stderr.write('stub gh: only api is supported\\n')\n"
+            "    sys.exit(3)\n"
+            "\n"
+            "def option(name):\n"
+            "    return argv[argv.index(name) + 1] if name in argv else None\n"
+            "\n"
+            "if option('--hostname') != 'github.com' or option('--method') != 'GET':\n"
+            "    sys.stderr.write('stub gh: only explicit GET to github.com is supported\\n')\n"
+            "    sys.exit(3)\n"
+            "with open(os.environ['UNIO_GH_STUB_FIXTURES'], encoding='utf-8') as fh:\n"
+            "    fixtures = json.load(fh)\n"
+            "endpoint = argv[-1]\n"
+            "if endpoint not in fixtures:\n"
+            "    sys.stderr.write('stub gh: unexpected endpoint\\n')\n"
+            "    sys.exit(4)\n"
+            "item = fixtures[endpoint]\n"
+            "if item.get('fail'):\n"
+            "    sys.stderr.write('gh: token ghp_STUBSECRET123 invalid for this repo\\n')\n"
+            "    sys.exit(1)\n"
+            "if 'slow' in item:\n"
+            "    time.sleep(item['slow'])\n"
+            "if 'raw' in item:\n"
+            "    sys.stdout.write(item['raw'])\n"
+            "else:\n"
+            "    sys.stdout.write(json.dumps(item['json']))\n",
+            encoding="utf-8")
+        gh_stub.chmod(0o755)
+
+        TRK_REPO = "owner/repo"
+        TRK_TAG = "v1.0"
+        TRK_SHA = "f" * 40
+        TRK_ISSUE = 30
+        EP_RELEASE = f"repos/{TRK_REPO}/releases/tags/{TRK_TAG}"
+        EP_COMMIT = f"repos/{TRK_REPO}/commits/{TRK_TAG}"
+        EP_ISSUE = f"repos/{TRK_REPO}/issues/{TRK_ISSUE}"
+        # Distinctive strings that must never reach any output surface.
+        CONTRIB_SECRET = "UNIQUE-CONTRIBUTOR-TEXT-987654321"
+        CONTRIB_LOGIN = "octo-ghost-admin"
+
+        def track_env(extra=None):
+            merged = {
+                "PATH": str(gh_stub_dir) + os.pathsep + env["PATH"],
+                "UNIO_GH_STUB_FIXTURES": str(gh_fixtures),
+                "UNIO_GH_STUB_LOG": str(gh_log),
+            }
+            merged.update(extra or {})
+            return merged
+
+        def track(*args, codes=(0,), extra=None, cwd=repo):
+            return run([unio_bin, "track", "preview", *args],
+                       cwd=cwd, codes=codes, extra=track_env(extra))
+
+        def set_gh_fixtures(release, commit, issue):
+            gh_fixtures.write_text(json.dumps({
+                EP_RELEASE: release, EP_COMMIT: commit, EP_ISSUE: issue},
+                ensure_ascii=False), encoding="utf-8")
+
+        def release_item(draft=False, published="2026-01-01T00:00:00Z", tag_name=TRK_TAG):
+            return {"json": {"tag_name": tag_name, "draft": draft,
+                            "published_at": published, "id": 13579}}
+
+        def commit_item(sha=TRK_SHA):
+            return {"json": {"sha": sha, "commit": {"message": "release"},
+                             "html_url": "https://github.com/owner/repo/commit/x"}}
+
+        def issue_item(body=CONTRIB_SECRET, state="open", number=TRK_ISSUE):
+            doc = {"number": number, "state": state, "id": 987654321,
+                   "user": {"login": CONTRIB_LOGIN},
+                   "html_url": f"https://github.com/{TRK_REPO}/issues/{number}"}
+            if body is not None:
+                doc["body"] = body
+            return {"json": doc}
+
+        def trk_marker(checks="unknown", revision=TRK_SHA, release=TRK_TAG):
+            return (f"<!-- unio:tracking v1 release={release} "
+                    f"revision={revision} checks={checks} -->")
+
+        def reset_gh_log():
+            gh_log.write_text("", encoding="utf-8")
+
+        def gh_log_lines():
+            return [json.loads(line) for line in
+                    gh_log.read_text(encoding="utf-8").splitlines() if line]
+
+        set_gh_fixtures(release_item(), commit_item(), issue_item())
+
+        # ---- tracking usage and strict option parsing ----------------------
+        cp = run([unio_bin, "track"], codes=(2,))
+        check("track without preview prints usage",
+              "usage: unio track preview" in cp.stderr)
+        cp = run([unio_bin, "track", "status"], codes=(2,))
+        check("unknown track subcommand refused",
+              "unknown track subcommand 'status'" in cp.stderr)
+        cp = track("--repo", TRK_REPO, codes=(2,))
+        check("missing required tracking options refused",
+              "usage: unio track preview" in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--bogus", "x", codes=(2,))
+        check("unknown tracking option refused", "unknown argument '--bogus'" in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--json", "--json", codes=(2,))
+        check("duplicate --json refused", "duplicate option '--json'" in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--repo", TRK_REPO, "--release", TRK_TAG,
+                   "--issue", "30", codes=(2,))
+        check("duplicate --repo refused", "duplicate option '--repo'" in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--passed", "3", codes=(2,))
+        check("partial gate option set refused",
+              "must be supplied together" in cp.stderr)
+
+        # ---- invalid values are refusals, never guesses ---------------------
+        for label, args, reason in (
+            ("repo without slash", ("--repo", "ownerrepo"), "OWNER/REPO"),
+            ("repo with extra slash", ("--repo", "a/b/c"), "invalid"),
+            ("issue zero", ("--issue", "0"), "positive issue number"),
+            ("issue text", ("--issue", "abc"), "positive issue number"),
+            ("tag with space", ("--release", "v1 0"), "safe git tag name"),
+            ("tag parent escape", ("--release", "../x"), "safe git tag name"),
+            ("short gate revision", ("--gate-revision", "f" * 12, "--passed", "1",
+                                     "--total", "2"), "full lowercase hex"),
+            ("total zero", ("--gate-revision", TRK_SHA, "--passed", "0",
+                            "--total", "0"), "at least 1"),
+            ("passed over total", ("--gate-revision", TRK_SHA, "--passed", "6",
+                                  "--total", "5"), "exceeds --total"),
+            ("negative count", ("--gate-revision", TRK_SHA, "--passed", "-1",
+                                "--total", "5"), "plain decimal count"),
+        ):
+            values = {"--repo": TRK_REPO, "--release": TRK_TAG, "--issue": "30",
+                      "--gate-revision": None, "--passed": None, "--total": None}
+            for i in range(0, len(args), 2):
+                values[args[i]] = args[i + 1]
+            cmd = []
+            for name, value in values.items():
+                if value is not None:
+                    cmd += [name, value]
+            cp = track(*cmd, codes=(1,))
+            check(f"tracking value refused: {label}", reason in cp.stderr)
+
+        # ---- tracking success: no gate counts -> status unknown --------------
+        reset_gh_log()
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        doc = json.loads(cp.stdout)
+        check("tracking report kind and observation flag",
+              doc["kind"] == "tracking-preview" and doc["observation"] is True)
+        check("no counts means gate status unknown, never guessed",
+              doc["gate"]["status"] == "unknown"
+              and doc["gate"]["passed"] is None and doc["gate"]["total"] is None)
+        check("release resolved published and not draft",
+              doc["release"] == {"tag": TRK_TAG, "published": True, "draft": False})
+        check("tag commit resolved exactly", doc["revision"] == TRK_SHA)
+        check("issue open and not a pull request",
+              doc["issue"] == {"number": TRK_ISSUE, "state": "open",
+                               "is_pull_request": False})
+        check("absent marker proposes adding one",
+              doc["marker"]["state"] == "absent" and doc["marker"]["existing"] is None
+              and doc["action"] == "add")
+        check("suggested comment is bounded",
+              0 < len(doc["suggested_markdown"]) <= 2000
+              and len(doc["suggested_markdown"].splitlines()) <= 6)
+        check("suggested marker uses unknown checks",
+              doc["marker"]["proposed"] == trk_marker("unknown"))
+        check("tracking pending list keeps the human in charge",
+              len(doc["pending"]) >= 3
+              and any("never closed" in item for item in doc["pending"]))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30")
+        check("tracking text output is human readable",
+              cp.stdout.startswith("tracking preview (observation")
+              and TRK_TAG in cp.stdout and TRK_SHA in cp.stdout)
+        check("gate status reported unknown in text",
+              "unknown (no counts supplied)" in cp.stdout)
+
+        # ---- tracking: only Unio's own marker is compared --------------------
+        body = (f"Contributor prose mentioning unio:tracking as a word.\n"
+                f"<!-- an ordinary contributor comment -->\n"
+                f"{CONTRIB_SECRET} by {CONTRIB_LOGIN}\n")
+        set_gh_fixtures(release_item(), commit_item(), issue_item(body=body))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        doc = json.loads(cp.stdout)
+        check("contributor comments and prose are not markers",
+              doc["marker"]["state"] == "absent" and doc["action"] == "add")
+
+        # ---- tracking: operator counts, partial vs all-passed ----------------
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("partial counts reported exactly",
+              doc["gate"]["status"] == "partial"
+              and doc["gate"]["passed"] == 3 and doc["gate"]["total"] == 5)
+        check("counts labeled operator-supplied, never native proof",
+              "operator-supplied" in doc["gate"]["source"].lower()
+              and any("never treated as native proof" in item for item in doc["checked"]))
+        check("partial suggested marker carries the counts",
+              doc["marker"]["proposed"] == trk_marker("3/5"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "0", "--total", "5",
+                   "--json")
+        check("zero passed is still partial, never all-passed",
+              json.loads(cp.stdout)["gate"]["status"] == "partial")
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "5", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("all-passed reported exactly",
+              doc["gate"]["status"] == "all-passed"
+              and doc["marker"]["proposed"] == trk_marker("5/5"))
+        lowered = doc["suggested_markdown"].lower()
+        check("all-passed never suggests closing or completion",
+              "close" not in lowered and "complet" not in lowered
+              and "ready" not in lowered
+              and "stays open until a human decides" in lowered)
+
+        # ---- tracking: mismatched gate revision refused ------------------------
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", "e" * 40, "--passed", "5", "--total", "5",
+                   codes=(1,))
+        check("mismatched gate revision refused",
+              "mismatched gate revision" in cp.stderr and "does not equal" in cp.stderr)
+
+        # ---- tracking: marker no-op, staleness and ambiguity -----------------
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(body=f"notes\n{trk_marker('3/5')}\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("current marker is a no-op",
+              doc["action"] == "none" and doc["marker"]["noop"] is True
+              and doc["marker"]["state"] == "current"
+              and doc["suggested_markdown"] is None)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "5", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("stale marker proposes replacing only the owned marker",
+              doc["action"] == "replace" and doc["marker"]["state"] == "stale"
+              and doc["marker"]["existing"]["line"] == trk_marker("3/5")
+              and doc["marker"]["proposed"] == trk_marker("5/5"))
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(body=f"empty body marker below\n\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        doc = json.loads(cp.stdout)
+        check("empty body has no marker and proposes one",
+              doc["marker"]["state"] == "absent" and doc["action"] == "add")
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(body=f"first {trk_marker()}\nsecond {trk_marker()}\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("duplicate markers refused as ambiguous",
+              "2 Unio tracking marker lines" in cp.stderr
+              and "ambiguous" in cp.stderr)
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(body=f"<!-- unio:tracking v1 release={TRK_TAG} -->\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("marker with empty fields refused as unreadable",
+              "unreadable Unio tracking marker" in cp.stderr
+              and "ambiguous" in cp.stderr)
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(body=f"garbage {trk_marker(revision='e' * 41)}\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("marker with invalid revision refused",
+              "unreadable Unio tracking marker" in cp.stderr)
+
+        # ---- tracking: remote state refusals -----------------------------------
+        set_gh_fixtures(release_item(draft=True), commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("draft release refused", "is a draft" in cp.stderr
+              and "published releases" in cp.stderr)
+        set_gh_fixtures(release_item(published=None), commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("unpublished release refused", "not published" in cp.stderr)
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(state="closed"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("closed issue refused", "is closed" in cp.stderr)
+        pr = issue_item()
+        pr["json"]["pull_request"] = {"url": "https://github.com/owner/repo/pull/30"}
+        set_gh_fixtures(release_item(), commit_item(), pr)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("pull request refused", "is a pull request" in cp.stderr)
+        set_gh_fixtures({"json": {"tag_name": "other", "draft": False,
+                                  "published_at": "2026-01-01T00:00:00Z"}},
+                        commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("release response naming another tag refused",
+              "reports a different tag" in cp.stderr)
+        set_gh_fixtures(release_item(), {"json": {"sha": "not-a-sha"}}, issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("commit response without exact sha refused",
+              "no exact full commit id" in cp.stderr)
+
+        # ---- tracking: API failure, time limit, bounds, sanitization ----------
+        reset_gh_log()
+        set_gh_fixtures({"fail": True}, commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("gh api failure refused generically",
+              "gh api GET request failed" in cp.stderr
+              and "never printed" in cp.stderr)
+        check("gh failure never echoes gh stderr or secrets",
+              "ghp_STUBSECRET123" not in cp.stderr and "token" not in cp.stderr.lower()
+              and "invalid for this repo" not in cp.stderr)
+        set_gh_fixtures({"slow": 8}, commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   extra={"UNIO_TRACK_TIMEOUT": "2"}, codes=(1,))
+        check("slow gh response hits the time limit",
+              "exceeded the time limit" in cp.stderr and "no partial response" in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   extra={"UNIO_TRACK_TIMEOUT": "abc"}, codes=(1,))
+        check("invalid timeout value refused", "UNIO_TRACK_TIMEOUT" in cp.stderr)
+        set_gh_fixtures({"raw": "x" * 1048577}, commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("unbounded response refused",
+              "exceeds the response size bound" in cp.stderr)
+        set_gh_fixtures({"raw": "not json at all"}, commit_item(), issue_item())
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("malformed response refused", "not valid UTF-8 JSON" in cp.stderr)
+        set_gh_fixtures(release_item(), commit_item(),
+                       issue_item(body="a" * 65537))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   codes=(1,))
+        check("unbounded issue body refused",
+              "exceeds the input bound" in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--release", "v9.9", "--issue", "30",
+                   codes=(1,))
+        check("unknown release endpoint refused as gh failure",
+              "gh api GET request failed" in cp.stderr)
+
+        # ---- tracking: GET-only gh, exact endpoints, stable JSON -------------
+        set_gh_fixtures(release_item(), commit_item(), issue_item())
+        reset_gh_log()
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        calls = gh_log_lines()
+        check("exactly three gh calls for one preview", len(calls) == 3)
+        check("every gh call is an explicit GET to github.com",
+              all("--hostname" in call and call[call.index("--hostname") + 1] == "github.com"
+                  and "--method" in call and call[call.index("--method") + 1] == "GET"
+                  for call in calls))
+        check("gh calls hit exactly the three read-only endpoints",
+              [call[-1] for call in calls] == [EP_RELEASE, EP_COMMIT, EP_ISSUE])
+        cp = run([str(gh_stub), "api", "--hostname", "github.com",
+                  "--method", "POST", EP_RELEASE], codes=(3,))
+        check("stub gh refuses non-GET methods",
+              "only explicit GET" in cp.stderr)
+        cp_a = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        cp_b = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        check("tracking JSON output is stable across runs", cp_a.stdout == cp_b.stdout)
+
+        # ---- tracking: sanitization and no state writes ------------------------
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30", "--json")
+        check("contributor body text never printed",
+              CONTRIB_SECRET not in cp.stdout and CONTRIB_SECRET not in cp.stderr)
+        check("account login, id and remote URLs never printed",
+              CONTRIB_LOGIN not in cp.stdout and "987654321" not in cp.stdout
+              and "13579" not in cp.stdout and "https://github.com" not in cp.stdout)
+        refs_before = git("for-each-ref").stdout
+        status_before = git("status", "--porcelain").stdout
+        conf_before = sorted(str(p.relative_to(base / "conf"))
+                             for p in (base / "conf").rglob("*"))
+        tree_before = sorted(str(p.relative_to(proj_root))
+                             for p in proj_root.rglob("*"))
+        track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+              "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5", "--json")
+        track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30")
+        check("tracking preview writes no git state",
+              git("for-each-ref").stdout == refs_before
+              and git("status", "--porcelain").stdout == status_before)
+        check("tracking preview changes no config or project files",
+              sorted(str(p.relative_to(base / "conf"))
+                     for p in (base / "conf").rglob("*")) == conf_before
+              and sorted(str(p.relative_to(proj_root))
+                          for p in proj_root.rglob("*")) == tree_before)
+
+    print(f"publication + tracking preview: {passed} checks passed")
 
 
 if __name__ == "__main__":
