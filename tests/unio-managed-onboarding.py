@@ -27,6 +27,8 @@ network is ever touched. Proves the managed-start offer contract:
   nothing, calls no provider, starts no worker and never changes the
   requested CLI model or lead;
 - later interactive starts show a short summary and may reopen setup;
+  declining the reopen prints one short plain confirmation that the
+  requested goal and settings are unchanged, without any goal text;
 - noninteractive invocations (redirected stdin, --json), existing owner
   sessions, help and automation never wait for answers;
 - real account mappings are preserved and owner holds stay enforced by
@@ -341,18 +343,38 @@ class ManagedStartOnboarding(unittest.TestCase):
 
     def test_later_start_summary_reopen_and_decline(self):
         ws = self.workspace()
-        goal = self.goal_file(ws)
+        goal = self.goal_file(ws, 'the retired first session goal\n')
         self.unio(*self.start_args(ws, goal), cwd=ws)
         self.retire(ws)
         # Later interactive start: short summary, reopen offered, declined.
-        output, status = self.run_pty(self.start_args(ws, goal),
+        # The caller requests a different goal than the retired first
+        # session, so reusing the stale session's goal would be caught.
+        later_goal = ws / 'later-goal.txt'
+        later_goal.write_text('a different later goal\n', encoding='utf-8')
+        output, status = self.run_pty(self.start_args(ws, str(later_goal)),
                                       ['n\n'], ws, timeout=45)
         self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
         self.assertIn('later managed lead start in this workspace', output)
         self.assertIn('current  : no coord/work-policy.json yet', output)
         self.assertIn('Reopen guided setup? [y/N]', output)
+        # The decline prints one short plain confirmation line and never
+        # leaks either goal's text into the summary.
+        self.assertIn('guided setup skipped; the requested goal and '
+                      'settings are unchanged', output)
         self.assertNotIn('1. Which AI subscriptions', output)
+        self.assertNotIn('a different later goal', output)
+        self.assertNotIn('the retired first session goal', output)
         self.assertIn('lead session started', output)
+        # The started session hashes exactly the caller's requested goal
+        # for this start, and the requested goal file is unchanged.
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(later_goal.read_bytes()).hexdigest())
+        self.assertNotEqual(state['goal_sha256'],
+                            hashlib.sha256(
+                                Path(goal).read_bytes()).hexdigest())
+        self.assertEqual(later_goal.read_text(), 'a different later goal\n')
 
     def test_later_start_reopen_runs_the_flow(self):
         ws = self.workspace()
