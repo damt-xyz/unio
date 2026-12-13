@@ -79,6 +79,9 @@ for line in sys.stdin:
             if stream == 'marker_status':
                 emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':' still on the assigned turn after the marker\n'}})
             continue
+        for _ in range(int(os.environ.get('FAKE_STEER_BUSY_ROWS', '0'))):
+            # A busy turn: command output floods between ack and the reply.
+            emit({'method':'item/commandExecution/outputDelta','params':{'threadId':'private-thread','delta':'x' * 64 + '\n'}})
         emit({'method':'item/agentMessage/delta','params':{'threadId':'private-thread','delta':reply}})
         continue
     else: raise AssertionError(method)
@@ -620,6 +623,96 @@ def regressions():
             self.assertIsNone(status('line\n' + marker + ' -\n', marker))
             self.assertIsNone(status('line\n' + marker[:-2] + ' still working\n', marker))
             self.assertIsNone(status('text', None))
+
+        def test_longer_marker_token_is_never_a_reply(self):
+            status = m['checkin_status_text']
+            marker = 'ci-abc123def456'
+            # The exact marker extended by a letter, digit, underscore or its
+            # own hyphen is a longer token, not this check-in's marker.
+            for extension in ('X', '7', '_', '-extra'):
+                with self.subTest(extension=extension):
+                    self.assertIsNone(status('line\n' + marker + extension + ' still working\n', marker))
+            # A longer token elsewhere is not the marker, so it never masks
+            # a later genuine marker-led reply line.
+            self.assertEqual(status('line\n' + marker + 'X typo\n' + marker + ' still on turn\n', marker),
+                             marker + ' still on turn\n')
+
+        def busy_rows(self, marker, count, size, reply=None):
+            """Ack rows, then a busy run of command output, then the reply."""
+            sent_sha = hashlib.sha256(b'asking\n').hexdigest()
+            rows = [(1, 'steer', {'request_id': 'req', 'sha256': sent_sha, 'state': 'intent'}),
+                    (2, 'steer', {'request_id': 'req', 'state': 'accepted'})]
+            rows += [(n, 'command_output', {'delta': 'x' * size}) for n in range(3, count + 3)]
+            if reply is not None:
+                rows.append((count + 3, 'agent_message', {'delta': reply}))
+            return ''.join(json.dumps({'cursor': c, 'kind': k, 'data': d}) + '\n' for c, k, d in rows)
+
+        def busy_checkin(self, raw, marker, wait=1.0):
+            self.archive('active')
+            output = self.root / 'coord/sessions/sess-test.output.jsonl'
+            output.write_text(raw); output.chmod(0o600)
+            return m['checkin_reply'](self.args('checkin'), self.root / 'coord/.locks/none.json',
+                                      'sess-test', 0, 'req', wait, marker, 'asking\n')
+
+        def test_busy_stream_reply_beyond_first_page_is_observed(self):
+            # A reply 513 records in -- two ack rows, 510 command_output rows
+            # -- stays past one page, so the scan must page forward.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            result = self.busy_checkin(self.busy_rows(marker, 510, 40,
+                                                      marker + ' still on the assigned turn\n'), marker)
+            self.assertEqual(result, {'state': 'observed', 'cursor': 513,
+                                       'text': marker + ' still on the assigned turn\n'})
+
+        def test_byte_full_page_before_reply_is_observed(self):
+            # The page bound cuts by bytes long before 500 rows: 25 x 60 KiB.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            result = self.busy_checkin(self.busy_rows(marker, 25, 60000,
+                                                      marker + ' still on the assigned turn\n'), marker)
+            self.assertEqual(result['state'], 'observed')
+            self.assertEqual(result['cursor'], 28)
+
+        def test_reply_split_across_pages_is_observed(self):
+            # The marker-led line ends page one; its status arrives on page two.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            sent_sha = hashlib.sha256(b'asking\n').hexdigest()
+            head = self.busy_rows(marker, 497, 40)
+            split = (json.dumps({'cursor': 500, 'kind': 'agent_message', 'data': {'delta': marker}}) + '\n'
+                     + json.dumps({'cursor': 501, 'kind': 'agent_message',
+                                   'data': {'delta': ' still on the assigned turn\n'}}) + '\n')
+            self.archive('active')
+            output = self.root / 'coord/sessions/sess-test.output.jsonl'
+            output.write_text(head + split); output.chmod(0o600)
+            result = m['checkin_reply'](self.args('checkin'), self.root / 'coord/.locks/none.json',
+                                        'sess-test', 0, 'req', 1.0, marker, 'asking\n')
+            self.assertEqual(result, {'state': 'observed', 'cursor': 501,
+                                       'text': marker + ' still on the assigned turn\n'})
+
+        def test_busy_stream_without_exact_ack_stays_unknown(self):
+            # Without the accepted record the reply is never correlated, and
+            # no unrelated text is upgraded to a claimed reply.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            sent_sha = hashlib.sha256(b'asking\n').hexdigest()
+            raw = (json.dumps({'cursor': 1, 'kind': 'steer',
+                               'data': {'request_id': 'req', 'sha256': sent_sha, 'state': 'intent'}}) + '\n'
+                   + ''.join(json.dumps({'cursor': n, 'kind': 'command_output',
+                                         'data': {'delta': 'x' * 40}}) + '\n' for n in range(2, 512))
+                   + json.dumps({'cursor': 512, 'kind': 'agent_message',
+                                 'data': {'delta': marker + ' still working\n'}}) + '\n')
+            result = self.busy_checkin(raw, marker)
+            self.assertEqual(result['state'], 'unknown')
+            self.assertNotIn('activity', result)
+            self.assertEqual(result['follow'], 'unio session output mock --after 0')
+
+        def test_reply_across_a_gap_stays_unknown(self):
+            # A corrupted row stops the validated prefix; a marker-led reply
+            # on the far side is never matched across the gap.
+            marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:req').hexdigest()[:12]
+            lines = self.busy_rows(marker, 3, 40).splitlines()
+            raw = '\n'.join(lines[:3] + ['broken'] + lines[3:]) + '\n'
+            result = self.busy_checkin(raw + json.dumps({'cursor': 6, 'kind': 'agent_message',
+                                                         'data': {'delta': marker + ' still working\n'}}) + '\n',
+                                        marker)
+            self.assertEqual(result['state'], 'unknown')
 
         def test_binding_replacement_between_archive_and_control_reads(self):
             _, meta = self.archive('active')
@@ -1213,6 +1306,21 @@ def main():
             assert echoed['reply']['text'] == echo_marker + ' finishing the assigned turn\n'
             h.terminate()
             print('ok an echoed question stays unconfirmed while a later marker-led reply is observed', flush=True)
+
+            # 3e. A busy stream floods command output between the ack and the
+            # reply, so the reply lands beyond the first output page; the
+            # live check-in still observes the marker-led status line.
+            busy_marker = 'ci-' + hashlib.sha256(b'unio-live-check-in:ci-busy').hexdigest()[:12]
+            h.start('hold', extra={'FAKE_STEER_BUSY_ROWS': '510',
+                                   'FAKE_STEER_REPLY': busy_marker + ' still on the assigned turn\n'})
+            busy = json.loads(h.call('check-in', 'mock', '--request-id', 'ci-busy',
+                                     '--wait', '5', '--json').stdout)
+            assert busy['checkin'] == {'request_id': 'ci-busy', 'state': 'accepted'}
+            assert busy['reply']['state'] == 'observed'
+            assert busy['reply']['text'] == busy_marker + ' still on the assigned turn\n'
+            assert busy['follow'] == 'unio session output mock --after ' + str(busy['reply']['cursor'])
+            h.terminate()
+            print('ok busy-stream check-in observes a reply beyond the first output page', flush=True)
 
             # 4. Normal success and failure exits preserved in session records
             h.start('success')

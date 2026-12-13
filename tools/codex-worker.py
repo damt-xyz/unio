@@ -1308,18 +1308,48 @@ def checkin_marker(request_id):
     return 'ci-' + hashlib.sha256(('unio-live-check-in:' + request_id).encode('utf-8')).hexdigest()[:12]
 
 
-def checkin_status_text(text, marker):
-    """Marker-led status text: the marker must begin a new output line (with
-    optional leading whitespace), so a marker quoted mid-line -- an echoed
-    check-in question -- is never a reply. A marker-only chunk, a marker
-    still split across deltas, or punctuation/formatting only is not yet a
-    useful check-in reply."""
+def checkin_status_match(text, marker):
+    """The reply anchor: the first marker that begins a new output line (with
+    optional leading whitespace) as an exact standalone token. A marker
+    quoted mid-line -- an echoed check-in question -- or extended into a
+    longer token is never this check-in's marker, so the search continues
+    past it."""
     if marker is None:
         return None
-    match = re.search(r'(?:^|\n)[ \t]*' + re.escape(marker), text)
+    for match in re.finditer(r'(?:^|\n)[ \t]*' + re.escape(marker), text):
+        # A word character, underscore or the marker's own hyphen directly
+        # after the token lengthens it; that occurrence is not the marker.
+        if re.match(r'[A-Za-z0-9_-]', text[match.end():]):
+            continue
+        return match
+    return None
+
+
+def checkin_status_text(text, marker):
+    """Marker-led status text: the marker must begin a new output line (with
+    optional leading whitespace) as an exact standalone token, so a marker
+    quoted mid-line -- an echoed check-in question -- or lengthened into a
+    longer token is never a reply. A marker-only chunk, a marker still split
+    across deltas, or punctuation/formatting only is not yet a useful
+    check-in reply."""
+    match = checkin_status_match(text, marker)
     if match is None or not any(ch.isalnum() for ch in text[match.end():]):
         return None
     return text[match.end() - len(marker):]
+
+
+def checkin_window(text, marker):
+    """Bounded window of assistant text since the acknowledgement: a marker
+    that already leads its own line stays anchored while the whole pending
+    region is short enough to still become the promised one-line reply;
+    anything else keeps only the unconfirmed-activity tail."""
+    if len(text) <= CHECKIN_ACTIVITY_BOUND:
+        return text
+    match = checkin_status_match(text, marker)
+    if (match is not None and not any(ch.isalnum() for ch in text[match.end():])
+            and len(text) - match.start() <= CHECKIN_ACTIVITY_BOUND):
+        return text[match.start():]
+    return text[-CHECKIN_ACTIVITY_BOUND:]
 
 
 def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, sent_text):
@@ -1328,7 +1358,9 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
     deadline = time.monotonic() + wait
     sent_sha = hashlib.sha256(sent_text.encode('utf-8')).hexdigest()
     ack_cursor = None
+    intent_seen = False
     activity = None
+    scan, text = after, ''
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1336,36 +1368,42 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
         time.sleep(min(.2, remaining))
         if not os.path.lexists(output_file):
             continue
-        records, _, _, _, _ = read_session_output(output_file, after=after, limit=500)
-        if ack_cursor is None:
-            # The acknowledgement must be the exact native record for these bytes.
-            intent_seen = False
+        # A busy stream pages the acknowledgement away from the reply, so
+        # each poll consumes only unread records: full pages -- bounded by
+        # rows or bytes -- advance a high-water cursor and every record is
+        # examined exactly once, never rescanned from the start. A gap stops
+        # the validated prefix, so no reply is ever matched across one.
+        while True:
+            records, _, last, _, _ = read_session_output(output_file, after=scan, limit=500)
             for rec in records:
-                if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
-                    continue
-                state = rec['data'].get('state')
-                if state == 'intent' and rec['data'].get('sha256') == sent_sha:
-                    intent_seen = True
-                elif state == 'accepted' and intent_seen:
-                    ack_cursor = rec['cursor']
-                    break
-        if ack_cursor is not None:
-            deltas = [r for r in records if r['kind'] == 'agent_message' and r['cursor'] > ack_cursor]
-            if deltas:
-                text = ''.join(r['data'].get('delta', '') for r in deltas)
-                status = checkin_status_text(text, marker)
-                if status is not None:
-                    return {'state': 'observed', 'cursor': deltas[-1]['cursor'],
-                            'text': status}
-                # A stream can hold only the marker so far: without status
-                # text after it there is no useful reply yet, so the bounded
-                # wait continues and the partial output stays activity.
-                # Caller-owned --file bytes stay intact, and the transport
-                # attaches no response to this request, so assistant text --
-                # even an exact echo inside unrelated output -- is unconfirmed
-                # activity, never a claimed reply.
-                activity = {'cursor': deltas[-1]['cursor'],
-                            'text': text[-CHECKIN_ACTIVITY_BOUND:]}
+                if ack_cursor is None:
+                    # The acknowledgement must be the exact native record for these bytes.
+                    if rec['kind'] != 'steer' or rec['data'].get('request_id') != request_id:
+                        continue
+                    state = rec['data'].get('state')
+                    if state == 'intent' and rec['data'].get('sha256') == sent_sha:
+                        intent_seen = True
+                    elif state == 'accepted' and intent_seen:
+                        ack_cursor = rec['cursor']
+                elif rec['kind'] == 'agent_message':
+                    # A stream can hold only the marker so far: without status
+                    # text after it there is no useful reply yet, so the bounded
+                    # wait continues and the partial output stays activity.
+                    # Caller-owned --file bytes stay intact, and the transport
+                    # attaches no response to this request, so assistant text --
+                    # even an exact echo inside unrelated output -- is unconfirmed
+                    # activity, never a claimed reply.
+                    text = checkin_window(text + rec['data'].get('delta', ''), marker)
+                    activity = {'cursor': rec['cursor'], 'text': text}
+                    status = checkin_status_text(text, marker)
+                    if status is not None:
+                        return {'state': 'observed', 'cursor': rec['cursor'],
+                                'text': status}
+            if not records:
+                break
+            scan = records[-1]['cursor']
+            if scan >= last:
+                break
         # A finished turn will not reply; stop instead of claiming one later.
         try:
             fresh = session_binding(args, manifest)
