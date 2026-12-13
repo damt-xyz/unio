@@ -61,10 +61,22 @@ unio doctor
 unio agents
 ```
 
+`unio new` prepares the project and the `codex` worker folder; it starts no helper.
+
 Next, [start your lead AI](start-with-your-ai.md) in `my-project/repo`.
 
-Start with one helper and add another when you want a second perspective. `agents` shows what is installed, not
-remaining quota or sign-in status. `smoke` makes real test calls, so it uses some of your allowance.
+If you have one AI subscription, leave the lead to do this first task solo: no helper is required. The default `low`
+tier allows one workflow per shared budget group, the registered lead already holds that slot, and a helper on the
+same subscription is refused before any provider call.
+
+To run work in parallel, add a helper on a different subscription after checking `unio policy`: it shows the active
+tier, the lead reservation and the account mappings. Letting a helper spend the lead's budget is a separate, explicit
+opt-in that Unio never applies on its own. Copy the matching [new-user starter prompt](../ai/NEW-USER-STARTERS.md)
+for [one subscription](../ai/NEW-USER-STARTERS.md#one-subscription) or
+[several subscriptions](../ai/NEW-USER-STARTERS.md#multiple-subscriptions) before you begin.
+
+`agents` shows what is installed, not remaining quota or sign-in status. `smoke` makes real test calls, so it uses
+some of your allowance.
 
 If your AI tool keeps asking before each `unio` command, or its own safety system refuses to run them,
 [allow those commands once](../SETUP.md#9-lead-ai-permissions) instead of switching its safety checks off. Unio's own
