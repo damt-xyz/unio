@@ -1665,6 +1665,18 @@
       "lanes": [
         "safety-core"
       ]
+    },
+    {
+      "id": "embed-run-wait-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-run-wait.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
     }
   ]
 }

@@ -23,15 +23,20 @@ exercised against synthetic fixtures (an unregistered suite, a missing
 nested reference) before it is trusted on the real tree.
 
 Coverage only counts real invocations. A direct registration is the script
-operand of a gate command shape the catalogue actually uses ("bash
-<script>", "python3 [-B] <script>"); an argv element that merely names a
-suite (an echo message) is text, not execution. A wrapper reference is an
-invocation line — python3 or bash with the suite as its script operand,
-including command-substitution forms like out=$(python3 -B "$HERE/x.py"
-2>&1) and variable-prefixed paths like python3
-"$QUALITY_REPO/tests/x.py"; comment lines and echo text never count. The
-inventory also reports a directly registered suite whose file has vanished
-and a nested suite that is executed directly as well (double execution).
+operand of one of the exact gate command shapes the catalogue uses ("bash
+<script>", "python3 [-B] <script>", nothing else); a syntax check
+("bash -n"), a "python3 -c" string or an argv element that merely names a
+suite (an echo message) is text, not execution. A wrapper reference is a
+line that starts with the invocation — python3 or bash with the suite as
+its script operand, optionally preceded by a shell variable assignment and
+command substitution, so forms like out=$(python3 -B "$HERE/x.py" 2>&1)
+and plain python3 "$QUALITY_REPO/tests/x.py" count while inline comments
+("true # python3 x.py"), comment lines and echo text never do. The
+script operand must be exactly a $HERE/<suite>, $QUALITY_REPO/tests/<suite>
+or literal tests/<suite> form, so the same basename in another directory
+never counts. The inventory also reports a directly registered suite
+whose file has vanished and a nested suite that is executed directly as
+well (double execution).
 
 Correction regressions (review 2026-11-16, REQUEST-CHANGES): a catalogue
 override can never print the canonical full-gate success string; an outer
@@ -134,51 +139,62 @@ def marker_command(cid, marker, lanes):
     return {"id": cid, "argv": ["touch", str(marker)], "lanes": lanes}
 
 
-# Direct gate command shapes the catalogue actually uses: "bash <script>"
-# and "python3 [-B] <script>". Any other argv — echo, touch, a -c command
-# string — runs no suite file, so it can never register one.
-DIRECT_RUNNERS = ("bash", "python3", "python")
-# A wrapper invocation line: python3 (or bash) with optional dash flags,
-# then one non-space token for the script. Matches plain invocations,
-# command substitutions like out=$(python3 -B "$HERE/x.py" 2>&1) and
-# variable-prefixed paths like "$QUALITY_REPO/tests/x.py".
-WRAPPER_CALL = re.compile(r"\b(?:bash|python3?)\b(?:\s+-{1,2}[\w-]+)*\s+(\S+)")
+# Direct gate command shapes the catalogue actually uses: exactly
+# "bash <script>" and "python3 [-B] <script>". No other argv runs a suite
+# file: "bash -n" is a syntax check, "python3 -c" runs a string, and an
+# echo or touch argument is text — none of them can register a suite.
+# A wrapper invocation line, anchored at the command start: an optional
+# shell variable assignment and command substitution may precede the
+# interpreter, python3 may carry -B, then one non-space script operand.
+# Anchoring rejects inline comments ("true # python3 x.py") and quoted
+# mentions inside another command's arguments; the operand forms below
+# reject the same basename in a different directory.
+WRAPPER_CALL = re.compile(
+    r"^(?:[A-Za-z_]\w*=)?(?:\$\()?(?:bash|python3)\b(?:\s+-B)?\s+(\S+)")
 
 
 def direct_suite_path(entry):
     """The script path a catalogue entry runs directly, or None.
 
-    Pragmatic shape recognition, not a shell parser: the runner program
-    must be bash or python3/python, dash flags are skipped, and the first
-    remaining argument is the script operand. An argument that merely
-    names a suite (echo text) never reaches that position.
+    Exact shape recognition, not a shell parser: "bash <script>" or
+    "python3 [-B] <script>" with nothing else. A syntax check, a -c
+    string or an argument that merely names a suite never matches.
     """
     argv = entry["argv"]
-    if not argv or argv[0] not in DIRECT_RUNNERS:
-        return None
-    rest = argv[1:]
-    while rest and rest[0].startswith("-"):
-        rest = rest[1:]
-    return rest[0] if rest else None
+    if len(argv) == 2 and argv[0] in ("bash", "python3"):
+        return argv[1]
+    if len(argv) == 3 and argv[0] == "python3" and argv[1] == "-B":
+        return argv[2]
+    return None
+
+
+def wrapper_operands(suite):
+    """The exact script-operand forms that reference a nested suite.
+
+    The tracked wrappers invoke their nested suites as "$HERE/<name>",
+    "$QUALITY_REPO/tests/<name>" or a literal "tests/<name>"; a path with
+    the same basename in any other directory is a different script.
+    """
+    name = suite.rsplit("/", 1)[-1]
+    return (f"$HERE/{name}", f"$QUALITY_REPO/tests/{name}", suite)
 
 
 def wrapper_references(wrapper_text, suite):
     """True when a wrapper line invokes the suite, not merely mentions it.
 
-    Comment lines and echo text never count. Any other line counts when it
-    carries a recognized invocation whose script token ends with the suite
-    path — the forms the tracked wrappers actually use.
+    Comment lines and echo text never count. Any other line counts only
+    when it starts with a recognized invocation whose script operand is
+    one of the exact nested-suite forms.
     """
-    name = suite.rsplit("/", 1)[-1]
+    operands = wrapper_operands(suite)
     for raw in wrapper_text.splitlines():
         line = raw.strip()
         if (not line or line.startswith("#")
                 or line.split(None, 1)[0] == "echo"):
             continue
-        for match in WRAPPER_CALL.finditer(line):
-            candidate = match.group(1).strip("\"'")
-            if candidate == name or candidate.endswith("/" + name):
-                return True
+        match = WRAPPER_CALL.match(line)
+        if match and match.group(1).strip("\"'") in operands:
+            return True
     return False
 
 
@@ -186,9 +202,12 @@ def inventory_problems(tests_dir, catalogue_path, wrapper_nested, standalone_opt
     """Suites in tests_dir that no gate line reaches, and stale references.
 
     A tests/unio-*.py or .sh suite is reachable when the catalogue runs it
-    directly under a recognized command shape (bash or python3 [-B], never
-    an echo argument), when a registered wrapper invokes it transitively on
-    a real, non-comment, non-echo invocation line (checked, never rerun), or
+    directly in one of the exact command shapes (bash <script> or
+    python3 [-B] <script>; never a syntax check, a -c string or an echo
+    argument), when a registered wrapper invokes it transitively on a
+    line that starts with the invocation — carrying one of the exact
+    nested-suite operand forms, never an inline comment, comment line,
+    echo text or same-basename path in another directory — or
     when it is explicitly documented as a standalone opt-in suite. A
     directly registered suite whose file has vanished, and a nested suite
     that the catalogue also executes directly, are reported as problems.
@@ -380,6 +399,54 @@ def main():
         check("command-substitution and variable-prefixed invocations count",
               problems == ["suite tests/unio-forms-echoed.py is reached by no gate "
                            "command, wrapper or documented opt-in"], problems)
+
+        print("inventory: syntax checks, inline comments and wrong directories")
+        shape_dir = root / "inventory shape tests"
+        shape_dir.mkdir()
+        (shape_dir / "unio-shape-syntax.sh").write_text("pass\n")
+        (shape_dir / "unio-shape-code.py").write_text("pass\n")
+        (shape_dir / "unio-shape-wrapper.sh").write_text(
+            'true # python3 -B tests/unio-shape-code.py\n'
+            'python3 "$QUALITY_REPO/tools/unio-shape-code.py"\n')
+        shape_catalogue = root / "inventory shape catalogue.json"
+        shape_catalogue.write_text(json.dumps({
+            "format": 1, "lanes": ["alpha"],
+            "commands": [
+                {"id": "syntax", "argv": ["bash", "-n", "tests/unio-shape-syntax.sh"],
+                 "lanes": ["alpha"]},
+                {"id": "code", "argv": ["python3", "-c",
+                                        "print('tests/unio-shape-code.py')"],
+                 "lanes": ["alpha"]},
+                {"id": "wrap", "argv": ["bash", "tests/unio-shape-wrapper.sh"],
+                 "lanes": ["alpha"]},
+            ],
+        }))
+        problems = inventory_problems(
+            shape_dir, shape_catalogue,
+            {"tests/unio-shape-wrapper.sh": ["tests/unio-shape-code.py"]}, {})
+        check("bash -n and python3 -c are not execution",
+              problems == [
+                  "wrapper tests/unio-shape-wrapper.sh no longer references "
+                  "nested suite tests/unio-shape-code.py",
+                  "suite tests/unio-shape-code.py is reached by no gate command, "
+                  "wrapper or documented opt-in",
+                  "suite tests/unio-shape-syntax.sh is reached by no gate command, "
+                  "wrapper or documented opt-in",
+              ], problems)
+        check("an inline comment is not a wrapper reference",
+              not wrapper_references("true # python3 -B tests/unio-shape-code.py",
+                                     "tests/unio-shape-code.py"))
+        check("a same-basename path in another directory is not a reference",
+              not wrapper_references('python3 "$QUALITY_REPO/tools/unio-shape-code.py"',
+                                     "tests/unio-shape-code.py"))
+        check("the exact wrapper forms remain references",
+              wrapper_references('python3 "$QUALITY_REPO/tests/unio-shape-code.py"',
+                                 "tests/unio-shape-code.py")
+              and wrapper_references(
+                  'out=$(python3 -B "$HERE/unio-shape-code.py" 2>&1) || rc=$?',
+                  "tests/unio-shape-code.py")
+              and wrapper_references("python3 -B tests/unio-shape-code.py",
+                                     "tests/unio-shape-code.py"))
 
         print("inventory: stale and doubly executed registrations are detected")
         stale_dir = root / "inventory stale tests"

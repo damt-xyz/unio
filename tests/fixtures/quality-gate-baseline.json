@@ -21,7 +21,8 @@
     "test-unio-route-contract": "python3 -B tests/unio-route-contract.py",
     "test-unio-external-evidence": "python3 -B tests/unio-external-evidence.py",
     "test-unio-review-context": "python3 -B tests/unio-review-context.py",
-    "test-unio-ledger-writers": "python3 -B tests/unio-ledger-writers.py"
+    "test-unio-ledger-writers": "python3 -B tests/unio-ledger-writers.py",
+    "embed-run-wait-check": "python3 -B tools/embed-run-wait.py --check"
   },
   "commands": [
     "bash -n unio-install.sh",
