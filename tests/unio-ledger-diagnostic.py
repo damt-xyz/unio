@@ -34,7 +34,13 @@ must be a regular file whose identity survives the lease wait and is
 rechecked directly before the replacement or any reconciliation, and a
 persistent reports-directory fsync failure stays ``applied_unverified``
 with the intent record kept until a retry syncs successfully, so an
-unverified apply can never be re-reported as a verified success.
+unverified apply can never be re-reported as a verified success. A
+success record left undurable by a persistent package-dir sync failure
+also keeps every repeat ``applied_unverified`` — never
+``already_applied`` — until the sync succeeds, and the settled repeat
+overwrites no bytes. The bounded receipt and audit reads refuse
+non-regular, non-private or unstable inputs, and deeply nested
+malformed JSON refuses instead of crashing the parser.
 
 Every case asserts the fixture journal is byte-identical afterwards (no
 ledger mutation) and a subprocess guard proves zero provider launches.
@@ -613,6 +619,19 @@ def check_recovery_apply(ns, root):
     expect_refusal("malformed audit", case_root, staged, ledger,
                    ("audit_unreadable",))
 
+    case_root, ledger, backup, staged = setup("apply-audit-deep")
+    audit_of(case_root, staged).write_text("[" * 10000 + "]" * 10000 + "\n")
+    os.chmod(str(audit_of(case_root, staged)), 0o600)
+    expect_refusal("deeply nested malformed audit refuses, not a crash",
+                  case_root, staged, ledger, ("audit_unreadable",))
+
+    case_root, ledger, backup, staged = setup("apply-receipt-deep")
+    deep_receipt = package_of(case_root, staged) / "receipt.json"
+    deep_receipt.write_bytes(b"[" * 10000 + b"]" * 10000 + b"\n")
+    os.chmod(str(deep_receipt), 0o600)
+    expect_refusal("deeply nested malformed receipt refuses, not a crash",
+                  case_root, staged, ledger, ("receipt_unreadable",))
+
     case_root, ledger, backup, staged = setup("apply-audit-digests")
     craft_audit(case_root, staged, "applied", ledger_sha="0" * 64)
     expect_refusal("audit digest mismatch", case_root, staged, ledger,
@@ -868,7 +887,56 @@ def check_recovery_apply(ns, root):
           result["state"] == "applied" and result["reconciled"] is True,
           json.dumps(result))
 
-    # 11. End-to-end: replay the exact `quality ledger-recovery-apply`
+    # 11. Durability of the recorded success: a package-dir sync that
+    #     fails only once the journal is already replaced leaves the
+    #     on-disk success record undurable. A repeat under the same
+    #     persistent error stays applied_unverified — never
+    #     already_applied — and once the error clears the repeat
+    #     reports already_applied without overwriting any bytes.
+    case_root, ledger, backup, staged = setup("apply-audit-fsync")
+    package_dir = str(package_of(case_root, staged))
+    real_fsync = recovery_ns["_fsync_dir"]
+
+    def audit_fsync_failing(path):
+        if (os.path.realpath(path) == os.path.realpath(package_dir)
+                and ledger.read_bytes() == payload):
+            raise OSError("simulated package dir sync failure")
+        return real_fsync(path)
+
+    recovery_ns["_fsync_dir"] = audit_fsync_failing
+    try:
+        result = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+        check("package-dir sync failure at the success record is applied_unverified",
+              result["state"] == "applied_unverified"
+              and result["reason"] == "audit_write_failed",
+              json.dumps(result))
+        check("package-dir sync failure keeps the replaced journal",
+              ledger.read_bytes() == payload)
+        check("package-dir sync failure leaves the success record on disk",
+              json.loads(audit_of(case_root, staged).read_text())["state"]
+              == "applied")
+        package_after_failure = tree_state(package_of(case_root, staged))
+        repeat = apply_(str(case_root), staged["package_id"],
+                        staged["ledger_sha256"], staged["backup_sha256"])
+        check("persistent package-dir sync failure never claims already_applied",
+              repeat["state"] == "applied_unverified"
+              and repeat["reason"] == "audit_dir_sync_failed",
+              json.dumps(repeat))
+        check("unverified repeat overwrites no bytes",
+              tree_state(package_of(case_root, staged)) == package_after_failure
+              and ledger.read_bytes() == payload)
+    finally:
+        recovery_ns["_fsync_dir"] = real_fsync
+    settled = apply_(str(case_root), staged["package_id"],
+                     staged["ledger_sha256"], staged["backup_sha256"])
+    check("repeat once the package-dir sync clears reports already_applied",
+          settled["state"] == "already_applied", json.dumps(settled))
+    check("settled repeat overwrites no bytes",
+          tree_state(package_of(case_root, staged)) == package_after_failure
+          and ledger.read_bytes() == payload)
+
+    # 12. End-to-end: replay the exact `quality ledger-recovery-apply`
     #     entry the bash engine performs, including option parsing.
     case_root, ledger, backup, staged = setup("apply-engine")
     env = {k: v for k, v in os.environ.items() if not k.startswith("UNIO_")}
@@ -919,6 +987,48 @@ def check_recovery_apply(ns, root):
     check("engine apply replaced the journal", ledger.read_bytes() == payload)
     check("engine apply hides row contents",
           marker.decode("ascii") not in done.stdout + done.stderr)
+
+def check_bounded_reads(ns, root):
+    """The bounded receipt/audit reads refuse unsafe or unstable inputs."""
+    read_bounded = ns["ledger_recovery_ns"]["_read_bounded"]
+    case_root = root
+    case_root.mkdir(parents=True, exist_ok=True)
+
+    def private(name, data):
+        path = case_root / name
+        path.write_bytes(data)
+        os.chmod(str(path), 0o600)
+        return path
+
+    good = private("private.json", b'{"ok": true}\n')
+    check("bounded read returns a private regular file's bytes",
+          read_bounded(str(good), 64 * 1024) == b'{"ok": true}\n')
+
+    world = case_root / "world.json"
+    world.write_bytes(b'{"ok": true}\n')
+    os.chmod(str(world), 0o644)
+    check("bounded read refuses a world-readable file",
+          read_bounded(str(world), 64 * 1024) is None)
+
+    shared = private("shared.json", b'{}\n')
+    os.link(str(shared), str(case_root / "outside.json"))
+    check("bounded read refuses a hardlinked file",
+          read_bounded(str(shared), 64 * 1024) is None)
+
+    linked = case_root / "linked.json"
+    linked.symlink_to(good)
+    check("bounded read refuses a symlink",
+          read_bounded(str(linked), 64 * 1024) is None)
+
+    fifo = case_root / "fifo.json"
+    os.mkfifo(str(fifo), 0o600)
+    check("bounded read refuses a fifo without blocking",
+          read_bounded(str(fifo), 64 * 1024) is None)
+
+    oversized = private("oversized.json", b'x' * 100)
+    check("bounded read refuses an over-limit input",
+          read_bounded(str(oversized), 16) is None)
+
 
 def main():
     print('ledger diagnostic: selected-function harness against the installed engine')
@@ -1007,6 +1117,7 @@ def main():
         check_recovery_plan(ns, root / 'recovery')
         check_recovery_stage(ns, root / 'recovery-stage')
         check_recovery_apply(ns, root / 'recovery-apply')
+        check_bounded_reads(ns, root / 'recovery-bounded')
 
     print(f'unio-ledger-diagnostic: {checks} checks passed')
 

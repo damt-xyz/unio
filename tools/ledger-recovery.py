@@ -38,13 +38,20 @@ temp has atomically replaced the journal and the journal's directory
 sync has succeeded. If that directory sync fails, the result is
 ``applied_unverified`` and the intent record stays: a repeat reconciles
 only after the sync succeeds, so a persistent fsync error can never be
-re-reported as a verified success. An interruption between the
+re-reported as a verified success. The same honesty covers a recorded
+success: ``already_applied`` is reported only after the package
+directory sync confirms the success record is durable, so a persistent
+package-dir sync failure keeps the repeat ``applied_unverified`` and
+writes no bytes. An interruption between the
 two leaves a truthful state: a repeat either reconciles (the journal
 already hashes to the backup digest, after re-syncing the directory
 and rechecking the STOP identity) or reports exactly what is known.
 The staged receipt, the archived copies and the STOP file are never
 modified. No ledger row content is ever disclosed; results carry
-digests, counts and identities only.
+digests, counts and identities only. The bounded receipt and audit
+reads use the same nonblocking, regular-file, private-file and
+stable-identity checks as the verified stream reads, and malformed
+deeply nested JSON refuses instead of crashing the parser.
 """
 import fcntl
 import hashlib
@@ -169,23 +176,44 @@ def _read_verified(path):
 
 
 def _read_bounded(path, limit):
-    """Read one small private file (receipt, audit) with type checks."""
+    """Read one small private file (receipt, audit) with verified reads.
+
+    The same open discipline and stable-identity checks as
+    ``_read_verified``, plus the private-file rules: a nonblocking open
+    of one regular, non-symlink, size-bounded file whose identity is
+    confirmed private (exactly one link, mode 0600) on the descriptor
+    and on the path, and stable across the read.
+    """
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-                     | getattr(os, 'O_CLOEXEC', 0))
-    except OSError:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) \
+            | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+        fd = os.open(path, flags)
+    except (OSError, ValueError, TypeError):
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        pre_fd = os.fstat(fd)
+        pre_path = os.lstat(path)
+        if (not stat.S_ISREG(pre_fd.st_mode)
+                or not _check_private_file(path, pre_fd)
+                or not _check_private_file(path, pre_path)
+                or _identity(pre_fd) != _identity(pre_path)):
             return None
         data = b''
         while len(data) <= limit:
             chunk = os.read(fd, min(CHUNK, limit + 1 - len(data)))
             if not chunk:
-                return data
+                break
             data += chunk
-        return None
-    except OSError:
+        post_fd = os.fstat(fd)
+        post_path = os.lstat(path)
+        if (len(data) > limit
+                or _identity(pre_fd) != _identity(post_fd)
+                or _identity(pre_path) != _identity(post_path)
+                or _identity(post_fd) != _identity(post_path)
+                or post_fd.st_size != len(data)):
+            return None
+        return data
+    except (OSError, ValueError):
         return None
     finally:
         try:
@@ -254,7 +282,7 @@ def _validate_package(package_dir, package_id, expect_ledger, expect_backup):
         return None, 'receipt_unreadable'
     try:
         receipt = json.loads(data.decode('utf-8'))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None, 'receipt_unreadable'
     reason = _validate_receipt(receipt, package_id, expect_ledger, expect_backup)
     if reason is not None:
@@ -328,7 +356,7 @@ def _read_audit(package_dir, package_id, expect_ledger, expect_backup):
         return None, 'audit_unreadable'
     try:
         audit = json.loads(data.decode('utf-8'))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None, 'audit_unreadable'
     if (not isinstance(audit, dict) or audit.get('schema_version') != 1
             or audit.get('package_id') != package_id
@@ -544,6 +572,19 @@ def _apply_under_lease(root, ledger_path, package_dir, package_id,
 
     if audit is not None and audit.get('state') == 'applied':
         if live_sha == expect_backup:
+            # The recorded success is only durable once the package
+            # directory sync has succeeded: under a persistent sync
+            # failure the repeat stays applied_unverified instead of
+            # claiming already_applied, and no byte is rewritten.
+            try:
+                _fsync_dir(package_dir)
+            except OSError:
+                return {
+                    'schema_version': SCHEMA_VERSION,
+                    'state': 'applied_unverified',
+                    'reason': 'audit_dir_sync_failed',
+                    'package_id': package_id,
+                }
             return {
                 'schema_version': SCHEMA_VERSION,
                 'state': 'already_applied',

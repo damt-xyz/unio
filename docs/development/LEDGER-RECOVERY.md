@@ -98,9 +98,16 @@ Under the lease it revalidates everything: the package's paths, file
 types, private modes and single links, the original stage receipt
 (schema, action, package identity, both digests, counts), the archived
 copies' digests and byte counts, and a freshly recomputed
-`recovery-plan` against the live ledger and the archived backup. A
+`recovery-plan` against the live ledger and the archived backup. The
+bounded receipt and audit reads use the same nonblocking open and
+stable-identity checks as the archived-copy reads and also refuse a
+non-regular, symlinked, hardlinked or non-private (not 0600 with
+exactly one link) input. A
 missing, stale, swapped, malformed, symlinked or hardlinked input
-refuses with a JSON reason and exit 2 without a write; a journal that
+refuses with a JSON reason and exit 2 without a write — malformed
+deeply nested receipt or audit JSON refuses
+(`receipt_unreadable`, `audit_unreadable`) instead of crashing the
+parser — and a journal that
 changed since staging — including rows appended afterwards — can no
 longer confirm the plan and is never overwritten.
 
@@ -132,7 +139,12 @@ success on a persistent fsync error. A repeat with the same package
 and digests reconciles only after the directory sync succeeds and the
 success record is written, so an unverified apply is never re-reported
 as `already_applied`; on the reconcile path a persistent audit error is
-also unverified, never a refusal that would claim nothing changed. The
+also unverified, never a refusal that would claim nothing changed.
+`already_applied` itself is only reported after the package directory
+sync confirms the recorded success is durable: a package-directory
+sync that keeps failing keeps the repeat `applied_unverified` (reason
+`audit_dir_sync_failed`) without writing any bytes, and once the error
+clears a repeat reports `already_applied` with nothing overwritten. The
 STOP identity checks are not atomic with a manual resume: an operator
 who removes STOP between the last recheck and the replacement voids
 the quiesce. The apply therefore requires an operator maintenance
