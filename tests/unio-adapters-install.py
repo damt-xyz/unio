@@ -166,6 +166,32 @@ class AdapterInstallTests(unittest.TestCase):
         self.assertEqual(snapshot(self.base), before)
         self.assert_no_sentinel()
 
+    def test_integrations_role_labels_are_truthful(self):
+        # The static labels must state each helper's actual role without
+        # presenting a pinned tool version, model identity or capacity.
+        conf = self.base / HOSTILE
+        self.install(conf)
+        result = self.integrations(conf, '--json', cwd=self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        roles = {a['name']: a['role'] for a in json.loads(result.stdout)['adapters']}
+        self.assertTrue(roles['vibe-worker'].startswith('implementation worker (Mistral Vibe'),
+                        roles['vibe-worker'])
+        self.assertTrue(roles['antigravity-worker'].startswith('implementation worker (Antigravity'),
+                        roles['antigravity-worker'])
+        self.assertTrue(roles['perplexity-worker'].startswith('research and code-proposal adapter'),
+                        roles['perplexity-worker'])
+        self.assertTrue(roles['copilot-worker'].startswith('routine proposal worker'),
+                        roles['copilot-worker'])
+        for name, role in roles.items():
+            self.assertNotRegex(role, r'\d+\.\d+', name + ': ' + role)
+        text = self.integrations(conf, cwd=self.home)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn('vibe-worker — implementation worker (Mistral Vibe', text.stdout)
+        self.assertIn('antigravity-worker — implementation worker (Antigravity', text.stdout)
+        self.assertIn('installed: true', text.stdout)
+        self.assertIn('Manual external installation and sign-in remain required', text.stdout)
+        self.assert_no_sentinel()
+
     def test_unsafe_targets_refused_before_any_adapter_is_replaced(self):
         def prepare(label):
             conf = self.base / ('conf ' + label)

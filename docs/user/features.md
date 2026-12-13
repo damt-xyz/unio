@@ -55,10 +55,12 @@ other agents review the changes, and you stay in control.
 - **Use the right worker.** [Packaged integrations](../development/AGENT-FLEET.md) connect implementation agents and
   research/proposal tools. A [local command audit](../WORKER-CONNECTIONS.md) helps catch setup problems;
   [task experience](../MODEL-EXPERIENCE.md) records checked outcomes to guide future assignments.
-- **Optional subscription adapters.** [Adapters](../integrations/README.md) connect Mistral Vibe workers and
-  Perplexity Pro research. Perplexity can research a task and propose code; an implementation agent reviews the
-  proposal, makes suitable changes and tests them. The installer packages both adapter scripts; they require their own
-  installed, signed-in tools and explicit configuration.
+- **Optional subscription adapters.** [Adapters](../integrations/README.md) add two implementation workers (Mistral
+  Vibe, Antigravity) and two research or proposal helpers (Perplexity Pro, GitHub Copilot) for the external tools you
+  install yourself. Perplexity can research a task and propose code; an implementation agent reviews the proposal, makes
+  suitable changes and tests them. The installer packages all four adapter scripts; bundling one does not enable it, and
+  each needs its own installed, signed-in tool, explicit configuration and separate allowance. A bundled script or a
+  reported tool version is not proof of sign-in, and an unsupported observation stays Unknown rather than signed out.
 - **Route profiles.** [Route profiles](../integrations/ROUTE-PROFILES.md) turn reusable Vibe launch settings into an
   existing route command for you to review and add. Compilation is local and read-only; it does not start an AI or
   change your configuration.
