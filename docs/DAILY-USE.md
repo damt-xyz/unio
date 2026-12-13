@@ -40,7 +40,7 @@ pairing is not included.
 ## Start the lead AI
 
 Start your preferred AI coding CLI, such as `codex`, in the same repository.
-Paste the [README startup prompt](../README.md#start-with-your-ai), followed
+Paste the [existing-project prompt](user/start-with-your-ai.md#an-existing-project), followed
 by the task you want done. The [AI startup guide](ai/START_HERE.md)
 explains the local checks and how to register the lead's configured alias.
 For another project, open a separate terminal in its own workspace and follow
