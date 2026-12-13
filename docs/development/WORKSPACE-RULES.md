@@ -88,6 +88,24 @@ and the newest log entries. Existing owner authorization for available AI
 work on Unio and milestones persists; do not request it again for routine
 assignments. Preserve invocation budgets, no-retry rules and review evidence.
 
+## One official issue board
+
+The single official board is
+[github.com/damt-xyz/unio/issues](https://github.com/damt-xyz/unio/issues),
+with the board policy pinned as
+[issue #7](https://github.com/damt-xyz/unio/issues/7):
+
+- Search existing issues first; open one issue for the work instead of
+  starting a second thread.
+- Mark it in progress while you work, and update that same issue at every
+  checkpoint and at handoff.
+- Keep private details out of the issue: no credentials, local paths, private
+  task text or other sensitive specifics.
+- Close only after the fix is verified on the default branch, with the exact
+  fix, the tests that prove it and the first release that carries it recorded.
+- When a newer PR supersedes an older one, reconcile them by ancestry so the
+  surviving PR is explicit; keep PRs with unique, still-needed work open.
+
 ## Lead continuity
 
 Answer status or explanation questions briefly, then continue authorized work

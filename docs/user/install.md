@@ -45,6 +45,10 @@ checksums.
 - **Starting a different project:** copy a [beginner starter prompt](../ai/NEW-USER-STARTERS.md) for one
   subscription or several.
 
+Note that `unio onboard` on its own only prints a setup plan. The interactive
+managed setup is offered by `unio lead-session start`; starting a provider CLI yourself cannot
+trigger it.
+
 ## Your first real task
 
 Try a project you do not mind experimenting on, for example with Codex:
