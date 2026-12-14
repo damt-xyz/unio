@@ -56,7 +56,30 @@ DISPATCH = '''  onboard)
 '''
 DISPATCH_ANCHOR = '  policy)   shift; cmd_policy "$@";;\n'
 
-HELP = '''  unio onboard [--answers FILE] [--json]
+HELP = '''  unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
+                                     read-only quick-onboarding plan: four
+                                     basic questions in owner order (tools,
+                                     lead, goal, preferred pace), then a
+                                     current-versus-proposed workflow,
+                                     exact native commands and a copyable
+                                     starter prompt. Plan only: nothing is
+                                     applied, written or launched; no
+                                     agent/model/auth/quota probes; works
+                                     outside projects; noninteractive use
+                                     needs --answers FILE (docs/QUICK-ONBOARDING.md)
+                                     --superpowers off|plan|task is a prompt
+                                     preference only (no saved preference,
+                                     no download or probe): off or omitted
+                                     changes nothing; plan asks the lead for
+                                     the Superpowers brainstorming and
+                                     writing-plans skills
+                                     (https://github.com/obra/superpowers),
+                                     task asks for one fitting skill (for
+                                     example systematic-debugging) for the
+                                     single task named in the goal; both
+                                     are requests, not activation
+'''
+HELP_OLD = '''  unio onboard [--answers FILE] [--json]
                                      read-only quick-onboarding plan: four
                                      basic questions in owner order (tools,
                                      lead, goal, preferred pace), then a
@@ -73,8 +96,15 @@ HELP_ANCHOR = ('  unio policy [--json]          current mode/tier/lead/'
 
 COMPLETION_CMDS_OLD = 'status mode tier lead account policy agents'
 COMPLETION_CMDS_NEW = 'status mode tier lead account onboard policy agents'
-COMPLETION_ARM = ('    onboard) COMPREPLY=( $(compgen -W '
-                  '"--answers --json --help" -- "$cur") );;\n')
+COMPLETION_ARM = ('''    onboard)
+      if [ "${COMP_WORDS[COMP_CWORD-1]}" = "--superpowers" ]; then
+        COMPREPLY=( $(compgen -W "off plan task" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "--answers --json --superpowers --help" -- "$cur") )
+      fi;;
+''')
+COMPLETION_ARM_OLD = ('    onboard) COMPREPLY=( $(compgen -W '
+                      '"--answers --json --help" -- "$cur") );;\n')
 COMPLETION_ANCHOR = ('    policy) COMPREPLY=( $(compgen -W "--json" '
                      '-- "$cur") );;\n')
 
@@ -99,16 +129,27 @@ def main():
                                   DISPATCH + DISPATCH_ANCHOR, 1)
 
     if HELP not in updated:
-        assert updated.count(HELP_ANCHOR) == 1, 'help anchor missing'
-        updated = updated.replace(HELP_ANCHOR, HELP + HELP_ANCHOR, 1)
+        if HELP_OLD in updated:
+            assert updated.count(HELP_OLD) == 1, 'old onboard help duplicate'
+            updated = updated.replace(HELP_OLD, HELP, 1)
+        else:
+            assert updated.count(HELP_ANCHOR) == 1, 'help anchor missing'
+            updated = updated.replace(HELP_ANCHOR, HELP + HELP_ANCHOR, 1)
 
     if COMPLETION_CMDS_NEW not in updated:
         assert updated.count(COMPLETION_CMDS_OLD) == 1, 'completion cmds missing'
         updated = updated.replace(COMPLETION_CMDS_OLD, COMPLETION_CMDS_NEW, 1)
     if COMPLETION_ARM not in updated:
-        assert updated.count(COMPLETION_ANCHOR) == 1, 'completion anchor missing'
-        updated = updated.replace(COMPLETION_ANCHOR,
-                                  COMPLETION_ARM + COMPLETION_ANCHOR, 1)
+        if COMPLETION_ARM_OLD in updated:
+            assert updated.count(COMPLETION_ARM_OLD) == 1, \
+                'old onboard completion duplicate'
+            updated = updated.replace(COMPLETION_ARM_OLD,
+                                      COMPLETION_ARM, 1)
+        else:
+            assert updated.count(COMPLETION_ANCHOR) == 1, \
+                'completion anchor missing'
+            updated = updated.replace(COMPLETION_ANCHOR,
+                                      COMPLETION_ARM + COMPLETION_ANCHOR, 1)
 
     if sys.argv[1:] == ['--check']:
         if old != updated:

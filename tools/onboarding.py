@@ -62,6 +62,14 @@ MAX_NAME = 64
 MAX_GOAL = 4096
 MAX_ATTEMPTS = 5
 
+# `--superpowers off|plan|task` is a prompt preference only: it adds one
+# short request to the copyable starter prompt and changes nothing else.
+# No preference is persisted, nothing is downloaded, probed, loaded or
+# executed, and the values are the three known ones below — never an
+# arbitrary skill name or path.
+SUPERPOWERS_VALUES = ('off', 'plan', 'task')
+SUPERPOWERS_SOURCE = 'https://github.com/obra/superpowers'
+
 # Public paces are Fast/Balanced/Thorough (owner direction, FAST-MODE-NAME
 # contract). Stored schema-1 machine modes stay yolo/medium/safe; this
 # mapping is local to this new helper and changes no existing helper.
@@ -412,8 +420,13 @@ def recommend_lead(tools):
     return sorted(eligible)[0] if eligible else None
 
 
-def build_plan(answers, context):
-    """One validated plan builder shared by interactive and answers paths."""
+def build_plan(answers, context, superpowers='off'):
+    """One validated plan builder shared by interactive and answers paths.
+
+    superpowers is the prompt preference from the `--superpowers` option:
+    'off' (or omitted) keeps the output identical to the baseline; 'plan'
+    or 'task' only adds one short request to the starter prompt.
+    """
     detected = context['agents']['names']
     current = context['current']
     inside = context['root'] is not None
@@ -746,16 +759,55 @@ def build_plan(answers, context):
                                          goal=answers['goal'],
                                          unknowns=unknowns,
                                          known_count=len(known),
-                                         diagnostic=policy_error),
+                                         diagnostic=policy_error,
+                                         superpowers=superpowers),
         'unknowns': unknowns,
         'notes': notes,
     }
     return plan
 
 
+def superpowers_request(kind):
+    """One short plain-language request; a preference, never activation.
+
+    Availability and use stay unverified: no skill is downloaded,
+    loaded, executed or searched for here, and the values reaching this
+    function are only the known 'plan'/'task' choices.
+    """
+    if kind == 'plan':
+        return (
+            'Optional request, only if you already have the Superpowers '
+            'skills (' + SUPERPOWERS_SOURCE + '): for this planning '
+            'phase, please use the brainstorming and writing-plans '
+            'skills — compare the options briefly, respect the '
+            'approvals already in place, and write a scoped plan for '
+            'this Unio work with the checks you would run; stop before '
+            'implementing anything and wait for the owner. This is a '
+            'request, not activation: I have not verified the skills '
+            'are available or work; use them only if already present, '
+            'tell me if they are missing, and otherwise follow the '
+            'normal Unio workflow. Do not install anything, start '
+            'nested agents, change permissions, or apply this to '
+            'workers automatically.')
+    return (
+        'Optional request, only if you already have the Superpowers '
+        'skills (' + SUPERPOWERS_SOURCE + '): use the one skill that '
+        'fits the single task named in the goal — for example '
+        'systematic-debugging for a bug — and if the task is not '
+        'clear, agree the task with the owner first; when you '
+        'delegate, name that one skill exactly once in the task '
+        'assignment you hand off, for this task only. This is a '
+        'request, not activation: I have not verified the skill is '
+        'available or works; use it only if already present, tell me '
+        'if it is missing, and otherwise follow the normal Unio '
+        'workflow. Do not install anything, start nested agents, '
+        'change permissions, or spread this to other tasks or '
+        'sessions.')
+
+
 def starter_prompt(plan_tools, groups, pace, tier, lead, auto_note,
                    sequential, preference, goal, unknowns, known_count,
-                   diagnostic):
+                   diagnostic, superpowers='off'):
     lines = [
         'You are the proposed lead for this Unio project; this plan is '
         'not applied yet. Inspect the current instructions and settings '
@@ -767,6 +819,9 @@ def starter_prompt(plan_tools, groups, pace, tier, lead, auto_note,
         goal if goal is not None else 'Unknown — ask the owner.',
         '',
     ]
+    if superpowers in ('plan', 'task'):
+        lines.append(superpowers_request(superpowers))
+        lines.append('')
     if pace is not None:
         lines.append('Pace: ' + PACE_DESCRIPTIONS[pace])
         lines.append('Mode: ' + pace + ' (stored schema-1 value '
@@ -1083,7 +1138,8 @@ def interactive_answers(context, banner=None, goal_default=None):
 
 
 def usage():
-    return ('usage: unio onboard [--answers FILE] [--json]\n'
+    return ('usage: unio onboard [--answers FILE] [--json] '
+            '[--superpowers off|plan|task]\n'
             'Read-only quick-onboarding plan: four basic questions '
             '(tools/subscriptions, lead choice, goal, preferred pace),\n'
             'a current-versus-proposed workflow, exact native commands '
@@ -1092,6 +1148,22 @@ def usage():
             'agent/model/auth/quota probes. Works outside projects.\n'
             'Noninteractive use requires --answers FILE (bounded strict '
             'JSON, schema 1); it never waits for input.\n'
+            '--superpowers off|plan|task is a prompt preference only '
+            '(no saved preference, no download or probe):\n'
+            '  off    default; the plan is identical to today\'s '
+            'output\n'
+            '  plan   adds one request to the starter prompt: ask the '
+            'lead for the Superpowers brainstorming and\n'
+            '        writing-plans skills (' + SUPERPOWERS_SOURCE
+            + '), if available, for the planning phase only\n'
+            '  task   adds one request to the starter prompt: ask for '
+            'one fitting Superpowers skill (for example\n'
+            '        systematic-debugging) for the single task named '
+            'in the goal\n'
+            'Both are requests, not activation: availability and use '
+            'are unverified, skills are used only if already\n'
+            'present, missing ones are reported, and the normal Unio '
+            'workflow applies otherwise.\n'
             'See docs/QUICK-ONBOARDING.md.')
 
 
@@ -1100,16 +1172,39 @@ def main():
     as_json = False
     answers_path = None
     pending_answers = False
+    superpowers = 'off'
+    superpowers_given = False
+    pending_superpowers = False
     for arg in args:
         if pending_answers:
             if answers_path is not None:
                 fail('duplicate --answers')
             answers_path = arg
             pending_answers = False
+        elif pending_superpowers:
+            if arg not in SUPERPOWERS_VALUES:
+                fail('invalid --superpowers value: %s (choose off, plan '
+                     'or task)\n%s' % (arg, usage()))
+            superpowers = arg
+            pending_superpowers = False
         elif arg == '--answers':
             if answers_path is not None:
                 fail('duplicate --answers')
             pending_answers = True
+        elif arg == '--superpowers':
+            if superpowers_given:
+                fail('duplicate --superpowers')
+            superpowers_given = True
+            pending_superpowers = True
+        elif arg.startswith('--superpowers='):
+            if superpowers_given:
+                fail('duplicate --superpowers')
+            value = arg.split('=', 1)[1]
+            if value not in SUPERPOWERS_VALUES:
+                fail('invalid --superpowers value: %s (choose off, plan '
+                     'or task)\n%s' % (value, usage()))
+            superpowers = value
+            superpowers_given = True
         elif arg == '--json':
             if as_json:
                 fail('duplicate --json')
@@ -1121,6 +1216,8 @@ def main():
             fail('unsupported argument: %s\n%s' % (arg, usage()))
     if pending_answers:
         fail('--answers requires a file path')
+    if pending_superpowers:
+        fail('--superpowers requires a value (off, plan or task)')
 
     root = find_project_root()
     context = {'root': root,
@@ -1136,7 +1233,7 @@ def main():
         fail('noninteractive use requires --answers FILE (or --help); '
              'not waiting for input')
 
-    plan = build_plan(answers, context)
+    plan = build_plan(answers, context, superpowers)
     if as_json:
         out(render_json(plan))
     else:
