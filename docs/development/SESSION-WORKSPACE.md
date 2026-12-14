@@ -11,9 +11,8 @@ an optional desktop window around it.
 
 ## Desktop design direction
 
-Recorded on 2026-12-14 from the owner's current guidance. It supersedes the
-staged plan above where the two conflict, and the delivered dashboard keeps
-its own design and brand. Nothing described here has shipped.
+Recorded on 2026-12-14 from the owner's current guidance. The delivered
+dashboard keeps its own design and brand. Nothing described here has shipped.
 [Astryx components](https://astryx.atmeta.com/components) and
 [IDE and AI chat patterns](https://astryx.atmeta.com/templates) guide the
 composition as public design references, with no copied code, screenshots
@@ -25,10 +24,9 @@ center column carries the lead conversation alongside access to each worker,
 and inspecting a task preserves the draft, the input focus and the scroll
 position on return. The right column is a resizable inspector about a
 quarter of the wide window for live output, changes and diff, checks and
-review. It always names one specific next action, including resume from
-saved work when a checkpoint exists. The work map stays one click away as
-the overview. Desktop and dashboard share one engine and one task list, so
-nothing runs twice. No agent owns a permanent terminal pane. Output opens on
+review. It always names one specific next action. The work map stays one
+click away as the overview. Desktop and dashboard share one engine and one
+task list. No agent owns a permanent terminal pane. Output opens on
 demand, the target of your typing is labeled before you send, and read-only
 viewing stays visually separate from control such as typing, approving or
 stopping.
@@ -38,9 +36,11 @@ human approval, and decisions bind to the current revision only. Each panel
 says whether it is live or saved, and saved panels are marked stale once
 work moves on.
 
-A realistic interruption goes like this. The lead hits a provider limit
-mid-task, Unio saves the checkpoint, and the inspector offers resume with
-another connected agent or save for later as the next safe action.
+A realistic interruption goes like this. A worker stops at a limit. The
+inspector shows its last confirmed checkpoint and its age if available, or
+explicitly says there is none. It offers one appropriate next action, to
+inspect the saved work before deciding on a transfer. Starting anything
+needs separate authorization and no restart is automatic.
 
 Narrow or zoomed windows focus on one pane with a clear way back and no
 horizontal page scroll. Keyboard resizing and pane navigation, visible
@@ -51,6 +51,25 @@ a compact status square plus text, a plain X and no colored edge bars.
 The first prototype check is short. Open the window and within a minute know
 what needs you, what is running and your next action. That is the desired
 experience, not the current reality.
+
+## Design states and limits
+
+The desktop direction records visual design choices. Layout changes do not
+replace the implementation sequence and do not change roadmap priority or
+grants.
+
+The CLI, dashboard and desktop should present the same task. Opening an
+inspector never starts a second job.
+
+No save is promised. A save may not exist and may not be resumable. A lead
+interruption itself does not checkpoint work.
+
+A new draft always shows its recipient. Viewing a worker must never
+silently retarget a lead message.
+
+The first prototype check is concrete. Type a draft to the lead, view a
+worker's changes, then return. The draft is still there and still addressed
+to the lead.
 
 ## One engine, several entry points
 
