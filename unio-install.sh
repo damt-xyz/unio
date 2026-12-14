@@ -57410,13 +57410,19 @@ unknown, never guessed, and with them the status is exactly `partial` or
 `all-passed` as reported. A supplied --gate-revision must equal the exact
 tag commit resolved from the published release, or the preview refuses.
 
-The suggested update respects contributors' text: only Unio's own status
-marker line (`<!-- unio:tracking v1 ... -->`) in the issue body is parsed
-and compared for the no-op decision - against the issue body only, because
-posting a comment never updates that body - missing or unreadable or
-duplicated markers are refused as ambiguous, and no remote body text,
-account id, path, URL or authentication data is ever printed. This is a
-first slice, not a full delivery of issue #30.
+The suggested update is two distinct things. The required edit is the one
+owned marker line (`<!-- unio:tracking v1 ... -->`) in the issue
+description: the operator is told to append it on its own line when absent
+or to replace only that owned line when stale, and the exact copyable
+line is printed separately. The suggested human-readable comment is
+optional and informational; a comment alone never updates the issue
+description. Contributors' text is respected: only Unio's own status
+marker line in the issue body is parsed and compared for the no-op
+decision - against the issue body only, because posting a comment never
+updates that body - missing or unreadable or duplicated markers are
+refused as ambiguous, and no remote body text, previous marker text,
+account id, path, URL or authentication data is ever copied into the human
+output. This is a first slice, not a full delivery of issue #30.
 
 This module is embedded into the standalone installer by
 tools/embed-tracking-preview.py.
@@ -57461,7 +57467,7 @@ AMBIGUOUS = ("the issue carries an unreadable Unio tracking marker; ambiguous "
              "markers are refused")
 PENDING = (
     "nothing is posted, edited, merged or published by this preview; applying "
-    "the suggested comment is always a human action",
+    "any suggested body marker edit or comment is always a human action",
     "the issue is never closed here and a passing gate alone never implies "
     "completion or readiness",
     "operator-supplied gate counts are never treated as native proof; no gate "
@@ -57799,7 +57805,11 @@ def gate_source_label(passed):
 
 
 def suggested_comment(number, tag, sha, passed, total):
-    """Short bounded suggested markdown; never suggests closing or completion."""
+    """Optional short bounded human-readable comment.
+
+    Informational only: posting it alone never updates the issue
+    description, and it never suggests closing or completion.
+    """
     if passed is None:
         status = "unknown (no operator check counts supplied)"
         proof = "Status unknown: no counts were supplied, and none are guessed."
@@ -57842,6 +57852,7 @@ def build_report(repo, number, release, sha, body_marker, gate, comment, action,
             "existing": body_marker,
             "proposed": marker_line(release["tag"], sha, passed, total),
             "noop": action == "none",
+            "destination": "issue description" if action != "none" else None,
         },
         "action": action,
         "suggested_markdown": comment,
@@ -57859,8 +57870,12 @@ def render_text(report):
     else:
         word = "all-passed" if gate["status"] == "all-passed" else "partial"
         gate_text = f"{gate['passed']}/{gate['total']} passed ({word})"
-    actions = {"add": "add a new Unio status comment",
-               "replace": "replace the stale Unio status comment",
+    # The action names the required edit in the issue description, never a
+    # bare comment: freshness is compared against the issue body only, so
+    # posting a comment alone never makes the next preview current.
+    actions = {"add": "append the proposed marker line to the issue description",
+               "replace": "replace the single owned marker line in the issue "
+                          "description",
                "none": "none (the tracked marker is already current)"}
     lines = [
         "tracking preview (observation; never posts, edits or closes)",
@@ -57872,8 +57887,23 @@ def render_text(report):
         f"gate status        : {gate_text} (operator-supplied; not verified)",
         f"action             : {actions[report['action']]}",
     ]
+    if report["action"] == "add":
+        lines.append("body edit           : append the copyable marker line below on its "
+                     "own line in")
+        lines.append("                     the issue description, preserving all existing "
+                     "text")
+    elif report["action"] == "replace":
+        lines.append("body edit           : replace only the single owned marker line in "
+                     "the issue")
+        lines.append("                     description with the copyable marker line "
+                     "below")
+    if report["action"] != "none":
+        lines.append("marker line         :")
+        lines.append(f"  {report['marker']['proposed']}")
     if report["suggested_markdown"] is not None:
-        lines.append("suggested comment  :")
+        lines.append("suggested comment  : optional and informational; posting a comment "
+                     "alone never")
+        lines.append("                     updates the issue description")
         for line in report["suggested_markdown"].splitlines():
             lines.append(f"  {line}")
     lines.append("checked            :")
@@ -58272,8 +58302,9 @@ wip on|off|status                   opt-in failed-run WIP; default off, unaccept
 remote-policy show|set|install-guard opt-in remote role and ref guard; default off
 publish preview            offline read-only publication preview; never
                                      publishes; reuses the pinned remote policy
-track preview              read-only GitHub issue status preview; suggests
-                                     a bounded comment; never posts, edits or closes
+track preview              read-only GitHub issue status preview; proposes
+                                     the marker edit in the issue
+                                     description; never posts, edits or closes
 
 work saving (private local snapshots under coord/saves, unverified)
   unio save create <w> <task>   save w's actual committed, staged, unstaged,

@@ -1056,6 +1056,87 @@ def main():
         check("marker with invalid revision refused",
               "unreadable Unio tracking marker" in cp.stderr)
 
+        # ---- tracking: absent/stale/current instructions and copy round trips ----
+        # The plain-text action must name the required edit in the issue
+        # description, never a bare comment: freshness is compared against
+        # the issue body only, so a comment alone never makes the next
+        # preview current.
+        marker_re = re.compile(r"^marker line\s*:\n  (<!-- unio:tracking v1 [^\n]* -->)$",
+                               re.MULTILINE)
+
+        # absent: append the copyable line on its own line in the description.
+        set_gh_fixtures(release_item(), commit_item(),
+                        issue_item(body=f"prose line one\n{CONTRIB_SECRET}\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5")
+        check("absent instruction: append the marker line to the issue description",
+              "append the copyable marker line" in cp.stdout
+              and "on its own line" in cp.stdout
+              and "issue description" in cp.stdout
+              and "preserving all existing text" in cp.stdout)
+        marker_out = marker_re.search(cp.stdout)
+        check("absent preview prints the exact copyable marker line separately",
+              marker_out is not None and marker_out.group(1) == trk_marker("3/5"))
+        check("absent preview states a comment alone never updates the description",
+              "a comment alone never" in cp.stdout and "optional" in cp.stdout)
+        check("absent instructions never echo contributor text",
+              CONTRIB_SECRET not in cp.stdout and CONTRIB_SECRET not in cp.stderr)
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("absent JSON names the issue description as the edit destination",
+              doc["marker"]["destination"] == "issue description")
+
+        # operator-copy round trip: appending the printed line to the fixture
+        # body must make the very next preview a no-op.
+        applied_body = f"prose line one\n{CONTRIB_SECRET}\n\n{marker_out.group(1)}\n"
+        set_gh_fixtures(release_item(), commit_item(), issue_item(body=applied_body))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("copy round trip: appended line makes the next preview current",
+              doc["action"] == "none" and doc["marker"]["state"] == "current"
+              and doc["suggested_markdown"] is None
+              and doc["marker"]["destination"] is None)
+
+        # stale: replace only the single owned line in the description.
+        stale_body = f"head {CONTRIB_SECRET}\n{trk_marker('3/5')}\ntail\n"
+        set_gh_fixtures(release_item(), commit_item(), issue_item(body=stale_body))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "5", "--total", "5")
+        check("stale instruction: replace only the owned line in the issue description",
+              "replace only the single owned marker line" in cp.stdout
+              and "issue description" in cp.stdout)
+        check("stale preview never copies the previous marker into the output",
+              trk_marker("3/5") not in cp.stdout)
+        marker_out = marker_re.search(cp.stdout)
+        check("stale preview prints the exact copyable marker line separately",
+              marker_out is not None and marker_out.group(1) == trk_marker("5/5"))
+
+        # operator-copy round trip: replacing only the owned line in the
+        # fixture body must make the next preview a no-op.
+        updated_body = stale_body.replace(trk_marker("3/5"), marker_out.group(1))
+        set_gh_fixtures(release_item(), commit_item(), issue_item(body=updated_body))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "5", "--total", "5",
+                   "--json")
+        doc = json.loads(cp.stdout)
+        check("copy round trip: replaced line makes the next preview current",
+              doc["action"] == "none" and doc["marker"]["state"] == "current"
+              and doc["marker"]["existing"]["line"] == trk_marker("5/5"))
+
+        # current: no edit and no call to action at all.
+        set_gh_fixtures(release_item(), commit_item(),
+                        issue_item(body=f"notes\n{trk_marker('3/5')}\n"))
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--gate-revision", TRK_SHA, "--passed", "3", "--total", "5")
+        check("current marker needs no edit and no call to action",
+              "none (the tracked marker is already current)" in cp.stdout
+              and "body edit" not in cp.stdout and "marker line" not in cp.stdout
+              and "suggested comment" not in cp.stdout)
+
         # ---- tracking: remote state refusals -----------------------------------
         set_gh_fixtures(release_item(draft=True), commit_item(), issue_item())
         cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
