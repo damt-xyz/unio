@@ -2,6 +2,8 @@
 
 Public v0.5.37 is published at `1eabedf28228bcf1151e622f9dc1a0700d28f05a`. The full gate completed 140/140 commands after early publication on that exact release; see the [0.5.37 release evidence](../RELEASE-0.5.37.md). Nothing newer than that release is shipped, so every older section below is history only.
 
+On 2026-12-13, check the [roadmap](ROADMAP.md) and [open issues](https://github.com/damt-xyz/unio/issues) for current priorities.
+
 The current lead is whoever is explicitly running the session; a one-off temporary takeover is never a standing default. Before continuing, check the actual installed and remote versions, the current branch and any unmerged work, the owner policy, and the active workers and issues first. This checkpoint is not proof of publication, installation or remaining allowance.
 
 Earlier checkpoint follows unchanged.

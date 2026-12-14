@@ -2,30 +2,41 @@
 
 ## Runtime reliability and the supervisor experiment
 
-[Unio 0.5.33](../RELEASE-0.5.33.md) is the current stable baseline. The next
-functional work improves the same runtime for every Unio workspace.
+[Unio 0.5.37](../RELEASE-0.5.37.md) is the latest published version. See the
+[changelog](../../CHANGELOG.md) for the full history. What ships today is
+live worker check-ins, guided setup, staged ledger recovery, Codex automatic
+effort and the limited Rust pilot.
 
-1. Make worker startup and completion trustworthy. Confirm when a detached run
-   is ready, keep each exit tied to its own attempt and explain stops and
-   unfinished Git operations. Verify the intended worker branch and task scope.
-2. Make recovery and coordination easier. Flag quiet runs as observations
-   and let an operator close a proved-inactive attempt while retaining its
-   Unknown exit. Warn about overlapping work, preview merge conflicts and
-   improve disk and build-cache guidance. Preserve checkpoints and manual
-   account holds.
-3. Complete automatic lead effort using native worker events. Preserve the
-   existing conversation and show the concrete requested effort first.
-   Existing-session switching in 0.5.33 uses explicit phase signals.
-4. Pilot a small optional Rust supervisor against the established run lifecycle.
-   Test the same startup, exit, recovery and policy cases on both paths and
-   compare real authorized runs before considering a default change. Measure
-   correctness and operator experience before claiming a performance gain.
+1. Live worker check-ins. `unio check-in WORKER` sends one live question to
+   an active managed turn and shows the acknowledgement, the correlated reply
+   and other activity separately. Live check-ins only reach supported managed
+   workers, and accepting a question never confirms a reply.
+2. Guided setup. The first interactive managed lead start previews pace,
+   tier, lead and budget changes with exact commands and applies nothing
+   until you confirm.
+3. Staged recovery. Worker cleanup keeps its pinned file identity, audited
+   ledger staging preserves the original process exit when ledger appending
+   fails and optional review-context packets stay manual evidence. Applying
+   recovery is separate and unfinished.
+4. Codex automatic effort. On an opt-in supported conversation, a verified
+   worker wait requests Low during verified waiting and an exact worker
+   completion requests XHigh for a future turn, both subject to the owner's
+   ceiling.
+5. The limited Rust pilot. An optional worker supervisor records structured
+   observations from bounded process scenarios while the normal worker
+   runner stays the default.
 
-Evidence for external work and guarded public snapshot publication remain in
-the functional backlog. Managed control in the existing dashboard,
-session-scoped phone access, native Windows and then native macOS follow the
-runtime work. The Rust trial is scoped to process supervision and supplies
-evidence for later platform decisions.
+Near-term priorities after the runtime reliability work are managed
+dashboard ownership first, then session-only mobile access, then native
+Windows and native macOS. Private candidate fixes have not shipped.
+
+Follow current work on the official
+[issue board](https://github.com/damt-xyz/unio/issues), especially
+[ledger recovery](https://github.com/damt-xyz/unio/issues/21),
+[worker steering](https://github.com/damt-xyz/unio/issues/22),
+[project tracking](https://github.com/damt-xyz/unio/issues/30),
+[guided setup](https://github.com/damt-xyz/unio/issues/31) and the
+[Rust supervisor](https://github.com/damt-xyz/unio/issues/19).
 
 ## 0.5.28 reliability checkpoint
 
