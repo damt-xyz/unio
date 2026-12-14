@@ -1227,8 +1227,26 @@ def main():
             assert unsupported_ci['checkin'] == {'request_id': None, 'state': 'unsupported'}
             assert 'cannot receive live input' in unsupported_ci['note']
             assert unsupported_ci['follow'] == 'unio session status legacy'
-            h.call('check-in', 'mock', '--wait', '301', '--json', code=2)
-            h.call('check-in', 'mock', '--tail', '0', '--json', code=2)
+            # Out-of-range --wait/--tail and an explicitly empty or invalid
+            # --request-id refuse with a precise static note in both views.
+            bad_wait = json.loads(h.call('check-in', 'mock', '--wait', '301', '--json', code=2).stdout)
+            assert bad_wait['state'] == 'stale-or-invalid' and bad_wait['effective'] == 'Unknown'
+            assert 'invalid --wait value; accepted range is 0-300' == bad_wait['note']
+            assert 'checkin' not in bad_wait
+            bad_wait_text = h.call('check-in', 'mock', '--wait', '-1', code=2).stdout
+            assert 'state=stale-or-invalid' in bad_wait_text
+            assert 'invalid --wait value; accepted range is 0-300' in bad_wait_text
+            bad_tail = json.loads(h.call('check-in', 'mock', '--tail', '0', '--json', code=2).stdout)
+            assert bad_tail['state'] == 'stale-or-invalid'
+            assert 'invalid --tail value; accepted range is 1-100' == bad_tail['note']
+            bad_tail_text = h.call('check-in', 'mock', '--tail', '101', code=2).stdout
+            assert 'invalid --tail value; accepted range is 1-100' in bad_tail_text
+            empty_id = json.loads(h.call('check-in', 'mock', '--request-id', '', '--json', code=2).stdout)
+            assert empty_id['state'] == 'stale-or-invalid'
+            assert 'invalid --request-id value' in empty_id['note']
+            assert 'checkin' not in empty_id, 'explicit empty request id generated an automatic id'
+            invalid_id = h.call('check-in', 'mock', '--request-id', 'bad id spaces', code=2).stdout
+            assert 'invalid --request-id value' in invalid_id
             h.call('check-in', 'bad/label', '--json', code=2)
             assert len(h.messages()) == 0, 'pre-checks emitted provider calls'
             print('ok unsupported routes, invalid bounds, unsafe files refuse before launch', flush=True)
