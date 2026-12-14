@@ -13,6 +13,12 @@ green, red and yellow on map nodes, with a textual legend. Surfaces, controls an
 selection remain neutral. Exact host terminal theme colors are not inspected.
 The sections below preserve the earlier UX proposal and prototype context.
 
+Desktop guidance now has its own home. The owner's current desktop direction
+is recorded in the [interactive session workspace](development/SESSION-WORKSPACE.md)
+and it supersedes earlier desktop style proposals in this document where the
+two conflict. The dashboard, browser workspace and visual direction here are
+unchanged.
+
 ## Future visual milestone: Marathon direction
 
 Owner-selected on 2026-10-08 from supplied Marathon UI screenshots, including

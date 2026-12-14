@@ -9,6 +9,49 @@ CLI session, send input and return to its files, checks and reviews. Keep the
 current dashboard as the shared interface, with a future Sessions view and
 an optional desktop window around it.
 
+## Desktop design direction
+
+Recorded on 2026-12-14 from the owner's current guidance. It supersedes the
+staged plan above where the two conflict, and the delivered dashboard keeps
+its own design and brand. Nothing described here has shipped.
+[Astryx components](https://astryx.atmeta.com/components) and
+[IDE and AI chat patterns](https://astryx.atmeta.com/templates) guide the
+composition as public design references, with no copied code, screenshots
+or assets.
+
+The window opens on the daily view. A left column lists the project and its
+tasks, with Needs you and Running prominent and completed work quieter. The
+center column carries the lead conversation alongside access to each worker,
+and inspecting a task preserves the draft, the input focus and the scroll
+position on return. The right column is a resizable inspector about a
+quarter of the wide window for live output, changes and diff, checks and
+review. It always names one specific next action, including resume from
+saved work when a checkpoint exists. The work map stays one click away as
+the overview. Desktop and dashboard share one engine and one task list, so
+nothing runs twice. No agent owns a permanent terminal pane. Output opens on
+demand, the target of your typing is labeled before you send, and read-only
+viewing stays visually separate from control such as typing, approving or
+stopping.
+
+Every result separates process exit, current checks, independent review and
+human approval, and decisions bind to the current revision only. Each panel
+says whether it is live or saved, and saved panels are marked stale once
+work moves on.
+
+A realistic interruption goes like this. The lead hits a provider limit
+mid-task, Unio saves the checkpoint, and the inspector offers resume with
+another connected agent or save for later as the next safe action.
+
+Narrow or zoomed windows focus on one pane with a clear way back and no
+horizontal page scroll. Keyboard resizing and pane navigation, visible
+focus, strong contrast and reduced motion are required. The look follows
+[BRAND.md](../BRAND.md) with the Doto identity, charcoal and light surfaces,
+a compact status square plus text, a plain X and no colored edge bars.
+
+The first prototype check is short. Open the window and within a minute know
+what needs you, what is running and your next action. That is the desired
+experience, not the current reality.
+
 ## One engine, several entry points
 
 The CLI, local browser and any future desktop app should use the same task
