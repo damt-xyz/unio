@@ -51,8 +51,27 @@ when later deleted), symbolic links, hard links, FIFOs, nested repositories,
 unmerged, sparse, assume-unchanged, skip-worktree or intent-to-add index
 states, an operation in progress, unsafe or case-colliding path names and
 anything over the bounds: 4000 paths, 100 commits, 4 MiB per file, 32 MiB
-stored, 1 MiB task text, 30 seconds by default for capture. The source HEAD, index and files are
+stored, 1 MiB task text, 30 seconds by default for capture. These size limits
+count original bytes, not compressed sizes. The source HEAD, index and files are
 never written.
+
+### Optional compression
+
+By default, and when `UNIO_SAVE_COMPRESSION` is unset, empty or `off`, new saves
+keep the raw schema 1 format. Set `UNIO_SAVE_COMPRESSION=zlib` to opt new saves
+into independently compressed file bodies (schema 2):
+
+```bash
+UNIO_SAVE_COMPRESSION=zlib unio save create WORKER TASK
+UNIO_SAVE_COMPRESSION=zlib unio run WORKER TASK
+```
+
+The first line compresses one manual save; the second sets the option for future
+`unio run` saves. Existing saves are never repacked, and a capture with no
+useful savings stays schema 1. Reads need no option: `inspect`, `restore` and
+`continue` handle both versions. Older Unio versions that only know schema 1
+cannot read compressed saves, so upgrade every reader of the project before
+opting in.
 
 ### Capture time budget
 

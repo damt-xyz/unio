@@ -46,15 +46,24 @@ The provider's actual exit remains the continuation command's exit.
 Private root: `coord/saves/`0700, owned by the current user. Each published
 save is `SAVE_ID/manifest.json`, `context/task.md`, `pool/SHA256` and optional
 `bundle`. Files0600; directories0700. No symlinks/hardlinks/extra files.
-Use UTF-8 JSON, reject duplicate/unknown keys and wrong types. Schema1 is
-strict; unsupported versions refuse. Content hashes are SHA256, not Git OIDs.
-Git OIDs match the recorded sha1/sha256 object format and full lowercase length.
+Use UTF-8 JSON, reject duplicate/unknown keys and wrong types. Schema 1 and
+schema 2 are strict; unsupported versions refuse. Content hashes are SHA256,
+not Git OIDs. Git OIDs match the recorded sha1/sha256 object format and full
+lowercase length.
+
+Compression is opt-in for new captures. With `UNIO_SAVE_COMPRESSION` unset,
+empty or `off`, new manual and automatic captures keep raw schema 1. Only
+`UNIO_SAVE_COMPRESSION=zlib` opts new captures into independently compressed
+bodies (schema 2). Existing saves are never repacked, and a capture without
+useful savings stays schema 1. Readers accept schema 1 and schema 2 without the
+option; Unio versions that only know schema 1 refuse schema 2, so upgrade every
+reader of a project before opting in. There is no automatic migration.
 
 Manifest keys (all required; null permitted only where stated):
 
 | Key | Exact meaning |
 | --- | --- |
-| `schema_version` | Integer1 |
+| `schema_version` | Integer 1, or 2 when any body is stored compressed |
 | `status`, `content_complete` | Literal `complete`, boolean true |
 | `save_id`, `worker`, `task` | Bound native identities |
 | `run_id` | Real native attempt identity or null; never invented |
@@ -65,6 +74,20 @@ Manifest keys (all required; null permitted only where stated):
 | `git` | Exact Git object described below |
 | `entries` | Sorted complete supported path inventory described below |
 | `context` | Exactly `task_sha256`, `task_bytes`, `literal:true` |
+| `zlib_bytes` | Schema 2 only: original digest to compressed length map, below |
+
+`zlib_bytes` maps each original lowercase SHA-256 digest to the actual
+compressed byte length of that stored body, for compressed bodies only; raw
+bodies have no entry and no other manifest key changes. Only unique bodies of
+at least 4096 bytes are considered, at zlib level 1, and stored compressed only
+when strictly smaller and worthwhile after manifest overhead; everything else
+stays raw. Entry `bytes`, content hashes, fingerprint, Git IDs, `context`,
+`bundle` and all size limits stay on the original bytes; `context` and `bundle`
+stay raw. Decompression is strictly bounded to the declared original length
+plus one per body and must end exactly: no trailing bytes, no incomplete or
+concatenated stream, then exact decoded length, SHA-256 and original Git
+identities before use. Usage and archive space count actual stored bytes;
+metadata-only checks make no content integrity claim.
 
 Git object keys: `object_format`, `base_commit`, `head_commit`, `head_tree`,
 `commit_ids`, `bundle_sha256`, `bundle_bytes`. Base is the actual frozen task
@@ -83,16 +106,19 @@ Each entry has exactly `path`, `index`, `worktree`:
   components, controls, backslashes or leading-hyphen components. Max1024bytes
   per path/255per component; reject ASCII-case collisions for portability.
 - Index is null (absent) or exactly `{mode,oid,sha256,bytes}`. Modes100644 or
-  100755, stage0 only. Store exact index blob bytes in pool, including empty.
+  100755, stage0 only. Store exact index blob bytes in pool (raw or
+  compressed), including empty.
 - Worktree is null (absent) or exactly `{mode,sha256,bytes}`. Mode is actual
-  ordinary POSIX permission bits, without setuid/setgid/sticky; pool has exact
-  file bytes. Git index modes and disk permissions are preserved separately.
+  ordinary POSIX permission bits, without setuid/setgid/sticky; pool has the
+  exact file bytes, raw or compressed. Git index modes and disk permissions are
+  preserved separately.
 
 Inventory covers union of HEAD paths, every index path and every supported
 nonignored worktree file. Absence explicitly represents staged/unstaged deletes;
 index/worktree separation preserves different staged and unstaged bytes. Nonignored
-untracked files have null index. Renames need no special encoding. Every referenced
-pool file exists and matches hash/length; every pool file is referenced. Empty
+untracked files have null index. Renames need no special encoding. Every
+referenced pool file exists and matches hash/length after exact decompression
+when stored compressed; every pool file is referenced. Empty
 bytes remain an actual blob, not absent. Fingerprint is SHA256 of canonical
 JSON of git state excluding bundle hash/length, entries and context. It excludes
 save ID/timestamps/reason/exit/run ID so unchanged state can be detected.
@@ -109,8 +135,9 @@ and all bundled history. `UNIO_ALLOW_SECRETS` never relaxes save rules. Filename
 checks cannot prove ordinary source/task text contains no secret.
 
 Bounds:4000entries,100commits,4MiB per body,32MiB total unique pool+bundle,
-1MiB task context,1MiB manifest,64MiB total observation reads. Enforce numeric
-bounds while streaming, not after unbounded buffering. Git subprocesses use
+1MiB task context,1MiB manifest,64MiB total observation reads. Size limits
+count original bytes, compressed or not. Enforce numeric bounds while
+streaming, not after unbounded buffering. Git subprocesses use
 bounded output/deadlines and exact owned-process cleanup. A capture has a30s
 maximum; exceeding it refuses and never extends an AI provider deadline.
 
