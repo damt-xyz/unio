@@ -7,8 +7,10 @@
 Pressure fixtures clone a real native save, changing only its ID, worker and
 publication time. Content/fingerprints remain valid. No live provider is used.
 """
+import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -63,6 +65,11 @@ with tempfile.TemporaryDirectory(prefix='save-retention-') as directory:
     check('missing-store usage reports zero without writes', missing.returncode == 0
           and json.loads(missing.stdout)['active_saves'] == 0
           and before == sorted(p.relative_to(coord).as_posix() for p in coord.rglob('*')) and not store.exists())
+    missing_plain = unio('save', 'usage')
+    check('missing-store plain usage reports full remaining archive room without a store', missing_plain.returncode == 0
+          and 'Remaining archive room: 128 archive entries, 512.0 MiB (536870912 bytes)' in missing_plain.stdout
+          and 'Archive limits only: not free disk space or a guaranteed future save count' in missing_plain.stdout
+          and not store.exists())
     (coord/'tasks/T1.md').write_text('# T1\nKeep native bytes.\n')
     created = unio('save', 'create', workers[0], 'T1')
     match = re.search(r'^saved ([0-9a-f]{32}):', created.stdout, re.M)
@@ -120,11 +127,46 @@ with tempfile.TemporaryDirectory(prefix='save-retention-') as directory:
           and stats['archive_cap_saves'] == 128 and stats['archive_cap_bytes'] == 512*1024*1024
           and content(store) == before_usage)
     check('usage rejects unknown arguments', unio('save', 'usage', 'oops').returncode == 2)
+    plain = unio('save', 'usage')
+    room = 512*1024*1024 - stats['archived_bytes']
+    check('plain usage lists exact remaining archive slots and bytes', plain.returncode == 0
+          and 'Remaining archive room: %d archive entries, %d.%d MiB (%d bytes)' % (
+              128 - stats['archived_saves'], room // (1024*1024), room % (1024*1024) * 10 // (1024*1024), room) in plain.stdout
+          and 'Active saves hold' in plain.stdout and content(store) == before_usage)
+
+    def plain_core(saves_cap, bytes_cap):
+        keep = core['ARCHIVE_CAP_SAVES'], core['ARCHIVE_CAP_BYTES']
+        core['ARCHIVE_CAP_SAVES'], core['ARCHIVE_CAP_BYTES'] = saves_cap, bytes_cap
+        try:
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink):
+                core['usage_observation'](str(project), False)
+            return sink.getvalue()
+        finally:
+            core['ARCHIVE_CAP_SAVES'], core['ARCHIVE_CAP_BYTES'] = keep
+
+    tiny = plain_core(128, stats['archived_bytes'] + 100)
+    one = plain_core(stats['archived_saves'] + 1, stats['archived_bytes'] + 1)
+    near = plain_core(128, stats['archived_bytes'] + 512*1024*1024 - 1)
+    gone = plain_core(128, stats['archived_bytes'])
+    check('tiny sub-MiB remainder stays exact bytes and byte exhaustion is stated without promising readability',
+          'Remaining archive room: 127 archive entries, 100 bytes' in tiny
+          and '0.0 MiB' not in tiny
+          and 'Remaining archive room: 1 archive entry, 1 byte' in one
+          and 'Archive limits only: not free disk space or a guaranteed future save count' in one
+          and '511.9 MiB (536870911 bytes)' in near and '512.0 MiB' not in near
+          and 'Remaining archive room: 127 archive entries, 0 bytes' in gone
+          and 'Archive limit reached. Existing saves are unchanged.' in gone
+          and 'stay readable' not in gone and 'not free disk space' in gone
+          and content(store) == before_usage)
     lock = (coord/'.locks/saves.lock').open('rb'); fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         busy = unio('save', 'usage', '--json')
         check('busy usage reports Unknown without changing evidence', busy.returncode == 2
               and json.loads(busy.stdout)['status'] == 'unknown' and content(store) == before_usage)
+        busy_plain = unio('save', 'usage')
+        check('busy plain usage gives no numeric remaining estimate', busy_plain.returncode == 2
+              and 'Remaining archive room' not in busy_plain.stdout and content(store) == before_usage)
     finally: lock.close()
     check('save/usage/inspect/restore made no provider calls', not calls.exists())
 
@@ -162,6 +204,9 @@ with tempfile.TemporaryDirectory(prefix='save-retention-') as directory:
     check('unreadable claims block archival and retain every save', r.returncode == 1
           and 'unreadable claims' in r.stderr and ids(store) == set(initial) and not archive.exists())
     check('usage marks unreadable claims Unknown', json.loads(unio('save', 'usage', '--json').stdout)['status'] == 'unknown')
+    unknown_plain = unio('save', 'usage')
+    check('unknown-state plain usage gives no numeric remaining estimate', unknown_plain.returncode == 2
+          and 'Remaining archive room' not in unknown_plain.stdout)
 
     initial = seed()
     body = next((store/initial[0]/'pool').iterdir()); body.write_bytes(b'x'*body.stat().st_size)
@@ -191,6 +236,12 @@ with tempfile.TemporaryDirectory(prefix='save-retention-') as directory:
     r = unio('save', 'create', workers[8], 'T1')
     check('actual 128-save archive cap refuses without publishing or deleting', r.returncode == 1
           and 'archive count cap' in r.stderr and len(ids(store)) == 32 and len(ids(archive)) == 128)
+    full = unio('save', 'usage')
+    check('entry-exhausted archive reports zero remaining without promising readability', full.returncode == 0
+          and 'Remaining archive room: 0 archive entries' in full.stdout
+          and 'Archive limit reached. Existing saves are unchanged.' in full.stdout
+          and 'stay readable' not in full.stdout
+          and 'not free disk space' in full.stdout)
 
     initial = seed(); core['ARCHIVE_CAP_BYTES'] = 1
     try:

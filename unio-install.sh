@@ -48089,6 +48089,31 @@ def usage_observation(root, as_json):
         print('  Archived saves: %s / %s' % (out['archived_saves'], ARCHIVE_CAP_SAVES))
         print('  Archived bytes: %s / %s' % (out['archived_bytes'] if out['archived_bytes'] is not None else 'Unknown', ARCHIVE_CAP_BYTES))
         print('  Pins: %s; corrupt evidence: %s; unreadable claims: %s' % (out['valid_pins'], out['corrupt_evidence'], out['bad_claims']))
+        if out['status'] == 'observed' and out['archived_bytes'] is not None and out['active_bytes'] is not None:
+            # Floored tenths of a MiB beside the exact byte count for large
+            # values, so a near-full archive is never rounded up; smaller
+            # values stay exact bytes, so a positive remainder never reads
+            # as 0.0 MiB. This is archive bounds metadata, never free disk
+            # space or a promised save count.
+            mib = 1024 * 1024
+
+            def plain_size(n):
+                if n >= mib:
+                    return '%d.%d MiB (%d bytes)' % (n // mib, n % mib * 10 // mib, n)
+                return '1 byte' if n == 1 else '%d bytes' % n
+
+            def plain_entries(n):
+                return '1 archive entry' if n == 1 else '%d archive entries' % n
+
+            entries = max(0, ARCHIVE_CAP_SAVES - out['archived_saves'])
+            room = max(0, ARCHIVE_CAP_BYTES - out['archived_bytes'])
+            print('  Remaining archive room: %s, %s' % (plain_entries(entries), plain_size(room)))
+            print('  Active saves hold %s' % plain_size(out['active_bytes']))
+            if entries and room:
+                print('  Archive limits only: not free disk space or a guaranteed future save count')
+            else:
+                print('  Archive limit reached. Existing saves are unchanged.')
+                print('  This is the archive allowance, not free disk space or a guaranteed future save count')
     return 2 if out['status'] == 'unknown' else 0
 
 
