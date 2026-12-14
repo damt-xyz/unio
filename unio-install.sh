@@ -45158,7 +45158,7 @@ saves() {
   local -a saves_runner=(python3)
   if [ "${1:-}" = __exec ]; then saves_runner=(exec python3); shift; fi
   "${saves_runner[@]}" - "$@" <<'SAVES_PY'
-import datetime, errno, fcntl, hashlib, json, os, re, select, selectors, shutil, signal, stat, struct, subprocess, sys, tempfile, time
+import datetime, errno, fcntl, hashlib, json, os, re, select, selectors, shutil, signal, stat, struct, subprocess, sys, tempfile, time, zlib
 
 # Work saving (contract: docs/development/WORK-SAVING-CONTRACT.md).
 # Stored data is only ever compared, hashed and copied; it never
@@ -45167,6 +45167,11 @@ MIB = 1024 * 1024
 MAX_ENTRIES, MAX_COMMITS = 4000, 100
 MAX_BODY, MAX_STORED, MAX_TASK, MAX_MANIFEST = 4 * MIB, 32 * MIB, MIB, MIB
 MAX_OBSERVED, CAPTURE_SECONDS, RESTORE_SECONDS = 64 * MIB, 30.0, 120.0
+# Opt-in zlib bodies: only bodies at least this large are considered, and only
+# when the level-1 member stays strictly smaller even after the manifest entry
+# (digest, compressed length and JSON punctuation) it needs. Entry byte lengths,
+# digests, Git OIDs and the logical 4 MiB/32 MiB bounds stay on original bytes.
+ZLIB_MIN_BYTES, ZLIB_ENTRY_BYTES = 4096, 96
 KEEP_UNPINNED, CAP_WORKER, CAP_PROJECT, CAP_CLAIMS = 5, 8, 32, 32
 ARCHIVE_CAP_SAVES, ARCHIVE_CAP_BYTES = 128, 512 * MIB
 LOCK_WAIT = 10.0
@@ -45211,6 +45216,20 @@ def capture_seconds():
             or int(significant) > 300):
         raise Refuse('excessive', 'UNIO_SAVE_CAPTURE_TIMEOUT must be positive whole seconds 1–300 (default 30 when unset)')
     return int(significant)
+
+
+def compression_setting():
+    """New-save body compression choice. Reading never consults this option.
+
+    Unset, empty and 'off' keep schema 1 raw saves; only explicit 'zlib'
+    opts new captures into compressed pooled bodies.
+    """
+    value = os.environ.get('UNIO_SAVE_COMPRESSION')
+    if value is None or value in ('', 'off'):
+        return None
+    if value != 'zlib':
+        raise Refuse('excessive', 'UNIO_SAVE_COMPRESSION must be zlib, off or unset (default raw)')
+    return value
 
 
 def archive_apply_seconds():
@@ -46133,9 +46152,11 @@ def manifest_doc(doc, save_id):
     bad = lambda why: Refuse('invalid_save', 'invalid manifest: ' + why)
     if not isinstance(doc, dict):
         raise bad('not an object')
-    if 'schema_version' in doc and doc['schema_version'] != 1 or not is_int(doc.get('schema_version')):
+    if 'schema_version' in doc and doc['schema_version'] not in (1, 2) or not is_int(doc.get('schema_version')):
         raise Refuse('invalid_save', 'unsupported save schema: %r' % (doc.get('schema_version'),))
-    if set(doc) != MANIFEST_KEYS:
+    version = doc['schema_version']
+    # Schema 2 adds exactly one top-level key: the zlib compressed-length map.
+    if set(doc) != (MANIFEST_KEYS | {'zlib_bytes'} if version == 2 else MANIFEST_KEYS):
         raise bad('unexpected or missing keys')
     if doc['status'] != 'complete' or doc['content_complete'] is not True:
         raise bad('not complete')
@@ -46207,6 +46228,19 @@ def manifest_doc(doc, save_id):
                 raise bad('conflicting sizes for one content hash')
     if sum(sizes.values()) + g['bundle_bytes'] > MAX_STORED:
         raise bad('stored content exceeds 32 MiB')
+    # Compressed bodies: strict map of original digest -> actual member length.
+    # Sizes and the pool+bundle bound above stay on original bytes; only these
+    # members are smaller. Bool is not an int here, and schema 2 must actually
+    # compress at least one large body.
+    zlib_map = doc.get('zlib_bytes')
+    if version == 2:
+        if not isinstance(zlib_map, dict) or not zlib_map:
+            raise bad('zlib_bytes')
+        for digest, packed_bytes in zlib_map.items():
+            if (not isinstance(digest, str) or not HEX64.fullmatch(digest) or not is_int(packed_bytes)
+                    or digest not in sizes or sizes[digest] < ZLIB_MIN_BYTES
+                    or not 0 < packed_bytes < sizes[digest]):
+                raise bad('zlib_bytes entry')
     return doc, sizes
 
 
@@ -46238,6 +46272,24 @@ def read_stored_at(dfd, name, limit):
         os.close(fd)
 
 
+def zlib_body(packed, size, digest):
+    """Decode one declared-compressed pool body to its exact original bytes.
+
+    Output is bounded to the declared original length plus one byte, the
+    member must end exactly at EOF, and no trailing or concatenated data is
+    accepted. No unbounded flush is ever performed; compressed data is only
+    ever read through this declared-manifest path, never guessed by header.
+    """
+    try:
+        decoder = zlib.decompressobj()
+        body = decoder.decompress(packed, size + 1)
+    except zlib.error as e:
+        raise Refuse('invalid_save', 'stored zlib body is damaged: %s (%s)' % (digest, e))
+    if len(body) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise Refuse('invalid_save', 'stored zlib body is not one exact member: ' + digest)
+    return body
+
+
 def load_save(path, save_id, deep):
     """Validate one published (or staged) save; deep also rereads every byte."""
     try:
@@ -46263,15 +46315,19 @@ def load_save(path, save_id, deep):
         try:
             if os.listdir(cfd) != ['task.md'] or set(os.listdir(pfd)) != set(sizes):
                 raise Refuse('invalid_save', 'stored content files do not match the manifest')
+            # Actual on-disk bytes: compressed members keep the original
+            # digest and length in the manifest, so accounting needs the map.
+            zlib_map = doc.get('zlib_bytes') or {}
+            actual = {digest: zlib_map.get(digest, size) for digest, size in sizes.items()}
             if not deep and private_at(cfd, 'task.md', 'file').st_size != doc['context']['task_bytes']:
                 raise Refuse('invalid_save', 'task context size mismatch')
             if not deep:
-                for digest, size in sizes.items():
+                for digest, size in actual.items():
                     if private_at(pfd, digest, 'file').st_size != size:
                         raise Refuse('invalid_save', 'stored content size mismatch: ' + digest)
             if not deep and g['commit_ids'] and private_at(dfd, 'bundle', 'file').st_size != g['bundle_bytes']:
                 raise Refuse('invalid_save', 'bundle size mismatch')
-            stored_bytes = manifest_size + doc['context']['task_bytes'] + sum(sizes.values()) + g['bundle_bytes']
+            stored_bytes = manifest_size + doc['context']['task_bytes'] + sum(actual.values()) + g['bundle_bytes']
             if not deep:
                 return dict(manifest=doc, stored_bytes=stored_bytes)
             task_stat, task = read_stored_at(cfd, 'task.md', MAX_TASK)
@@ -46281,9 +46337,10 @@ def load_save(path, save_id, deep):
                 raise Refuse('invalid_save', 'task context hash mismatch')
             bodies = {}
             for digest, size in sizes.items():
-                body_stat, body = read_stored_at(pfd, digest, MAX_BODY)
-                if body_stat.st_size != size:
+                body_stat, stored = read_stored_at(pfd, digest, MAX_BODY)
+                if body_stat.st_size != actual[digest]:
                     raise Refuse('invalid_save', 'stored content size mismatch: ' + digest)
+                body = zlib_body(stored, size, digest) if digest in zlib_map else stored
                 if sha(body) != digest or len(body) != size:
                     raise Refuse('invalid_save', 'stored content hash mismatch: ' + digest)
                 bodies[digest] = body
@@ -46631,6 +46688,7 @@ def clean_staging(store):
 
 def publish(root, store, worker, task, obs, task_bytes, observed_at, budget,
             reason='manual', run_id=None, provider_exit=None):
+    compression = compression_setting()  # Refuse an unknown writer option before any store effect.
     save_id = os.urandom(16).hex()
     g, wt = obs['git'], obs['repo']['wt']
     lock = saves_lock(root)
@@ -46645,11 +46703,17 @@ def publish(root, store, worker, task, obs, task_bytes, observed_at, budget,
             for sub in ('context', 'pool'):
                 os.mkdir(os.path.join(staging, sub), 0o700)
                 os.chmod(os.path.join(staging, sub), 0o700)
-            stored = 0
-            for digest, body in sorted(obs['bodies'].items()):
-                write_private(os.path.join(staging, 'pool', digest), body)
-                stored += len(body)
-            write_private(os.path.join(staging, 'context', 'task.md'), task_bytes)
+            # Logical bounds stay on original bytes; compression only changes
+            # what the pool member for a large worthwhile body contains.
+            stored = sum(len(body) for body in obs['bodies'].values())
+            packed, zlib_map = {}, {}
+            if compression:
+                for digest, body in sorted(obs['bodies'].items()):
+                    if len(body) >= ZLIB_MIN_BYTES:
+                        member = zlib.compress(body, 1)
+                        if len(member) + ZLIB_ENTRY_BYTES < len(body):
+                            packed[digest] = member
+                            zlib_map[digest] = len(member)
             bundle_sha, bundle_bytes = None, 0
             if g['commit_ids']:
                 bundle = git_out(wt, budget, 'bundle', 'create', '-q', '-', 'HEAD', '^' + g['base_commit'],
@@ -46670,9 +46734,21 @@ def publish(root, store, worker, task, obs, task_bytes, observed_at, budget,
                             observed_at=observed_at, published_at=stamp(), fingerprint=obs['fingerprint'],
                             git=dict(g, bundle_sha256=bundle_sha, bundle_bytes=bundle_bytes),
                             entries=obs['entries'], context=obs['context'])
+            if zlib_map:
+                # Schema 2 only when a body is actually compressed, and never
+                # past the manifest cap: fall back to raw before any pooled
+                # body is written.
+                candidate = dict(manifest, schema_version=2, zlib_bytes=zlib_map)
+                if len(json.dumps(candidate, indent=1, sort_keys=True, ensure_ascii=False)) + 1 <= MAX_MANIFEST:
+                    manifest = candidate
+                else:
+                    packed, zlib_map = {}, {}
             data = json.dumps(manifest, indent=1, sort_keys=True, ensure_ascii=False).encode('utf-8') + b'\n'
             if len(data) > MAX_MANIFEST:
                 raise Refuse('excessive', 'manifest would exceed 1 MiB')
+            for digest, body in sorted(obs['bodies'].items()):
+                write_private(os.path.join(staging, 'pool', digest), packed.get(digest, body))
+            write_private(os.path.join(staging, 'context', 'task.md'), task_bytes)
             write_private(os.path.join(staging, 'manifest.json'), data)
             for sub in ('context', 'pool', ''):
                 fsync_dir(os.path.join(staging, sub))
@@ -46947,6 +47023,7 @@ def _capacity_preflight(store, worker, budget, reason, run_id):
 
 def cmd_create(root, worker, task):
     seconds = capture_seconds()  # Refuse bad configuration before locks/store effects.
+    compression_setting()
     with os.fdopen(require_lock(root, worker), 'rb'):
         return create_locked(root, worker, task, seconds=seconds)
 
@@ -47983,6 +48060,8 @@ def cmd_inspect_id(root, save_id, as_json):
     print('  worker %s, task %s, reason %s, run %s' % (doc['worker'], doc['task'], doc['reason'], doc['run_id'] or '-'))
     print('  observed %s, published %s' % (doc['observed_at'], doc['published_at']))
     print('  base %s, head %s, %d commits, bundle %d bytes' % (g['base_commit'][:12], g['head_commit'][:12], len(g['commit_ids']), g['bundle_bytes']))
+    if doc.get('zlib_bytes'):
+        print('  %d compressed body(ies): zlib (schema 2)' % len(doc['zlib_bytes']))
     print('  %d paths: %d in index, %d worktree files, %d untracked, %d unstaged differences, %d missing from worktree, %d removed from index'
           % (s['paths'], s['index'], s['worktree'], s['untracked'], s['unstaged'], s['missing'], s['removed']))
     for c in info['claims']:
@@ -58329,6 +58408,8 @@ Env: UNIO_TIMEOUT (3600s)  UNIO_VERIFY_TIMEOUT (900s)
      UNIO_BG_ACK_TIMEOUT (whole seconds 1..900; default: admission
                           timeout + 30; run -b start acknowledgement only)
      UNIO_SAVE_CAPTURE_TIMEOUT (whole seconds 1–300; default 30; save capture only)
+     UNIO_SAVE_COMPRESSION (zlib for compressed new save bodies; unset/empty/
+                            off keeps raw schema 1 saves; reads accept both)
      UNIO_SAVE_ARCHIVE_TIMEOUT (whole seconds 1–900; default 60; explicit
                                 save archive-worker apply only)
      UNIO_AUTO_OFF (accepted for compatibility, no effect: worker output
