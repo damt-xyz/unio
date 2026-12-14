@@ -140,36 +140,29 @@ worker-only routes (for example `copilot`, `perplexity`, `*-free` or
 
 `--superpowers off|plan|task` is a prompt preference only. `off` (the
 default when omitted) keeps the plan byte-identical to the plain
-command; nothing is saved between runs. `plan` or `task` adds one
-clear, short request to the copyable starter prompt — in both the text
-and the `--json` view — and changes nothing else: the four questions,
-the answers schema, mode, tier, review policy, native commands, grants
-and every other part of the plan stay exactly as before. The value is
-one of the three known choices, not an arbitrary skill name or path.
+command and nothing is saved between runs. `plan` or `task` adds one
+short request to the copyable starter prompt — in both the text and
+the `--json` view — and changes nothing else. The value is one of the
+three known choices, not an arbitrary skill name or path.
 
-- `--superpowers plan`: the request asks the lead, for this planning
-  phase only, to use the Superpowers brainstorming and writing-plans
-  skills (source: https://github.com/obra/superpowers) if available:
-  compare the options briefly, respect the approvals already in place,
-  and produce a scoped plan plus the checks for the Unio work — then
-  stop before implementing anything and wait for the owner. It is not
-  applied to workers automatically.
-- `--superpowers task`: the request asks for the one Superpowers skill
-  that fits the single task named in the goal — for example
-  systematic-debugging for a bug — and to name that one skill exactly
-  once in the task assignment when delegating. If the task is
-  unclear, the lead first agrees the task with the owner before
-  applying the skill; it stays limited to this one task.
+- With `--superpowers plan` the request asks the lead to use the
+  [Superpowers](https://github.com/obra/superpowers) brainstorming and
+  writing-plans skills for planning if available, then follow existing
+  Unio approvals and instructions. The request is not passed to
+  workers.
+- With `--superpowers task` the request asks for one fitting skill,
+  for example systematic-debugging for a bug, for the single task named
+  in the goal. For delegated work the request is included once in that
+  assignment and is not carried to other tasks.
 
-Both wordings say the same honest things: this is a request, not an
-activation; the availability and use of the skills are unverified; use
-them only if they are already present; report if they are unavailable;
-fall back to the normal Unio workflow; and never install anything,
-launch nested agents or change permissions. The original owner goal
-stays separate and verbatim, and the ordinary Unio gates and STOP stay
-in force. This command does not activate, install, load, copy or
-execute any skill, and it does not claim that any plugin or skill is
-installed or available.
+Both wordings are honest. This is a request, not an activation.
+Availability and use are unverified, skills are used only if already
+present, missing ones are reported, and the normal Unio workflow
+applies otherwise. Nothing is installed, no nested agents are started
+and no permissions change. The skill request ends with planning or
+that one task and adds no pause, no new approval step and no second
+team, so authorized work continues under the ordinary Unio gates and
+STOP. The original owner goal stays separate and verbatim.
 
 ```text
 # planning phase: ask for brainstorming + writing-plans in the prompt
@@ -186,15 +179,12 @@ unio onboard --answers plan.json --superpowers off
 In an existing session you can make the same request yourself in plain
 language, without rerunning the command. For example:
 
-> If you already have the Superpowers brainstorming and writing-plans
-> skills (https://github.com/obra/superpowers), please use them for
-> this planning phase: compare the options briefly, respect the
-> approvals already in place, and write a scoped plan for this Unio work
-> with the checks you would run; stop before implementing anything and
-> wait for me. This is only a request — I have not verified the skills
-> are available or work; use them only if already installed, tell me if
-> they are missing, and otherwise follow the normal Unio workflow. Do
-> not install anything, start nested agents or change permissions.
+> Use Superpowers for planning only if available. Use brainstorming
+> and writing-plans to compare options and propose scoped tasks with
+> checks. Then follow existing Unio approvals and instructions. Do not
+> pass this request to workers. Skill availability and use are
+> unverified. If missing, say so and follow normal Unio workflow. No
+> installation, nested agents or permission changes.
 
 ## One shared subscription
 
@@ -285,7 +275,7 @@ same guided flow before admission.
 - Apply, write or launch anything; change mode, tier, lead, accounts,
   grants, registration, auth or provider configuration
 - Activate, install, load, copy, execute or search for any skill or
-  plugin; `--superpowers` only adds one clearly-unverified request to
+  plugin. `--superpowers` only adds one clearly-unverified request to
   the starter prompt
 - Turn an unreadable or malformed existing work-policy (or project
   agents.conf) into invented defaults, setter commands or a silent

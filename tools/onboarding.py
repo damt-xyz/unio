@@ -771,38 +771,25 @@ def superpowers_request(kind):
     """One short plain-language request; a preference, never activation.
 
     Availability and use stay unverified: no skill is downloaded,
-    loaded, executed or searched for here, and the values reaching this
-    function are only the known 'plan'/'task' choices.
+    loaded, executed or searched for here, and the values reaching
+    this function are only the known 'plan'/'task' choices. The
+    request ends with planning or that one task, so it adds no pause,
+    grants no authority and never reasks for approved work.
     """
+    tail = (' Skill availability and use are unverified. If missing, '
+            'say so and follow normal Unio workflow. No installation, '
+            'nested agents or permission changes.')
     if kind == 'plan':
-        return (
-            'Optional request, only if you already have the Superpowers '
-            'skills (' + SUPERPOWERS_SOURCE + '): for this planning '
-            'phase, please use the brainstorming and writing-plans '
-            'skills — compare the options briefly, respect the '
-            'approvals already in place, and write a scoped plan for '
-            'this Unio work with the checks you would run; stop before '
-            'implementing anything and wait for the owner. This is a '
-            'request, not activation: I have not verified the skills '
-            'are available or work; use them only if already present, '
-            'tell me if they are missing, and otherwise follow the '
-            'normal Unio workflow. Do not install anything, start '
-            'nested agents, change permissions, or apply this to '
-            'workers automatically.')
-    return (
-        'Optional request, only if you already have the Superpowers '
-        'skills (' + SUPERPOWERS_SOURCE + '): use the one skill that '
-        'fits the single task named in the goal — for example '
-        'systematic-debugging for a bug — and if the task is not '
-        'clear, agree the task with the owner first; when you '
-        'delegate, name that one skill exactly once in the task '
-        'assignment you hand off, for this task only. This is a '
-        'request, not activation: I have not verified the skill is '
-        'available or works; use it only if already present, tell me '
-        'if it is missing, and otherwise follow the normal Unio '
-        'workflow. Do not install anything, start nested agents, '
-        'change permissions, or spread this to other tasks or '
-        'sessions.')
+        return ('Use Superpowers for planning only if available. Use '
+                'brainstorming and writing-plans to compare options and '
+                'propose scoped tasks with checks. Then follow existing '
+                'Unio approvals and instructions. Do not pass this '
+                'request to workers.' + tail)
+    return ('Use one relevant Superpowers skill for the single task in '
+            'the goal, such as systematic-debugging for a bug. If '
+            'unclear, identify the task first. For delegated work '
+            'include that request once in its assignment. Do not carry '
+            'it to other tasks.' + tail)
 
 
 def starter_prompt(plan_tools, groups, pace, tier, lead, auto_note,
@@ -1149,21 +1136,22 @@ def usage():
             'Noninteractive use requires --answers FILE (bounded strict '
             'JSON, schema 1); it never waits for input.\n'
             '--superpowers off|plan|task is a prompt preference only '
-            '(no saved preference, no download or probe):\n'
-            '  off    default; the plan is identical to today\'s '
+            '(no saved preference, no download or probe)\n'
+            '  off    default, the plan is identical to today\'s '
             'output\n'
-            '  plan   adds one request to the starter prompt: ask the '
-            'lead for the Superpowers brainstorming and\n'
+            '  plan   adds one request to the starter prompt, use the '
+            'Superpowers brainstorming and\n'
             '        writing-plans skills (' + SUPERPOWERS_SOURCE
-            + '), if available, for the planning phase only\n'
-            '  task   adds one request to the starter prompt: ask for '
-            'one fitting Superpowers skill (for example\n'
+            + ') for planning if available, then follow existing '
+            'Unio approvals and instructions\n'
+            '  task   adds one request to the starter prompt, use one '
+            'fitting Superpowers skill (for example\n'
             '        systematic-debugging) for the single task named '
             'in the goal\n'
-            'Both are requests, not activation: availability and use '
+            'Both are requests, not activation. Availability and use '
             'are unverified, skills are used only if already\n'
-            'present, missing ones are reported, and the normal Unio '
-            'workflow applies otherwise.\n'
+            'present, and the normal Unio workflow applies '
+            'otherwise.\n'
             'See docs/QUICK-ONBOARDING.md.')
 
 

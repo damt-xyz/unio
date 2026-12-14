@@ -23,10 +23,10 @@ text, zero writes/provider calls, deterministic output and installer
 embedding parity. The `--superpowers off|plan|task` option is a prompt
 preference only: omitted or off is byte-identical to the baseline,
 plan/task add one short unverified request to the starter prompt
-(brainstorming and writing-plans for planning; one fitting skill such
-as systematic-debugging for the single task) without touching the
-goal, commands or any other field, with strict argument errors and
-Bash completion.
+(brainstorming and writing-plans for planning, or one fitting skill
+such as systematic-debugging for the single task) without touching
+the goal, commands or any other field, adding no pause and asking
+for no reapproval, with strict argument errors and Bash completion.
 """
 import json
 import os
@@ -253,55 +253,51 @@ class Onboarding(unittest.TestCase):
              'current', 'answers', 'proposed', 'commands', 'starter_prompt',
              'unknowns', 'notes']))
 
+    def request_line(self, off_prompt, prompt):
+        # The one line present only with the option is the request.
+        extra = [line for line in prompt.splitlines()
+                 if line not in off_prompt.splitlines()]
+        self.assertEqual(len(extra), 1, extra)
+        return extra[0]
+
     def test_superpowers_plan_request_in_starter_prompt(self):
+        # Behavior: one optional, unverified, planning-only request that
+        # keeps existing approvals in force and adds no pause.
         doc = self.basic()
-        plan = self.plan(doc, superpowers='plan')
-        prompt = plan['starter_prompt']
-        self.assertIn('Optional request, only if you already have the '
-                      'Superpowers skills '
-                      '(https://github.com/obra/superpowers)', prompt)
-        self.assertIn('brainstorming and writing-plans', prompt)
-        self.assertIn('planning phase', prompt)
-        self.assertIn('compare the options briefly', prompt)
-        self.assertIn('respect the approvals already in place', prompt)
-        self.assertIn('scoped plan', prompt)
-        self.assertIn('stop before implementing anything and wait for '
-                      'the owner', prompt)
-        self.assertIn('request, not activation', prompt)
-        self.assertIn('not verified', prompt)
-        self.assertIn('only if already present', prompt)
-        self.assertIn('tell me if they are missing', prompt)
-        self.assertIn('normal Unio workflow', prompt)
-        self.assertIn('Do not install anything, start nested agents, '
-                      'change permissions, or apply this to workers '
-                      'automatically', prompt)
+        off = self.plan(doc)['starter_prompt']
+        plan = self.plan(doc, superpowers='plan')['starter_prompt']
+        self.assertLessEqual(len(plan) - len(off), 450)
+        request = self.request_line(off, plan)
+        for needle in ('Superpowers', 'brainstorming', 'writing-plans',
+                       'unverified', 'normal Unio workflow'):
+            self.assertIn(needle, request)
+        self.assertIn('Unio approvals and instructions', request)
+        self.assertIn('Do not pass this request to workers', request)
+        self.assertNotIn('http', request)
+        self.assertNotIn('wait', request.lower())
+        self.assertNotIn('stop', request.lower())
         # The request is distinct from the task variant and absent there.
-        self.assertNotIn('systematic-debugging', prompt)
+        self.assertNotIn('systematic-debugging', request)
 
     def test_superpowers_task_request_in_starter_prompt(self):
+        # Behavior: one optional, unverified request for one fitting
+        # skill for the single task, delegated at most once.
         doc = self.basic(goal='fix the flaky worker-attach test')
-        plan = self.plan(doc, superpowers='task')
-        prompt = plan['starter_prompt']
-        self.assertIn('Optional request, only if you already have the '
-                      'Superpowers skills '
-                      '(https://github.com/obra/superpowers)', prompt)
-        self.assertIn('systematic-debugging', prompt)
-        self.assertIn('single task named in the goal', prompt)
-        self.assertIn('if the task is not clear, agree the task with '
-                      'the owner first', prompt)
-        self.assertIn('name that one skill exactly once in the task '
-                      'assignment you hand off, for this task only',
-                      prompt)
-        self.assertIn('request, not activation', prompt)
-        self.assertIn('not verified', prompt)
-        self.assertIn('only if already present', prompt)
-        self.assertIn('tell me if it is missing', prompt)
-        self.assertIn('normal Unio workflow', prompt)
-        self.assertIn('Do not install anything, start nested agents, '
-                      'change permissions, or spread this to other '
-                      'tasks or sessions', prompt)
-        self.assertNotIn('brainstorming', prompt)
-        self.assertNotIn('writing-plans', prompt)
+        off = self.plan(doc)['starter_prompt']
+        task = self.plan(doc, superpowers='task')['starter_prompt']
+        self.assertLessEqual(len(task) - len(off), 450)
+        request = self.request_line(off, task)
+        for needle in ('Superpowers', 'systematic-debugging', 'unverified',
+                       'normal Unio workflow'):
+            self.assertIn(needle, request)
+        self.assertIn('single task in the goal', request)
+        self.assertIn('once in its assignment', request)
+        self.assertIn('Do not carry it to other tasks', request)
+        self.assertNotIn('http', request)
+        self.assertNotIn('wait', request.lower())
+        self.assertNotIn('stop', request.lower())
+        self.assertNotIn('brainstorming', request)
+        self.assertNotIn('writing-plans', request)
 
     def test_superpowers_plan_and_task_prompts_are_distinct(self):
         doc = self.basic()
@@ -333,7 +329,6 @@ class Onboarding(unittest.TestCase):
         self.assertIn('-----BEGIN STARTER PROMPT-----', text)
         for line in plan['starter_prompt'].splitlines():
             self.assertIn(line, text)
-        self.assertIn('https://github.com/obra/superpowers', text)
 
     def test_superpowers_argument_errors(self):
         doc = self.basic()
