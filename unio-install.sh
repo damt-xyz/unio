@@ -53621,6 +53621,31 @@ cmd_sync() { # after merges: bring base's new work into worker branches
   done
 }
 
+wt_summary() { # $1 = worker path; sets WT_BRANCH/WT_UNC; 0 = readable worktree
+  # One bounded pipeline per worker: git status --porcelain=v2 --branch is
+  # reduced by awk to a single "branch count" line, so no path list is
+  # stored and no shell loop runs per filename. pipefail (set at the top)
+  # applies to the pipeline, so a status that printed a valid branch header
+  # and then failed exits nonzero and the whole summary is discarded; the
+  # caller shows ? instead of trusting partial output. A folder without a
+  # .git entry is not a worktree (it would otherwise inherit an enclosing
+  # repository's status) and an unreadable worktree yields no summary
+  # line; both return 1 instead of a guessed zero or a raw Git error.
+  WT_BRANCH='?' WT_UNC='?'
+  [ -e "$1/.git" ] || return 1
+  local line
+  if ! line=$(git --no-optional-locks -C "$1" status --porcelain=v2 --branch 2>/dev/null |
+      awk '/^# branch\.head /{ sub(/^# branch\.head /, ""); b = $0; next }
+           /^#/{ next }
+           { n++ }
+           END { if (b != "") print b, n + 0 }'); then
+    return 1
+  fi
+  [ -n "$line" ] || return 1
+  WT_BRANCH=${line% *} WT_UNC=${line#* }
+  if [ "$WT_BRANCH" = '(detached)' ]; then WT_BRANCH=HEAD; fi
+}
+
 cmd_status() {
   local root; root=$(find_root) || die "not inside a Unio project"
   local base; base=$(get_base "$root")
@@ -53647,10 +53672,15 @@ cmd_status() {
   for wt in "$root"/wt/*/; do
     [ -d "$wt" ] || continue
     w=$(basename "$wt")
-    br=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
-    ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo '?')
-    unc=$(git -C "$wt" status --porcelain=v1 2>/dev/null | wc -l)
-    run=""
+    br='?' ahead='?' unc='?' run=''
+    if wt_summary "$wt"; then
+      br=$WT_BRANCH unc=$WT_UNC
+      # a failing rev-list discards any partially printed count: only a
+      # successful call contributes, otherwise the row keeps ?
+      if ! ahead=$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null); then
+        ahead='?'
+      fi
+    fi
     lock_probe "$root" "$w" || run="   << RUNNING"
     printf '  %-14s [%s]  unreviewed commits: %-3s uncommitted files: %-3s%s\n' \
       "$w" "$br" "$ahead" "$unc" "$run"

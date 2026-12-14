@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -119,3 +120,108 @@ subprocess.run(['git','commit','-qm','mock'],check=True)
     call('watch','--once','--interval','nan',code=2);call('watch','--unknown',code=2)
     check('invalid monitor arguments spend no quota',len(marker.read_text().splitlines())==before)
     print(f'watch regressions: {checks} passed')
+
+with tempfile.TemporaryDirectory(prefix='status-') as directory:  # issue STATUS-WORKTREE-41
+    base=Path(directory); root=base/'project'; repo=root/'repo'; repo.mkdir(parents=True)
+    env=dict(os.environ, UNIO_BIN_DIR=str(base/'bin'), UNIO_CONF_DIR=str(base/'conf'),
+             UNIO_COMPLETION_DIR=str(base/'completion'), UNIO_AUTO_VERIFY='0',
+             UNIO_AUTO_OFF='0', UNIO_AUTO_SYNC='0', UNIO_TIMEOUT='15',
+             GIT_AUTHOR_NAME='mock', GIT_COMMITTER_NAME='mock',
+             GIT_AUTHOR_EMAIL='mock@example.invalid', GIT_COMMITTER_EMAIL='mock@example.invalid')
+    subprocess.run(['bash',str(source/'unio-install.sh')],env=env,check=True,capture_output=True)
+    at=str(base/'bin/unio')
+    def call(*args, code=0):
+        p=subprocess.run([at,*args],cwd=repo,env=env,capture_output=True,text=True,timeout=60)
+        assert p.returncode==code,(args,p.returncode,p.stdout,p.stderr)
+        return p
+    def git(*args): return subprocess.run(['git',*args],cwd=repo,env=env,check=True,capture_output=True)
+    git('init','-q','-b','main');(repo/'a.txt').write_text('base\n');(repo/'b.txt').write_text('base\n')
+    git('add','-A');git('commit','-qm','seed');call('init','mock')
+    (root/'wt').mkdir(exist_ok=True)
+    git('worktree','add','-q','--detach',str(root/'wt/detached'))
+    git('worktree','add','-q','-b','clean',str(root/'wt/clean'))
+    git('worktree','add','-q','-b','modified',str(root/'wt/modified'))
+    git('worktree','add','-q','-b','later',str(root/'wt/later'))
+    wtm=root/'wt/modified'
+    subprocess.run(['git','-C',str(wtm),'mv','a.txt','renamed.txt'],env=env,check=True,capture_output=True)
+    (wtm/'b.txt').write_text('edited\n');(wtm/'untracked.txt').write_text('new\n')
+    wtl=root/'wt/later';(wtl/'c.txt').write_text('ahead\n')
+    subprocess.run(['git','-C',str(wtl),'add','c.txt'],env=env,check=True,capture_output=True)
+    subprocess.run(['git','-C',str(wtl),'commit','-qm','ahead'],env=env,check=True,capture_output=True)
+    (root/'wt/aaa-unavailable').mkdir()
+    bad=root/'wt/bad-ref';bad.mkdir();(bad/'.git').write_text('gitdir: '+str(root/'missing')+'\n')
+    checks=0
+    def check(label, condition=True):
+        global checks
+        assert condition,label;checks+=1;print('  status: '+label,flush=True)
+    def rowline(name,br,ahead,unc,run=''):
+        return '  %-14s [%s]  unreviewed commits: %-3s uncommitted files: %-3s%s'%(name,br,ahead,unc,run)
+    wrap=base/'gitwrap';wrap.mkdir();log=base/'git.log'
+    # structured recording: one log line per git invocation, arguments
+    # separated by a unit separator, so -C values compare normalized with
+    # or without a trailing slash; UNIO_PARTIAL_STATUS makes the wrapper
+    # emit a valid porcelain v2 header plus two entries and then fail
+    # with exit 128 instead of running git.
+    (wrap/'git').write_text(
+        '#!/bin/sh\n'
+        '{ printf \'%s\\036\' "$@"; printf \'\\n\'; } >> '+shlex.quote(str(log))+'\n'
+        'if [ -n "${UNIO_PARTIAL_STATUS:-}" ]; then\n'
+        '  case " $* " in\n'
+        '    *" -C ${UNIO_PARTIAL_STATUS} status "*|*" -C ${UNIO_PARTIAL_STATUS}/ status "*)\n'
+        '      printf \'# branch.head partial\\n1 .M N... 100644 100644 100644 h1 h2 b.txt\\n? untracked.txt\\n\'\n'
+        '      exit 128;;\n'
+        '  esac\n'
+        'fi\n'
+        'exec '+shlex.quote(shutil.which('git'))+' "$@"\n')
+    os.chmod(wrap/'git',0o755)
+    def gitcalls():
+        # split on \n only: str.splitlines() would also split on the \x1e
+        # record separator used between arguments
+        return [[a for a in ln.split('\x1e') if a]
+                for ln in log.read_text().split('\n') if ln]
+    def worker_calls(worker):
+        target=os.path.normpath(str(worker));n=0
+        for args in gitcalls():
+            for i,a in enumerate(args):
+                if a=='-C' and i+1<len(args) and os.path.normpath(args[i+1])==target:
+                    n+=1;break
+        return n
+    p=subprocess.run([at,'status'],cwd=repo,
+                     env=dict(env,PATH=str(wrap)+os.pathsep+env['PATH']),
+                     capture_output=True,text=True,timeout=60)
+    assert p.returncode==0,(p.stdout,p.stderr)
+    out=p.stdout
+    check('unavailable workers do not abort the overview (exit 0)',
+          all(n in out for n in ('aaa-unavailable','bad-ref','clean','detached','later','modified'))
+          and 'fatal' not in out)
+    check('unreadable rows show ? instead of guesses or Git errors',
+          rowline('aaa-unavailable','?','?','?') in out and rowline('bad-ref','?','?','?') in out)
+    check('healthy rows after failures keep the exact format',
+          rowline('clean','clean','0','0') in out and rowline('detached','HEAD','0','0') in out
+          and rowline('later','later','1','0') in out)
+    check('uncommitted count includes untracked and counts a rename once',
+          rowline('modified','modified','0','3') in out)
+    check('later sections still render','== adapter outcomes' in out and '== work policy' in out)
+    check('non-worktree folder inherits no repository status and spends no git call',
+          worker_calls(root/'wt'/'aaa-unavailable')==0)
+    check('healthy workers use one or two git invocations each',
+          all(1<=worker_calls(root/'wt'/n)<=2
+              for n in ('clean','detached','later','modified')))
+    lock=root/'coord/.locks/clean.lock'
+    with lock.open('a+b') as held:
+        fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        p3=subprocess.run([at,'status'],cwd=repo,
+                          env=dict(env,PATH=str(wrap)+os.pathsep+env['PATH'],
+                                   UNIO_PARTIAL_STATUS=str(root/'wt'/'detached')),
+                          capture_output=True,text=True,timeout=60)
+        assert p3.returncode==0,(p3.stdout,p3.stderr)
+        check('status that emits lines then fails shows ? and keeps later rows, lock and policy',
+              rowline('detached','?','?','?') in p3.stdout
+              and rowline('later','later','1','0') in p3.stdout
+              and rowline('modified','modified','0','3') in p3.stdout
+              and rowline('clean','clean','0','0','   << RUNNING') in p3.stdout
+              and '== work policy' in p3.stdout)
+        out2=call('status').stdout
+        check('held worker lock still labels the row RUNNING',
+              rowline('clean','clean','0','0','   << RUNNING') in out2)
+    print(f'status regressions: {checks} passed')
