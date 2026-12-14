@@ -157,9 +157,35 @@ with tempfile.TemporaryDirectory(prefix='status-') as directory:  # issue STATUS
     def rowline(name,br,ahead,unc,run=''):
         return '  %-14s [%s]  unreviewed commits: %-3s uncommitted files: %-3s%s'%(name,br,ahead,unc,run)
     wrap=base/'gitwrap';wrap.mkdir();log=base/'git.log'
-    (wrap/'git').write_text('#!/bin/sh\nprintf \'%%s\\n\' "$*" >> %s\nexec %s "$@"\n'
-                            %(shlex.quote(str(log)),shlex.quote(shutil.which('git'))))
+    # structured recording: one log line per git invocation, arguments
+    # separated by a unit separator, so -C values compare normalized with
+    # or without a trailing slash; UNIO_PARTIAL_STATUS makes the wrapper
+    # emit a valid porcelain v2 header plus two entries and then fail
+    # with exit 128 instead of running git.
+    (wrap/'git').write_text(
+        '#!/bin/sh\n'
+        '{ printf \'%s\\036\' "$@"; printf \'\\n\'; } >> '+shlex.quote(str(log))+'\n'
+        'if [ -n "${UNIO_PARTIAL_STATUS:-}" ]; then\n'
+        '  case " $* " in\n'
+        '    *" -C ${UNIO_PARTIAL_STATUS} status "*|*" -C ${UNIO_PARTIAL_STATUS}/ status "*)\n'
+        '      printf \'# branch.head partial\\n1 .M N... 100644 100644 100644 h1 h2 b.txt\\n? untracked.txt\\n\'\n'
+        '      exit 128;;\n'
+        '  esac\n'
+        'fi\n'
+        'exec '+shlex.quote(shutil.which('git'))+' "$@"\n')
     os.chmod(wrap/'git',0o755)
+    def gitcalls():
+        # split on \n only: str.splitlines() would also split on the \x1e
+        # record separator used between arguments
+        return [[a for a in ln.split('\x1e') if a]
+                for ln in log.read_text().split('\n') if ln]
+    def worker_calls(worker):
+        target=os.path.normpath(str(worker));n=0
+        for args in gitcalls():
+            for i,a in enumerate(args):
+                if a=='-C' and i+1<len(args) and os.path.normpath(args[i+1])==target:
+                    n+=1;break
+        return n
     p=subprocess.run([at,'status'],cwd=repo,
                      env=dict(env,PATH=str(wrap)+os.pathsep+env['PATH']),
                      capture_output=True,text=True,timeout=60)
@@ -176,15 +202,25 @@ with tempfile.TemporaryDirectory(prefix='status-') as directory:  # issue STATUS
     check('uncommitted count includes untracked and counts a rename once',
           rowline('modified','modified','0','3') in out)
     check('later sections still render','== adapter outcomes' in out and '== work policy' in out)
-    wtcalls=[c for c in log.read_text().splitlines() if '-C '+str(root/'wt')+'/' in c]
     check('non-worktree folder inherits no repository status and spends no git call',
-          not [c for c in wtcalls if 'aaa-unavailable' in c])
-    check('healthy workers use at most two git invocations each',
-          all(len([c for c in wtcalls if '-C '+str(root/'wt')+'/'+n+' ' in c])<=2
+          worker_calls(root/'wt'/'aaa-unavailable')==0)
+    check('healthy workers use one or two git invocations each',
+          all(1<=worker_calls(root/'wt'/n)<=2
               for n in ('clean','detached','later','modified')))
     lock=root/'coord/.locks/clean.lock'
     with lock.open('a+b') as held:
         fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        p3=subprocess.run([at,'status'],cwd=repo,
+                          env=dict(env,PATH=str(wrap)+os.pathsep+env['PATH'],
+                                   UNIO_PARTIAL_STATUS=str(root/'wt'/'detached')),
+                          capture_output=True,text=True,timeout=60)
+        assert p3.returncode==0,(p3.stdout,p3.stderr)
+        check('status that emits lines then fails shows ? and keeps later rows, lock and policy',
+              rowline('detached','?','?','?') in p3.stdout
+              and rowline('later','later','1','0') in p3.stdout
+              and rowline('modified','modified','0','3') in p3.stdout
+              and rowline('clean','clean','0','0','   << RUNNING') in p3.stdout
+              and '== work policy' in p3.stdout)
         out2=call('status').stdout
         check('held worker lock still labels the row RUNNING',
               rowline('clean','clean','0','0','   << RUNNING') in out2)
