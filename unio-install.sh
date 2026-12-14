@@ -46686,6 +46686,16 @@ def clean_staging(store):
             shutil.rmtree(path)
 
 
+def manifest_bytes(doc):
+    """Serialize one save manifest to its actual on-disk UTF-8 bytes.
+
+    The manifest cap applies to these bytes, never to len() of the Python
+    text: paths with accents or CJK characters encode to more bytes than
+    they count as characters.
+    """
+    return json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False).encode('utf-8') + b'\n'
+
+
 def publish(root, store, worker, task, obs, task_bytes, observed_at, budget,
             reason='manual', run_id=None, provider_exit=None):
     compression = compression_setting()  # Refuse an unknown writer option before any store effect.
@@ -46734,16 +46744,21 @@ def publish(root, store, worker, task, obs, task_bytes, observed_at, budget,
                             observed_at=observed_at, published_at=stamp(), fingerprint=obs['fingerprint'],
                             git=dict(g, bundle_sha256=bundle_sha, bundle_bytes=bundle_bytes),
                             entries=obs['entries'], context=obs['context'])
+            data = manifest_bytes(manifest)
             if zlib_map:
-                # Schema 2 only when a body is actually compressed, and never
-                # past the manifest cap: fall back to raw before any pooled
-                # body is written.
+                # Schema 2 only when a body is actually compressed, the whole
+                # candidate stays under the cap in real UTF-8 bytes, and the
+                # compressed members plus the manifest bytes they add are
+                # strictly smaller overall: fall back to raw before any pooled
+                # body is written. Original bytes are kept for that fallback.
                 candidate = dict(manifest, schema_version=2, zlib_bytes=zlib_map)
-                if len(json.dumps(candidate, indent=1, sort_keys=True, ensure_ascii=False)) + 1 <= MAX_MANIFEST:
-                    manifest = candidate
+                candidate_data = manifest_bytes(candidate)
+                saved = sum(len(obs['bodies'][digest]) - packed_bytes
+                            for digest, packed_bytes in zlib_map.items())
+                if len(candidate_data) <= MAX_MANIFEST and saved > len(candidate_data) - len(data):
+                    manifest, data = candidate, candidate_data
                 else:
                     packed, zlib_map = {}, {}
-            data = json.dumps(manifest, indent=1, sort_keys=True, ensure_ascii=False).encode('utf-8') + b'\n'
             if len(data) > MAX_MANIFEST:
                 raise Refuse('excessive', 'manifest would exceed 1 MiB')
             for digest, body in sorted(obs['bodies'].items()):
@@ -48061,7 +48076,7 @@ def cmd_inspect_id(root, save_id, as_json):
     print('  observed %s, published %s' % (doc['observed_at'], doc['published_at']))
     print('  base %s, head %s, %d commits, bundle %d bytes' % (g['base_commit'][:12], g['head_commit'][:12], len(g['commit_ids']), g['bundle_bytes']))
     if doc.get('zlib_bytes'):
-        print('  %d compressed body(ies): zlib (schema 2)' % len(doc['zlib_bytes']))
+        print('  compressed bodies: %d (zlib, schema 2)' % len(doc['zlib_bytes']))
     print('  %d paths: %d in index, %d worktree files, %d untracked, %d unstaged differences, %d missing from worktree, %d removed from index'
           % (s['paths'], s['index'], s['worktree'], s['untracked'], s['unstaged'], s['missing'], s['removed']))
     for c in info['claims']:

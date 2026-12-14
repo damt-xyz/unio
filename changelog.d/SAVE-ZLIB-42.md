@@ -29,3 +29,15 @@
     v2 create/restore, untouched raw/incompressible bodies, mixed v1/v2 reads
     with opt-in off, exact usage, and invalid/damaged/truncated/trailing
     compressed evidence).
+- SAVE-ZLIB-BYTES follow-up: the schema 2 gate in `publish` now serializes the
+  v1 manifest and the candidate with one shared helper into the actual UTF-8
+  bytes written (trailing newline included), so paths with accents or CJK
+  that encode larger than their Python character count can no longer make an
+  opt-in capture refuse with "manifest would exceed 1 MiB" instead of falling
+  back to raw schema 1. Schema 2 is chosen only when the candidate fits the
+  1 MiB cap in real bytes and the compressed members plus the manifest bytes
+  they add are strictly smaller overall; defaults, bounds, schemas and the
+  raw fallback bytes are unchanged, and plain inspection now prints
+  "compressed bodies: N (zlib, schema 2)". A regression in
+  `tests/unio-save-performance.py` lowers the cap only inside a disposable
+  offline fixture with accented and CJK paths and proves the fallback.

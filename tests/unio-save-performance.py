@@ -383,4 +383,84 @@ with tempfile.TemporaryDirectory(prefix='save-compression-') as directory:
     check('damaged compressed member refused deep', refused(cloned, key))
     check('metadata-only never reads damaged bodies', not refused(cloned, key, False))
     check('provider never invoked in compression fixture', not calls.exists())
+
+# UTF-8 manifest cap regression for #42: accented and CJK paths make the
+# serialized manifest larger in bytes than in Python characters, so a
+# len()-based candidate gate can accept a schema 2 manifest whose real bytes
+# refuse. The cap is lowered only inside this disposable offline fixture,
+# just above the fixture's own valid raw v1 manifest.
+with tempfile.TemporaryDirectory(prefix='save-utf8-cap-') as directory:
+    base = Path(directory)
+    env = dict(os.environ, UNIO_BIN_DIR=str(base/'bin'), UNIO_CONF_DIR=str(base/'conf'),
+               UNIO_COMPLETION_DIR=str(base/'completion'), UNIO_AUTO_VERIFY='0',
+               UNIO_AUTO_SYNC='0', UNIO_SAVE_CAPTURE_TIMEOUT='300',
+               GIT_AUTHOR_NAME='mock', GIT_COMMITTER_NAME='mock',
+               GIT_AUTHOR_EMAIL='mock@example.invalid', GIT_COMMITTER_EMAIL='mock@example.invalid')
+    env.pop('UNIO_SAVE_TEST_FAULT', None)
+    env.pop('UNIO_SAVE_COMPRESSION', None)
+    subprocess.run(['bash', str(SOURCE/'unio-install.sh')], env=env,
+                   check=True, capture_output=True, timeout=120)
+    engine = base/'bin/unio'
+    calls = base/'provider-calls'
+    (base/'conf/agents.conf').write_text("mock=bash -c 'echo invoked >> \\\"%s\\\"; exit 99'\\n" % calls)
+    root = base/'project with spaces'; repo = root/'repo'; repo.mkdir(parents=True)
+
+    def git(where, *args):
+        return subprocess.check_output(['git', '-C', str(where), *args], env=env, stderr=subprocess.PIPE)
+
+    def unio(*args, compression=None):
+        run_env = dict(env)
+        if compression is not None:
+            run_env['UNIO_SAVE_COMPRESSION'] = compression
+        return subprocess.run([str(engine), *args], cwd=repo, env=run_env,
+                              capture_output=True, text=True, timeout=180)
+
+    (repo/'file.txt').write_bytes(b'base\n')
+    git(repo, 'init', '-q', '-b', 'main'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base')
+    check('utf-8 cap fixture workers initialize', unio('init', 'mock-source', 'mock-dest').returncode == 0)
+    unio('stop')
+    (root/'coord/tasks/T.md').write_text('# T\nOffline only\n')
+    wt = root/'wt/mock-source'
+    names = ['café-通行证-éàü-批次-%02d.txt' % i for i in range(48)]
+    for i, name in enumerate(names):
+        (wt/name).write_bytes(('fichier %d\n' % i).encode())
+    big = (b'lorem ipsum dolor sit amet, consectetur adipiscing elit. \n') * 128
+    (wt/'big-lorem.txt').write_bytes(big)
+    created_raw = unio('save', 'create', 'mock-source', 'T', compression='off')
+    match = re.search(r'^saved ([0-9a-f]{32}):', created_raw.stdout, re.M)
+    check('raw fixture save succeeds', created_raw.returncode == 0 and match is not None)
+    sid = match[1]; store = root/'coord/saves'
+    raw = (store/sid/'manifest.json').read_bytes()
+    doc = json.loads(raw.decode('utf-8'))
+    dumped = json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False)
+    check('fixture manifest round-trips through the publish serialization',
+          dumped.encode('utf-8') + b'\n' == raw)
+    entry = {e['path']: e for e in doc['entries']}
+    big_digest = entry['big-lorem.txt']['worktree']['sha256']
+    member = zlib.compress(big, 1)
+    candidate = dict(doc, schema_version=2, zlib_bytes={big_digest: len(member)})
+    added = len(json.dumps(candidate, indent=1, sort_keys=True, ensure_ascii=False)) - len(dumped)
+    check('accented and CJK paths grow manifest bytes past characters and candidate growth',
+          len(raw) - len(dumped) > added + 1 and len(member) + 96 < len(big))
+    cap_line = 'MAX_TASK, MAX_MANIFEST = 4 * MIB, 32 * MIB, MIB, MIB'
+    engine_text = engine.read_text()
+    check('installed engine carries exactly one manifest cap to lower', engine_text.count(cap_line) == 1)
+    engine.write_text(engine_text.replace(
+        cap_line, 'MAX_TASK, MAX_MANIFEST = 4 * MIB, 32 * MIB, MIB, %d' % len(raw)))
+    created = unio('save', 'create', 'mock-source', 'T', compression='zlib')
+    match2 = re.search(r'^saved ([0-9a-f]{32}):', created.stdout, re.M)
+    check('opt-in capture falls back to raw schema 1 when the candidate exceeds the cap in UTF-8 bytes',
+          created.returncode == 0 and match2 is not None and 'exceed' not in created.stderr)
+    sid2 = match2[1]
+    doc2 = json.loads((store/sid2/'manifest.json').read_bytes().decode('utf-8'))
+    check('cap fallback keeps schema 1, original pooled bytes and manifest size',
+          doc2['schema_version'] == 1 and 'zlib_bytes' not in doc2
+          and (store/sid2/'pool'/big_digest).read_bytes() == big
+          and len((store/sid2/'manifest.json').read_bytes()) == len(raw))
+    restored = unio('save', 'restore', sid2, 'mock-dest')
+    dest = root/'wt/mock-dest'
+    check('cap fallback save restores exact original bytes',
+          restored.returncode == 0 and (dest/'big-lorem.txt').read_bytes() == big
+          and (dest/names[0]).read_bytes() == b'fichier 0\n')
+    check('provider never invoked in utf-8 cap fixture', not calls.exists())
 print('%d save-performance checks passed' % passed)
