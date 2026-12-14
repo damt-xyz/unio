@@ -329,10 +329,20 @@ with tempfile.TemporaryDirectory(prefix='work-saving-') as directory:
     os.chmod(pool_file, 0o600)
     mpath = sdir / 'manifest.json'
     mtext = mpath.read_bytes()
-    mpath.write_bytes(mtext.replace(b'"schema_version": 1', b'"schema_version": 2'))
+    unsupported = mtext.replace(b'"schema_version": 1', b'"schema_version": 999')
+    check('unknown-schema fixture really changes the manifest', unsupported != mtext)
+    mpath.write_bytes(unsupported)
     i = unio('save', 'inspect', sid)
     check('unknown schema is named as unsupported', i.returncode == 1 and 'unsupported save schema' in i.stderr)
     refused_cleanly('unknown schema refused')
+    forged = mtext.replace(b'"schema_version": 1', b'"schema_version": 2')
+    check('schema 2 fixture really changes the manifest', forged != mtext)
+    mpath.write_bytes(forged)
+    i = unio('save', 'inspect', sid, '--json')
+    check('forged schema 2 without zlib_bytes is an invalid manifest',
+          i.returncode == 1 and json.loads(i.stdout)['valid'] is False
+          and 'unsupported save schema' not in i.stderr)
+    refused_cleanly('forged schema 2 without zlib_bytes refused; destination untouched')
     mpath.write_bytes(mtext.replace(b'{', b'{"status": "complete", ', 1))
     refused_cleanly('duplicate manifest key refused')
     mpath.write_bytes(mtext.replace(b'"reason": "manual"', b'"reason": "manual", "extra": 1'))
