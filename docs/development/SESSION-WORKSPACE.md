@@ -11,9 +11,10 @@ an optional desktop window around it.
 
 ## Desktop design direction
 
-Recorded on 2026-12-14 from the owner's current guidance. The delivered
-dashboard keeps its own design and brand. Nothing described here has shipped.
-[Astryx components](https://astryx.atmeta.com/components) and
+Recorded on 2026-12-14 from the owner's guidance. The delivered dashboard
+keeps its own design and brand. Nothing here has shipped, and these visual
+choices do not change the implementation sequence, roadmap priority or
+grants. [Astryx components](https://astryx.atmeta.com/components) and
 [IDE and AI chat patterns](https://astryx.atmeta.com/templates) guide the
 composition as public design references, with no copied code, screenshots
 or assets.
@@ -21,26 +22,19 @@ or assets.
 The window opens on the daily view. A left column lists the project and its
 tasks, with Needs you and Running prominent and completed work quieter. The
 center column carries the lead conversation alongside access to each worker,
-and inspecting a task preserves the draft, the input focus and the scroll
-position on return. The right column is a resizable inspector about a
-quarter of the wide window for live output, changes and diff, checks and
-review. It always names one specific next action. The work map stays one
-click away as the overview. Desktop and dashboard share one engine and one
-task list. No agent owns a permanent terminal pane. Output opens on
-demand, the target of your typing is labeled before you send, and read-only
-viewing stays visually separate from control such as typing, approving or
-stopping.
+and the right column is a resizable inspector for live output, changes and
+diff, checks and review. No agent owns a permanent terminal pane. Output
+opens on demand, the target of your typing is labeled before you send, and
+read-only viewing stays visually separate from control. A new draft always
+shows its recipient, and viewing a worker never silently retargets a lead
+message.
 
-Every result separates process exit, current checks, independent review and
-human approval, and decisions bind to the current revision only. Each panel
-says whether it is live or saved, and saved panels are marked stale once
-work moves on.
-
-A realistic interruption goes like this. A worker stops at a limit. The
-inspector shows its last confirmed checkpoint and its age if available, or
-explicitly says there is none. It offers one appropriate next action, to
-inspect the saved work before deciding on a transfer. Starting anything
-needs separate authorization and no restart is automatic.
+No save is promised, and one may not exist or be resumable. When a worker
+stops at a limit, the inspector shows its last confirmed checkpoint and its
+age if one exists, or says there is none and shows the last available output
+or its absence. It offers to inspect the saved work before deciding on a
+transfer. Starting anything needs separate authorization, and no restart is
+automatic.
 
 Narrow or zoomed windows focus on one pane with a clear way back and no
 horizontal page scroll. Keyboard resizing and pane navigation, visible
@@ -48,28 +42,10 @@ focus, strong contrast and reduced motion are required. The look follows
 [BRAND.md](../BRAND.md) with the Doto identity, charcoal and light surfaces,
 a compact status square plus text, a plain X and no colored edge bars.
 
-The first prototype check is short. Open the window and within a minute know
-what needs you, what is running and your next action. That is the desired
-experience, not the current reality.
-
-## Design states and limits
-
-The desktop direction records visual design choices. Layout changes do not
-replace the implementation sequence and do not change roadmap priority or
-grants.
-
-The CLI, dashboard and desktop should present the same task. Opening an
-inspector never starts a second job.
-
-No save is promised. A save may not exist and may not be resumable. A lead
-interruption itself does not checkpoint work.
-
-A new draft always shows its recipient. Viewing a worker must never
-silently retarget a lead message.
-
-The first prototype check is concrete. Type a draft to the lead, view a
-worker's changes, then return. The draft is still there and still addressed
-to the lead.
+The prototype check is one demonstration. Open the window and within a
+minute identify what needs your attention, type a draft to the lead, inspect
+that worker's changes, and return with the same draft, focus and recipient.
+That is the desired experience, not the current reality.
 
 ## One engine, several entry points
 
