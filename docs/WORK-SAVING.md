@@ -59,19 +59,20 @@ never written.
 
 By default, and when `UNIO_SAVE_COMPRESSION` is unset, empty or `off`, new saves
 keep the raw schema 1 format. Set `UNIO_SAVE_COMPRESSION=zlib` to opt new saves
-into independently compressed file bodies (schema 2):
+into independently compressed file bodies (schema 2).
 
 ```bash
 UNIO_SAVE_COMPRESSION=zlib unio save create WORKER TASK
 UNIO_SAVE_COMPRESSION=zlib unio run WORKER TASK
 ```
 
-The first line compresses one manual save; the second sets the option for future
-`unio run` saves. Existing saves are never repacked, and a capture with no
-useful savings stays schema 1. Reads need no option: `inspect`, `restore` and
-`continue` handle both versions. Older Unio versions that only know schema 1
-cannot read compressed saves, so upgrade every reader of the project before
-opting in.
+The command prefix applies to one command only. The first example requests
+compression for one manual save. The second covers only the automatic saves made
+during that run. Existing saves are never repacked, and a capture with no
+useful savings stays schema 1. No flags are needed to read either format
+because `inspect`, `restore` and `continue` handle both versions. Upgrade every
+Unio installation that shares this project before enabling compression. Older
+installations cannot read compressed saves.
 
 ### Capture time budget
 

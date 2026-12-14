@@ -80,8 +80,10 @@ Manifest keys (all required; null permitted only where stated):
 compressed byte length of that stored body, for compressed bodies only; raw
 bodies have no entry and no other manifest key changes. Only unique bodies of
 at least 4096 bytes are considered, at zlib level 1, and stored compressed only
-when strictly smaller and worthwhile after manifest overhead; everything else
-stays raw. Entry `bytes`, content hashes, fingerprint, Git IDs, `context`,
+when strictly smaller and worthwhile after manifest overhead. The capture falls
+back to schema 1 when schema 2 would exceed the 1MiB manifest cap or when its
+actual manifest overhead cancels the body savings. Every other body stays raw.
+Entry `bytes`, content hashes, fingerprint, Git IDs, `context`,
 `bundle` and all size limits stay on the original bytes; `context` and `bundle`
 stay raw. Decompression is strictly bounded to the declared original length
 plus one per body and must end exactly: no trailing bytes, no incomplete or
@@ -136,7 +138,10 @@ checks cannot prove ordinary source/task text contains no secret.
 
 Bounds:4000entries,100commits,4MiB per body,32MiB total unique pool+bundle,
 1MiB task context,1MiB manifest,64MiB total observation reads. Size limits
-count original bytes, compressed or not. Enforce numeric bounds while
+count original bytes, compressed or not. The raw pool and bundle limits are
+original-byte limits, while usage and archive accounting counts stored bytes.
+The 1MiB manifest cap counts serialized UTF-8 bytes including the trailing
+newline. Enforce numeric bounds while
 streaming, not after unbounded buffering. Git subprocesses use
 bounded output/deadlines and exact owned-process cleanup. A capture has a30s
 maximum; exceeding it refuses and never extends an AI provider deadline.
