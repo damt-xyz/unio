@@ -68,6 +68,10 @@ live-only intent explicit for callers.
 A headless worker can appear to run for minutes with no way to ask what it is
 doing. `unio check-in WORKER [--file PATH] [--request-id ID] [--wait N]
 [--tail N] [--json]` is the exact-session convenience for that question:
+out-of-range `--wait` (accepted 0..300) or `--tail` (accepted 1..100) values,
+or an explicitly empty or invalid `--request-id`, refuse with exit 2, a
+`stale-or-invalid` state and a precise note naming the accepted range or
+shape, before any observation, provider call or delivery.
 
 - **Observation first:** the command pins the exact latest session binding
   (worker, task, session ID), reports the observed session state, route and

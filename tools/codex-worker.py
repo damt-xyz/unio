@@ -1519,15 +1519,35 @@ def checkin_reply(args, manifest, session_id, after, request_id, wait, marker, s
     return result
 
 
-def checkin_client(args, meta, manifest):
-    """Exact-session live check-in: observe, ask once live, never queue or start work."""
+def checkin_option_note(args):
+    """Static corrective note for one invalid explicit check-in option; None
+    when every option is usable. The note names only the option and its
+    accepted shape -- never the supplied value, a path or a raw exception --
+    and the CLI handler and direct callers share this one check, so the
+    refusal reason is identical everywhere."""
     wait = 30 if args.wait is None else args.wait
     tail = 20 if args.tail is None else args.tail
-    if wait < 0 or wait > CHECKIN_WAIT_MAX or tail < 1 or tail > CHECKIN_TAIL_MAX:
-        raise Refusal('invalid check-in bounds')
-    request_id = args.request_id or ('ci-' + uuid.uuid4().hex[:16])
-    if not LABEL.fullmatch(request_id):
-        raise Refusal('invalid request id')
+    if wait < 0 or wait > CHECKIN_WAIT_MAX:
+        return f'invalid --wait value; accepted range is 0-{CHECKIN_WAIT_MAX}'
+    if tail < 1 or tail > CHECKIN_TAIL_MAX:
+        return f'invalid --tail value; accepted range is 1-{CHECKIN_TAIL_MAX}'
+    if args.request_id is not None and not LABEL.fullmatch(args.request_id):
+        return ('invalid --request-id value; accepted shape is 1-64 characters of '
+                'letters, digits, dots, underscores or hyphens starting with a '
+                'letter or digit; omit --request-id to use an automatic id')
+    return None
+
+
+def checkin_client(args, meta, manifest):
+    """Exact-session live check-in: observe, ask once live, never queue or start work."""
+    note = checkin_option_note(args)
+    if note is not None:
+        raise Refusal(note)
+    wait = 30 if args.wait is None else args.wait
+    tail = 20 if args.tail is None else args.tail
+    # An automatic id exists only for an absent --request-id; an explicitly
+    # empty or invalid value was already refused by the shared option check.
+    request_id = ('ci-' + uuid.uuid4().hex[:16]) if args.request_id is None else args.request_id
     if meta is None:
         return {'worker': args.worker, 'task': None, 'session_id': None, 'route': None,
                 'state': 'unsupported', 'exit_code': None, 'effective': 'Unknown',
@@ -1867,10 +1887,17 @@ def main():
         finally:
             server.close()
     if args.action == 'session':
-        try:
-            result = session_client(args)
-        except (Refusal, OSError, ValueError, KeyError, TypeError, RecursionError):
-            result = {'worker': args.worker, 'state': 'stale-or-invalid', 'effective': 'Unknown'}
+        # Invalid explicit check-in options refuse before any session read or
+        # delivery, with the same shared note the worker itself would raise.
+        option_note = checkin_option_note(args) if args.session_action == 'checkin' else None
+        if option_note is not None:
+            result = {'worker': args.worker, 'state': 'stale-or-invalid',
+                      'effective': 'Unknown', 'note': option_note}
+        else:
+            try:
+                result = session_client(args)
+            except (Refusal, OSError, ValueError, KeyError, TypeError, RecursionError):
+                result = {'worker': args.worker, 'state': 'stale-or-invalid', 'effective': 'Unknown'}
         if args.json:
             print(json.dumps(result))
         elif args.session_action == 'checkin':
