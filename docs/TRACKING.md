@@ -1,8 +1,10 @@
 # Tracking preview (issue #30, first slice)
 
-`unio track preview` is the first useful, read-only slice of issue #30: one
+`unio track preview` is the first useful, read-only slice of issue #30. One
 command shows what a lightweight Unio status update for an existing GitHub
-issue would say. It observes; it never acts. This is not a full delivery of
+issue would say. It observes and never acts. This opening and the Limits
+section describe the default manual preview only. The optional `--comment`
+flow is opt-in and has its own section below. This is not a full delivery of
 issue #30 — applying updates, gate integration and automation are out of
 scope for this slice.
 
@@ -94,6 +96,9 @@ the preview never prompts and never posts.
 
 ## Limits
 
+These limits apply to the default manual preview only. The opt-in
+`--comment` flow has separate rules in its own section.
+
 - read-only observation only: no update is ever applied by the command;
 - one release tag and one issue per preview; no batch mode;
 - counts are operator-supplied; nothing verifies them;
@@ -103,19 +108,22 @@ the preview never prompts and never posts.
 
 ## Comment mode (candidate)
 
-The candidate adds an optional `--comment` flag that manages one status
-comment on the issue itself. It stays separate from the manual issue-body
-marker above and never edits the issue description.
+The candidate adds an optional `--comment` flag. The flag is opt-in and is
+off by default. It manages one status comment on the issue itself. It stays
+separate from the manual issue-body marker above and never edits the issue
+description. It uses the signed-in GitHub CLI user as its identity.
 
 Start with a preview. It reads the same release, tag and issue facts plus
 your GitHub identity and the existing comments, then prints the destination,
-the action, the exact generated comment and a confirmation digest. Nothing
-is written remotely.
+the action, the exact generated comment and a confirmation digest. One page
+of fewer than 100 comments is supported. A preview makes no remote write.
 
 ```text
 unio track preview --comment --repo OWNER/REPO --release v1.2.0 --issue 42 \
   --gate-revision FULL_SHA --passed 7 --total 7 --json
 ```
+
+Omit all three gate flags if the counts are unknown.
 
 To apply, repeat the same options and add `--confirm` with the full 64
 lowercase hex digest the preview printed plus `--receipt` naming a new
@@ -129,6 +137,17 @@ unio track apply --comment --repo OWNER/REPO --release v1.2.0 --issue 42 \
 ```
 
 Apply re-fetches the facts first and refuses if anything changed since the
-preview. When the comment is already current nothing is written. An
-uncertain remote result is reported as Unknown, is never replayed and needs
-a manual recheck. There is no atomic write across machines.
+preview. Preview again after such a refusal. The inputs changed, so the old
+digest no longer applies.
+
+It refuses to modify a marked comment. It refuses if a different user wrote
+it. It refuses if the generated text was edited. It refuses if multiple
+marked comments exist.
+
+When the comment is already current no remote write is needed. An explicit
+apply still writes the new private receipt. Evidence in that receipt is
+pending or terminal. Pending evidence means the remote outcome is not yet
+known. Terminal evidence means the outcome is final. An uncertain remote
+outcome is reported as Unknown. Its evidence stays pending. It is never
+replayed. Check GitHub before any fresh attempt. There is no atomic write
+across machines.
