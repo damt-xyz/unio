@@ -141,7 +141,11 @@ new native locks are 0600, and save-store privacy remains 0700/0600.
 `usage` reports read-only metadata observations: active and archived save counts,
 actual stored file bytes, retention caps (5 per worker unclaimed, 8 per worker, 32
 project-wide), archive bounds (128 saves, 512 MiB), valid claim pins, corrupt
-evidence and claim counts. It works while STOP is set and makes no provider
+evidence and claim counts. Its plain output adds one remaining-room line — free
+archive entries and bytes, shown in MiB next to the exact byte count — that
+describes archive bounds only, never free disk space or a guaranteed future save
+count, states exhaustion without implying saves fail, and is omitted whenever the
+observation is Unknown. It works while STOP is set and makes no provider
 calls, creates no missing store or lock and changes no existing files. Busy or
 unsafe storage, unreadable claims and corrupt or ambiguous entries report
 Unknown with exit 2. Counts do not establish content integrity; `inspect`
