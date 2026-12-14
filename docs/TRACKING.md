@@ -100,3 +100,35 @@ the preview never prompts and never posts.
 - freshness of the release, commit and issue is not re-verified beyond the
   single read-only pass;
 - issue #30 is not fully delivered by this slice.
+
+## Comment mode (candidate)
+
+The candidate adds an optional `--comment` flag that manages one status
+comment on the issue itself. It stays separate from the manual issue-body
+marker above and never edits the issue description.
+
+Start with a preview. It reads the same release, tag and issue facts plus
+your GitHub identity and the existing comments, then prints the destination,
+the action, the exact generated comment and a confirmation digest. Nothing
+is written remotely.
+
+```text
+unio track preview --comment --repo OWNER/REPO --release v1.2.0 --issue 42 \
+  --gate-revision FULL_SHA --passed 7 --total 7 --json
+```
+
+To apply, repeat the same options and add `--confirm` with the full 64
+lowercase hex digest the preview printed plus `--receipt` naming a new
+private local JSONL file of your choosing.
+
+```text
+unio track apply --comment --repo OWNER/REPO --release v1.2.0 --issue 42 \
+  --gate-revision FULL_SHA --passed 7 --total 7 \
+  --confirm PLAN_SHA256_FROM_PREVIEW_64_LOWERCASE_HEX \
+  --receipt unio-comment-42-receipt.jsonl
+```
+
+Apply re-fetches the facts first and refuses if anything changed since the
+preview. When the comment is already current nothing is written. An
+uncertain remote result is reported as Unknown, is never replayed and needs
+a manual recheck. There is no atomic write across machines.
