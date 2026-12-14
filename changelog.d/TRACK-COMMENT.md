@@ -11,3 +11,6 @@
   refused before any write instead of overwriting.
 - A write whose outcome cannot be verified prints Unknown, records it in
   the receipt and asks for a manual recheck; it is never replayed.
+- The apply output (JSON and human) no longer shows the raw numeric
+  comment id; the verified id is kept only in the synced private 0600
+  receipt for recovery. The public issue number is still shown.

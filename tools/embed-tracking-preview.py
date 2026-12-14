@@ -107,19 +107,22 @@ help_extra = ('track preview --comment    optional status-comment preview: the s
 
 
 def strip_comment_help(text):
-    'Remove every existing comment-workflow help entry, however indented.'
+    'Remove the comment-workflow help entries from the block that directly '\
+    'follows the unique track preview help line, consuming only those known '\
+    'entries and their own continuation lines.'
     lines = text.split('\n')
-    out = []
-    i = 0
-    while i < len(lines):
-        if lines[i].startswith(('track preview --comment', 'track apply --comment')):
-            i += 1
-            while i < len(lines) and lines[i].startswith(' '):
-                i += 1
+    head = help_line.splitlines()
+    starts = ('track preview --comment', 'track apply --comment')
+    for i in range(len(lines) - len(head) + 1):
+        if lines[i:i + len(head)] != head:
             continue
-        out.append(lines[i])
-        i += 1
-    return '\n'.join(out)
+        j = i + len(head)
+        while j < len(lines) and lines[j].startswith(starts):
+            j += 1
+            while j < len(lines) and lines[j].startswith(' '):
+                j += 1
+        return '\n'.join(lines[:i + len(head)] + lines[j:])
+    return text
 
 
 updated = strip_comment_help(updated)

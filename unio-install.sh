@@ -58386,10 +58386,11 @@ def write_status_comment(action, repo, number, prev_id, actor_id, body, timeout)
     return cid
 
 
-def comment_report(state, facts, repo, number, tag, gate, comment_id=None):
+def comment_report(state, facts, repo, number, tag, gate):
     """The JSON success report for the comment workflow; it includes the
     repo, the issue number, the action, the plan digest, the exact
-    proposed body and the state, and no account ids or paths."""
+    proposed body and the state, and no raw comment ids, account ids or
+    paths; the verified comment id lives only in the private receipt."""
     _, passed, total = gate
     action = facts["action"]
     existing = {"add": "absent", "none": "current", "replace": "stale"}[action]
@@ -58413,8 +58414,6 @@ def comment_report(state, facts, repo, number, tag, gate, comment_id=None):
         "plan_sha256": facts["plan"],
         "proposed_body": facts["proposed"],
     }
-    if comment_id is not None:
-        report["comment_id"] = comment_id
     if state == "preview":
         report["observation"] = True
         report["note"] = ("this preview writes nothing; the apply is a separate "
@@ -58465,8 +58464,6 @@ def render_comment_apply(report):
         f"action        : {report['action']}",
         f"state         : {report['state']}",
     ]
-    if "comment_id" in report:
-        lines.append(f"comment id    : {report['comment_id']}")
     lines.append(f"plan digest   : {report['plan_sha256']}")
     return "\n".join(lines)
 
@@ -58549,8 +58546,7 @@ def comment_apply(args):
                   "could not be synced; recheck the issue's comments manually and "
                   "never replay this apply", file=sys.stderr)
             return 1
-        report = comment_report("applied", facts, repo, number, tag, gate,
-                                comment_id=comment_id)
+        report = comment_report("applied", facts, repo, number, tag, gate)
         if args["json"]:
             print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
         else:
