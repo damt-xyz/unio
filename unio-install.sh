@@ -57436,29 +57436,37 @@ release, commit, issue number and the explicitly operator-reported counts
 (unknown when absent). Comment mode reads the same three facts plus the
 authenticated `user` and one page of the issue's comments (per_page=100);
 it validates the canonical issue.repository_url, the positive integer
-issue and user ids and the exact issue number to avoid redirects, refuses
-comment-count mismatches, one hundred comments or more, duplicated
-markers, managed comments that belong to another author and malformed or
-noncanonical bodies (including added prose), and never touches the issue
-description, unrelated comments or any contributor prose.
+issue and user ids and the exact issue number to avoid redirects, and
+every listed comment must carry the canonical issue url of the target
+issue, a unique positive id, an author id, a text body and an updated_at
+timestamp. It refuses comment-count mismatches, one hundred comments or
+more, duplicated markers, managed comments that belong to another author,
+canonical-looking marked bodies naming a different issue or repository,
+and malformed or noncanonical bodies (including added prose), and never
+touches the issue description, unrelated comments or any contributor
+prose.
 
 Preview computes a plan digest (sha256) binding the target repository, the
 issue identity, the actor, the issue's updated_at and body digest, the
-immutable release and tag commit, the reported counts, the previous
-managed comment's id, body and version (or its absence) and the exact
-proposed bytes. It writes nothing and shows the destination, the action
+immutable release (its positive id and published_at included, so a
+recreated release invalidates any prior confirmation), the tag commit, the
+reported counts, the previous managed comment's id, updated_at, body and
+version (or its absence) and the exact proposed bytes. It writes nothing
+and shows the destination, the action
 (add when absent, replace when stale, none when current), the exact
 generated comment and the confirmation digest. Apply fetches the same
 facts fresh, recomputes the plan and refuses before any mutation when
 `--confirm` does not equal the full 64 lowercase hex digest of the same
 inputs and current state; `--receipt` must be a new private local JSONL
-file (exclusive 0600 create, synced). After the pending line is recorded,
+file (exclusive 0600 create, verified as an ordinary 0600 file, synced).
+After the pending line is recorded,
 apply performs at most one confirmed gh api POST or PATCH with a JSON
 stdin containing only the body, never retries, verifies the returned id,
 author, issue URL and exact body, and appends a synced terminal line:
 applied, unchanged (action none; no remote write) or unknown (any
 uncertain remote outcome - bad reply, transport or post-write persistence
-failure - which always demands a manual recheck and is never replayed). No
+failure - which always prints Unknown, demands a manual recheck and is
+never replayed). No
 account ids, raw upstream output, previous prose, paths or credentials
 appear in any printed output or receipt, and no cross-machine update is
 ever claimed atomic.
@@ -57471,6 +57479,7 @@ import json
 import os
 import re
 import selectors
+import stat
 import subprocess
 import sys
 import time
@@ -57498,8 +57507,8 @@ GH_TIMEOUT_DEFAULT = 30
 API_BASE = "https://api.github.com/repos/"
 MAX_COMMENTS = 100
 MAX_RECEIPT_PATH = 4096
-UNKNOWN_OUTCOME = ("the status-comment write outcome is uncertain; recheck the issue's "
-                   "comments manually and never replay this apply")
+UNKNOWN_OUTCOME = ("Unknown: the status-comment write outcome could not be verified; "
+                   "recheck the issue's comments manually and never replay this apply")
 FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 REPO_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,98}")
 ISSUE_NUMBER = re.compile(r"[1-9][0-9]{0,9}")
@@ -57726,6 +57735,9 @@ def gh_api(endpoint, timeout, accept):
     except FileNotFoundError:
         raise TrackingError("GitHub CLI (gh) is not available; the tracking preview "
                             "requires gh for read-only GET requests") from None
+    except OSError:
+        raise TrackingError("GitHub CLI (gh) could not be started; the tracking "
+                            "preview requires gh for read-only GET requests") from None
     sel = selectors.DefaultSelector()
     try:
         sel.register(child.stdout, selectors.EVENT_READ)
@@ -57737,7 +57749,12 @@ def gh_api(endpoint, timeout, accept):
                 _refuse_child(child, "a gh api GET request exceeded the time limit; "
                                     "refusing to continue the preview "
                                     "(no partial response is used)")
-            chunk = child.stdout.read1(CHUNK_BYTES)
+            try:
+                chunk = child.stdout.read1(CHUNK_BYTES)
+            except OSError:
+                _refuse_child(child, "a gh api GET response could not be read; "
+                                    "refusing to continue the preview "
+                                    "(no partial response is used)")
             if not chunk:
                 break
             buf += chunk
@@ -57818,6 +57835,8 @@ def gh_api_input(endpoint, method, payload, timeout):
                                  stderr=subprocess.DEVNULL, env=env)
     except FileNotFoundError:
         raise UnknownOutcome(UNKNOWN_OUTCOME) from None
+    except OSError:
+        raise UnknownOutcome(UNKNOWN_OUTCOME) from None
     sel = selectors.DefaultSelector()
     try:
         try:
@@ -57836,7 +57855,10 @@ def gh_api_input(endpoint, method, payload, timeout):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not sel.select(remaining):
                 _refuse_child(child, UNKNOWN_OUTCOME, UnknownOutcome)
-            chunk = child.stdout.read1(CHUNK_BYTES)
+            try:
+                chunk = child.stdout.read1(CHUNK_BYTES)
+            except OSError:
+                _refuse_child(child, UNKNOWN_OUTCOME, UnknownOutcome)
             if not chunk:
                 break
             buf += chunk
@@ -57860,7 +57882,7 @@ def gh_api_input(endpoint, method, payload, timeout):
         child.stdout.close()
 
 
-def fetch_release(repo, tag, timeout):
+def fetch_release(repo, tag, timeout, comment=False):
     doc = gh_json(f"repos/{repo}/releases/tags/{tag}", timeout)
     draft = doc.get("draft")
     if draft is not True and draft is not False:
@@ -57874,7 +57896,18 @@ def fetch_release(repo, tag, timeout):
                             "the tracking preview only reports published releases")
     if doc.get("tag_name") != tag:
         raise TrackingError("the release response is malformed: it reports a different tag")
-    return {"tag": tag, "draft": False, "published": True}
+    facts = {"tag": tag, "draft": False, "published": True}
+    if comment:
+        # Comment mode only: the release identity is bound into the plan
+        # digest so a deleted and recreated release invalidates any prior
+        # confirmation. The plain preview is unchanged.
+        release_id = _positive_int(doc.get("id"))
+        if release_id is None:
+            raise TrackingError("the release response is malformed: no positive "
+                                "release id")
+        facts["id"] = release_id
+        facts["published_at"] = published
+    return facts
 
 
 def fetch_tag_commit(repo, tag, timeout):
@@ -57977,15 +58010,18 @@ def fetch_user(timeout):
 
 def fetch_comment_list(repo, number, timeout):
     """One page of issue comments with every entry validated; fail closed
-    on a non-list response or a page that cannot prove completeness."""
+    on a page that cannot prove completeness. Each listed comment must
+    carry the canonical issue url of the target issue, a unique positive
+    id, an author id, a text body and an updated_at timestamp; a mismatch
+    or an ambiguity is refused before any write is considered."""
     doc = gh_json_list(f"repos/{repo}/issues/{number}/comments?per_page=100", timeout)
-    if not isinstance(doc, list):
-        raise TrackingError("the issue comments response is malformed: not a list")
     if len(doc) >= MAX_COMMENTS:
         raise TrackingError(f"the issue comments page holds {len(doc)} entries; one page "
                             "cannot prove completeness and the status-comment workflow "
                             "is refused")
+    expected_url = f"{API_BASE}{repo}/issues/{number}"
     comments = []
+    seen = set()
     for entry in doc:
         if not isinstance(entry, dict):
             raise TrackingError("the issue comments response is malformed: not a list "
@@ -57994,21 +58030,32 @@ def fetch_comment_list(repo, number, timeout):
         if cid is None:
             raise TrackingError("the issue comments response is malformed: no positive "
                                 "comment id")
+        if cid in seen:
+            raise TrackingError("the issue comments response is malformed: a comment "
+                                "id appears more than once")
+        seen.add(cid)
+        if entry.get("issue_url") != expected_url:
+            raise TrackingError("a listed issue comment does not carry the canonical "
+                                "issue url of the target issue; mismatched comments "
+                                "are refused")
         author = entry.get("user")
         author_id = _positive_int(author.get("id")) if isinstance(author, dict) else None
         if author_id is None:
             raise TrackingError("the issue comments response is malformed: no positive "
                                 "author id")
         body = entry.get("body")
-        if body is None:
-            body = ""
         if not isinstance(body, str):
-            raise TrackingError("the issue comments response is malformed: a body is "
-                                "not text")
+            raise TrackingError("the issue comments response is malformed: a comment "
+                                "body is missing or is not text")
         if len(body) > MAX_BODY_CHARS:
             raise TrackingError(f"a comment body exceeds the input bound ({MAX_BODY_CHARS} "
                                 "characters); unbounded input is refused")
-        comments.append({"id": cid, "author_id": author_id, "body": body})
+        updated = entry.get("updated_at")
+        if not isinstance(updated, str) or not updated:
+            raise TrackingError("the issue comments response is malformed: no comment "
+                                "updated_at timestamp")
+        comments.append({"id": cid, "author_id": author_id, "body": body,
+                         "updated_at": updated})
     return comments
 
 
@@ -58173,23 +58220,39 @@ def resolve_managed_comment(comments, actor_id, repo, number, tag, sha,
             fields["repo"], fields["number"], fields["tag"], fields["sha"],
             fields["passed"], fields["total"]):
         raise TrackingError(COMMENT_NONCANONICAL)
+    if fields["repo"] != repo or fields["number"] != number:
+        raise TrackingError("the Unio status comment on this issue names a different "
+                            "issue or repository; it is never touched or overwritten")
     action = "none" if prev["body"] == proposed else "replace"
     return prev, action, proposed
 
 
-def plan_digest(repo, number, tag, sha, passed, total, issue, actor_id,
+def _utf8(text):
+    """UTF-8 bytes of one external text field; text that cannot be encoded
+    (for example a JSON string carrying an unpaired surrogate) is refused
+    without a traceback."""
+    try:
+        return text.encode("utf-8")
+    except UnicodeError:
+        raise TrackingError("a GitHub text field cannot be encoded as UTF-8; "
+                            "malformed input is refused") from None
+
+
+def plan_digest(repo, number, release, sha, passed, total, issue, actor_id,
                 prev, proposed):
     """The plan sha256 binding every input and the exact proposed bytes.
 
     The digest binds the target repository, the issue identity, the actor,
-    the issue's updated_at and body digest, the immutable release and tag
-    commit, the reported counts, the previous managed comment's id, body
-    and version (or its absence) and the exact proposed bytes.
+    the issue's updated_at and body digest, the immutable release (its
+    positive id and published_at included, so a recreated release
+    invalidates any prior confirmation), the tag commit, the reported
+    counts, the previous managed comment's id, updated_at, body and
+    version (or its absence) and the exact proposed bytes.
     """
     h = hashlib.sha256()
 
     def feed(line):
-        h.update(line.encode("utf-8"))
+        h.update(_utf8(line))
         h.update(b"\n")
 
     feed(f"unio status-comment plan v{SCHEMA_VERSION}")
@@ -58197,16 +58260,23 @@ def plan_digest(repo, number, tag, sha, passed, total, issue, actor_id,
     feed(f"issue={number}:{issue['id']}")
     feed(f"actor={actor_id}")
     feed(f"issue_updated_at={issue['updated_at']}")
-    feed(f"issue_body_sha256={hashlib.sha256(issue['body'].encode('utf-8')).hexdigest()}")
-    feed(f"release={tag}")
+    h.update(_utf8(f"issue_body_sha256="
+                   f"{hashlib.sha256(_utf8(issue['body'])).hexdigest()}"))
+    h.update(b"\n")
+    feed(f"release={release['tag']}")
+    feed(f"release_id={release['id']}")
+    feed(f"release_published_at={release['published_at']}")
     feed(f"tag_commit={sha}")
     feed("counts=unknown" if passed is None else f"counts={passed}/{total}")
     if prev is None:
         feed("previous=absent")
     else:
-        feed(f"previous=id:{prev['id']}:v1:"
-             f"body_sha256={hashlib.sha256(prev['body'].encode('utf-8')).hexdigest()}")
-    proposed_bytes = proposed.encode("utf-8")
+        h.update(_utf8(f"previous=id:{prev['id']}:v1:"
+                       f"updated_at={prev['updated_at']}:"
+                       f"body_sha256="
+                       f"{hashlib.sha256(_utf8(prev['body'])).hexdigest()}"))
+        h.update(b"\n")
+    proposed_bytes = _utf8(proposed)
     feed(f"proposed_bytes={len(proposed_bytes)}")
     h.update(proposed_bytes)
     h.update(b"\n")
@@ -58215,7 +58285,7 @@ def plan_digest(repo, number, tag, sha, passed, total, issue, actor_id,
 
 def comment_facts(repo, tag, number, gate, timeout):
     """The validated comment-mode facts and the freshly computed plan."""
-    release = fetch_release(repo, tag, timeout)
+    release = fetch_release(repo, tag, timeout, comment=True)
     sha = fetch_tag_commit(repo, tag, timeout)
     gate_sha, passed, total = gate
     if gate_sha is not None and gate_sha != sha:
@@ -58231,7 +58301,7 @@ def comment_facts(repo, tag, number, gate, timeout):
                             "workflow is refused")
     prev, action, proposed = resolve_managed_comment(
         comments, actor_id, repo, number, tag, sha, passed, total)
-    plan = plan_digest(repo, number, tag, sha, passed, total, issue, actor_id,
+    plan = plan_digest(repo, number, release, sha, passed, total, issue, actor_id,
                        prev, proposed)
     return {"release": release, "sha": sha, "issue": issue, "actor_id": actor_id,
             "prev": prev, "action": action, "proposed": proposed, "plan": plan}
@@ -58252,7 +58322,8 @@ def validate_receipt_path(value):
 
 
 def receipt_open(path):
-    """Create the new receipt file exclusively with mode 0600."""
+    """Create the new receipt file exclusively and verify, before anything
+    is attempted, that it is an ordinary file with mode 0600."""
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -58263,19 +58334,28 @@ def receipt_open(path):
                             "attempted") from None
     try:
         os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
     except OSError:
         os.close(fd)
         raise TrackingError("--receipt could not be made private; nothing was "
                             "attempted") from None
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+        os.close(fd)
+        raise TrackingError("--receipt is not a private ordinary file (0600); nothing "
+                            "was attempted")
     return fd
 
 
 def receipt_append(fd, record):
-    """Append one JSON line to the receipt and sync it to disk."""
+    """Append one JSON line to the receipt and sync it to disk. A write
+    that makes no progress is a failure, never a silent loop."""
     data = (json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
     view = memoryview(data)
     while view:
-        view = view[os.write(fd, view):]
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("the receipt write made no progress")
+        view = view[written:]
     os.fsync(fd)
 
 
@@ -58453,9 +58533,9 @@ def comment_apply(args):
             try:
                 receipt_append(fd, {"state": "unknown", "repo": repo, "issue": number,
                                     "action": action, "plan_sha256": plan,
-                                    "reason": "uncertain remote outcome; manual "
-                                              "recheck required; never replay this "
-                                              "apply"})
+                                    "reason": "Unknown: the remote outcome could not "
+                                              "be verified; manual recheck required; "
+                                              "never replay this apply"})
             except OSError:
                 pass
             print(f"unio track apply: {UNKNOWN_OUTCOME}", file=sys.stderr)
@@ -58465,8 +58545,8 @@ def comment_apply(args):
                                 "action": action, "plan_sha256": plan,
                                 "comment_id": comment_id})
         except OSError:
-            print("unio track apply: the comment was written but the receipt could "
-                  "not be synced; treat the outcome as unknown, recheck manually and "
+            print("unio track apply: Unknown: the comment was written but the receipt "
+                  "could not be synced; recheck the issue's comments manually and "
                   "never replay this apply", file=sys.stderr)
             return 1
         report = comment_report("applied", facts, repo, number, tag, gate,
@@ -58477,7 +58557,10 @@ def comment_apply(args):
             print(render_comment_apply(report))
         return 0
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def build_report(repo, number, release, sha, body_marker, gate, comment, action, checked):
@@ -58977,14 +59060,6 @@ track preview --comment    optional status-comment preview: the same
                                      check; no writes, apply is a separate
                                      explicit step
 track apply --comment      explicit status-comment apply: requires the
-                                     preview confirmation digest and a new
-                                     receipt file; at most one confirmed
-                                     write, never replayed
-track preview --comment     optional status-comment preview: the same
-                                     read-only facts plus the managed comment
-                                     check; no writes, apply is a separate
-                                     explicit step
-track apply --comment       explicit status-comment apply: requires the
                                      preview confirmation digest and a new
                                      receipt file; at most one confirmed
                                      write, never replayed

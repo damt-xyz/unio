@@ -104,9 +104,27 @@ help_extra = ('track preview --comment    optional status-comment preview: the s
               '                                     preview confirmation digest and a new\n'
               '                                     receipt file; at most one confirmed\n'
               '                                     write, never replayed\n')
-if help_extra not in updated:
-    assert help_line in updated, 'track help line missing'
-    updated = updated.replace(help_line, help_line + help_extra, 1)
+
+
+def strip_comment_help(text):
+    'Remove every existing comment-workflow help entry, however indented.'
+    lines = text.split('\n')
+    out = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith(('track preview --comment', 'track apply --comment')):
+            i += 1
+            while i < len(lines) and lines[i].startswith(' '):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return '\n'.join(out)
+
+
+updated = strip_comment_help(updated)
+assert updated.count(help_line) == 1, 'track help line missing'
+updated = updated.replace(help_line, help_line + help_extra, 1)
 
 if sys.argv[1:] == ['--check']:
     if old != updated:
