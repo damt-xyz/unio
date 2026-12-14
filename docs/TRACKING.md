@@ -57,29 +57,40 @@ Unio owns exactly one marker line in the issue body:
 <!-- unio:tracking v1 release=TAG revision=FULL_SHA checks=N/M|unknown -->
 ```
 
-- no marker present: the preview proposes adding one;
-- a current marker (same release, revision and counts): no-op, no update
-  needed;
-- a stale marker: the preview proposes replacing only that owned line.
+- no marker present: the operator is told to append the proposed marker
+  line on its own line in the issue description, preserving all existing
+  text;
+- a current marker (same release, revision and counts): no-op; no edit and
+  no call to action;
+- a stale marker: the operator is told to replace only the single owned
+  marker line in the issue description.
 
 Contributors' text is respected: only the owned marker is parsed and
 compared, it is never altered or removed by this command, and no remote body
 text is echoed. A line carrying the marker signature that does not parse
 exactly, or more than one marker, is refused as ambiguous.
 
-The marker comparison reads the issue body only. The suggested update is a
-comment, and posting a comment does not update the issue body: the owned
-marker line lives in the body, so comparing against comments would never
-see it, and a posted comment never refreshes it.
+Two distinct things are suggested, and they are kept apart. The required
+action is the one-line marker edit in the issue description: the exact
+copyable marker line is printed separately, and only the owned marker line
+is ever touched. The suggested human-readable comment is optional and
+informational. The marker comparison reads the issue description only,
+and posting a comment alone never updates the description: a comment can
+never make the next preview current. Neither the previous marker line nor
+any other body content is copied into the human output.
 
 ## Output
 
-Plain text (default) or stable JSON (`--json`): a bounded summary, the
-short suggested comment (at most a few lines, built only from validated
-inputs), the checked facts, and what stays pending. Raw remote bodies,
+Plain text (default): a bounded summary, the action named as an edit to
+the issue description, the exact copyable marker line printed separately,
+the optional suggested comment (at most a few lines, built only from
+validated inputs), the checked facts, and what stays pending. Stable JSON
+(`--json`) keeps the established schema, fields and action values and adds
+an additive `marker.destination` field naming the issue description as the
+edit destination; no remote body text is output. Raw remote bodies,
 account ids, paths, URLs, authentication data and gh error output are never
-printed. Applying the suggested comment is always a human action; the
-preview never prompts and never posts.
+printed. Applying any suggested edit or comment is always a human action;
+the preview never prompts and never posts.
 
 ## Limits
 

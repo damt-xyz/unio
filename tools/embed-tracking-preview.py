@@ -69,12 +69,18 @@ if dispatch not in updated:
     assert dispatch_anchor in updated, 'dispatch anchor missing'
     updated = updated.replace(dispatch_anchor, dispatch_anchor + dispatch, 1)
 
-help_line = 'track preview              read-only GitHub issue status preview; suggests\n'
-help_line2 = '                                     a bounded comment; never posts, edits or closes\n'
+help_line = ('track preview              read-only GitHub issue status preview; proposes\n'
+             '                                     the marker edit in the issue\n'
+             '                                     description; never posts, edits or closes\n')
+help_old = ('track preview              read-only GitHub issue status preview; suggests\n'
+            '                                     a bounded comment; never posts, edits or closes\n')
 help_anchor = '                                     publishes; reuses the pinned remote policy\n'
 if help_line not in updated:
-    assert help_anchor in updated, 'help anchor missing'
-    updated = updated.replace(help_anchor, help_anchor + help_line + help_line2, 1)
+    if help_old in updated:
+        updated = updated.replace(help_old, help_line, 1)
+    else:
+        assert help_anchor in updated, 'help anchor missing'
+        updated = updated.replace(help_anchor, help_anchor + help_line, 1)
 
 if sys.argv[1:] == ['--check']:
     if old != updated:
