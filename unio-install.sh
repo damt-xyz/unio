@@ -29041,7 +29041,7 @@ def _guided_current_lines(root, ob):
             'none, accounts {})']
 
 
-def _guided_preview(plan):
+def _guided_preview(plan, ob):
     """Current versus proposed choices, before any confirmation."""
     current = plan['current']
     proposed = plan['proposed']
@@ -29199,7 +29199,7 @@ def _guided_run(ob, root, args, goal_text):
     answers = ob.normalize_answers(
         dict(raw, schema_version=ob.SCHEMA_VERSION))
     plan = ob.build_plan(answers, context)
-    _guided_preview(plan)
+    _guided_preview(plan, ob)
     if plan['diagnostic']:
         print('unio lead-session: the existing work-policy is unreadable '
               'or malformed, so no settings are proposed; reconcile '
@@ -64322,6 +64322,14 @@ def build_plan(answers, context, superpowers='off'):
             'setter decides and this plan never activates anything, '
             'grants permission or changes the pace or tier')
 
+    # The plan's answers echo keeps the default output byte-identical
+    # when tracking is unselected: the two optional keys appear only
+    # when a tracking level was actually chosen.
+    answers_view = dict(answers)
+    if answers_view.get('tracking') is None:
+        answers_view.pop('tracking', None)
+        answers_view.pop('tracking_repo', None)
+
     plan = {
         'schema_version': SCHEMA_VERSION,
         'kind': KIND,
@@ -64345,7 +64353,7 @@ def build_plan(answers, context, superpowers='off'):
             'accounts': current_doc['accounts'] if current_doc else None,
             'error': current['error'],
         },
-        'answers': dict(answers),
+        'answers': answers_view,
         'proposed': {
             'pace': pace,
             'pace_source': pace_source,

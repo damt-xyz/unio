@@ -907,6 +907,14 @@ def build_plan(answers, context, superpowers='off'):
             'setter decides and this plan never activates anything, '
             'grants permission or changes the pace or tier')
 
+    # The plan's answers echo keeps the default output byte-identical
+    # when tracking is unselected: the two optional keys appear only
+    # when a tracking level was actually chosen.
+    answers_view = dict(answers)
+    if answers_view.get('tracking') is None:
+        answers_view.pop('tracking', None)
+        answers_view.pop('tracking_repo', None)
+
     plan = {
         'schema_version': SCHEMA_VERSION,
         'kind': KIND,
@@ -930,7 +938,7 @@ def build_plan(answers, context, superpowers='off'):
             'accounts': current_doc['accounts'] if current_doc else None,
             'error': current['error'],
         },
-        'answers': dict(answers),
+        'answers': answers_view,
         'proposed': {
             'pace': pace,
             'pace_source': pace_source,

@@ -35,7 +35,18 @@ network is ever touched. Proves the managed-start offer contract:
   the native admission after any apply;
 - the native setter shim accepts only the planner's exact bounded
   command shapes and reports the engine's own verdicts, including
-  refusals and timeouts, honestly.
+  refusals and timeouts, honestly;
+- the optional tracking choice (issue #30 plan integration) follows
+  the same contract: typing 'tracking' at the advanced prompt only
+  previews current versus proposed tracking with a clear destination
+  and one `unio track mode` proposal, applies only after the existing
+  explicit confirmation through the narrow validated setter shape (a
+  mock native runner records the exact argv; untrusted repo strings,
+  options and control characters refuse before anything runs), never
+  grants permission, never changes the pace/tier/model, and a decline
+  preserves everything; until the separate installed `unio track mode`
+  setter ships, the real native runner's honest refusal is reported
+  as-is while compatible policy setters still apply.
 """
 import contextlib
 import hashlib
@@ -45,8 +56,10 @@ import json
 import os
 import pty
 import select
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -157,12 +170,14 @@ class ManagedStartOnboarding(unittest.TestCase):
     def policy(self, ws):
         return json.loads(self.unio('policy', '--json', cwd=ws).stdout)
 
-    def run_pty(self, args, feed, cwd, timeout=90):
+    def run_pty(self, args, feed, cwd, timeout=90, env=None, cmd=None):
         pid, fd = pty.fork()
         if pid == 0:
             try:
                 os.chdir(str(cwd))
-                os.execve(self.engine, ['unio', *args], self.env)
+                if cmd is not None:
+                    os.execve(cmd[0], cmd, env or self.env)
+                os.execve(self.engine, ['unio', *args], env or self.env)
             except OSError:
                 os._exit(127)
         try:
@@ -600,6 +615,166 @@ class ManagedStartOnboarding(unittest.TestCase):
         for bad_runner in (None, '', 'unio', str(self.case / 'missing.sh')):
             with self.assertRaises(lp.Refusal):
                 lp.run_guided_setter(root, bad_runner, ['unio', 'mode', 'fast'])
+
+    # --------------------------------- tracking at managed start (#30)
+
+    def test_setter_shim_track_unit(self):
+        lp = load_tool('guided_policy', 'tools/lead-session-policy.py')
+        root = self.setter_root()
+        ok = self.mock_runner('''\
+            #!/bin/sh
+            echo "track: $*"
+            ''')
+        applied, message = lp.run_guided_setter(
+            root, ok,
+            ['unio', 'track', 'mode', 'lightweight', '--repo', 'octo/app'])
+        self.assertTrue(applied)
+        self.assertIn('track: track mode lightweight --repo octo/app',
+                      message)
+        applied, message = lp.run_guided_setter(
+            root, ok, ['unio', 'track', 'mode', 'off'])
+        self.assertTrue(applied)
+        self.assertIn('track: track mode off', message)
+        # Exactly the two narrow shapes apply; every other track argv —
+        # and every untrusted repo string — refuses before anything runs.
+        for bad in (['unio', 'track', 'mode', 'lightweight'],
+                    ['unio', 'track', 'mode', 'off', '--repo', 'o/r'],
+                    ['unio', 'track', 'mode', 'off', 'extra'],
+                    ['unio', 'track', 'mode', 'bogus', '--repo', 'o/r'],
+                    ['unio', 'track', 'mode', 'FULL', '--repo', 'o/r'],
+                    ['unio', 'track', 'mode', 'full'],
+                    ['unio', 'track', 'mode', 'full', '--repo', '..'],
+                    ['unio', 'track', 'mode', 'full', '--repo', '.'],
+                    ['unio', 'track', 'mode', 'full', '--repo', ''],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'ow..ner/app'],
+                    ['unio', 'track', 'mode', 'full', '--repo', '-o/app'],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'o/app;rm'],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'o/app `id`'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'o/app $(id)'],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'a/b/c'],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'o/app x'],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'o/app\t'],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'ó/app'],
+                    ['unio', 'track', 'mode', 'full', '--repo', None],
+                    ['unio', 'track', 'mode', 'full', '--repo', 'o/app',
+                     'extra'],
+                    ['unio', 'track', 'mode', 'full', '-repo', 'o/r'],
+                    ['unio', 'track', 'preview'],
+                    ['unio', 'track', 'apply', '--comment'],
+                    ['unio', 'track', 'mode']):
+            with self.assertRaises(lp.Refusal):
+                lp.run_guided_setter(root, ok, bad)
+        # Every planner-proposed destination passes the narrow gate.
+        for level in ('lightweight', 'standard', 'full'):
+            lp.check_guided_setter_argv(
+                ['unio', 'track', 'mode', level, '--repo', 'A-b_c.1/x'])
+
+    def test_first_start_tracking_preview_confirm_and_apply(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        # A mock native runner records the exact argv it receives; no
+        # real provider, network or installed track setter is touched.
+        log = self.case / 'runner.log'
+        runner = self.case / 'mock-native-runner.sh'
+        runner.write_text(
+            '#!/bin/sh\nprintf \'%%s\\n\' "$*" >> %s\necho "applied: $1"\n'
+            % shlex.quote(str(log)), encoding='utf-8')
+        runner.chmod(0o755)
+        env = dict(self.env)
+        env['UNIO_RUNNER'] = str(runner)
+        # The installed launcher always re-exports its own UNIO_RUNNER,
+        # so the embedded managed lead CLI runs directly here with the
+        # mock native runner — the same argv the launcher would pass.
+        cmd = [sys.executable, '-I', '-S', '-B',
+               str(self.conf_dir / 'lib' / 'lead-session.py'),
+               '--project', str(ws)] + self.start_args(ws, goal)[1:]
+        feed = ['\n',                 # offer: run guided setup
+                'codex\n',            # 1. tools
+                'codex\n',            # 2. lead
+                '\n',                 # 3. goal: keep the file goal
+                '2\n',                # 4. pace balanced
+                'tracking\n',         # advanced prompt: type tracking
+                'lightweight\n',      # tracking mode
+                'octo/app\n',         # tracking destination
+                'y\n']                # explicit apply confirmation
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws,
+                                      env=env, cmd=cmd)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        # Preview: current versus proposed tracking with the destination.
+        self.assertIn('tracking : current unconfigured', output)
+        self.assertIn('proposed lightweight — destination octo/app', output)
+        self.assertIn('never grants permission, changes the pace or tier',
+                      output)
+        self.assertIn('$ unio track mode lightweight --repo octo/app',
+                      output)
+        # The confirmed tracking setter ran exactly once through the
+        # existing confirm/apply mechanism with the narrow validated
+        # argv (checked against the mock runner's record).
+        self.assertIn('applied: unio track mode lightweight --repo octo/app',
+                      output)
+        self.assertIn('guided setup applied 4 of 4 proposed setting(s)',
+                      output)
+        lines = log.read_text(encoding='utf-8').splitlines()
+        self.assertIn('track mode lightweight --repo octo/app', lines)
+        self.assertTrue(all(line.split()[0] in
+                            ('mode', 'tier', 'account', 'lead', 'track')
+                            for line in lines), lines)
+        # The requested goal file and model are unchanged, and the flow
+        # itself never writes any tracking state.
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['model'], MODEL)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(Path(goal).read_bytes()).hexdigest())
+        self.assertEqual(Path(goal).read_text(),
+                         'deliver the guided setup slice\n')
+        self.assertFalse((ws / 'coord' / 'tracking.json').exists())
+        self.assertIn('lead session started', output)
+
+    def test_first_start_tracking_declined_preserves_everything(self):
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        feed = ['\n', 'codex\n', 'codex\n', '\n', '2\n',
+                'tracking\n', 'lightweight\n', 'octo/app\n', 'n\n']
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('$ unio track mode lightweight --repo octo/app',
+                      output)
+        self.assertIn('declined; nothing was applied', output)
+        self.assertNotIn('applied: ', output)
+        self.assertFalse((ws / 'coord' / 'work-policy.json').exists())
+        self.assertFalse((ws / 'coord' / 'tracking.json').exists())
+        self.assertIn('lead session started', output)
+        # The declined track choice never implicitly granted permission
+        # or changed the requested pace/tier/model.
+        sid = self.owner_session(ws)
+        state = self.session_state(ws, sid)
+        self.assertEqual(state['model'], MODEL)
+        self.assertEqual(state['goal_sha256'],
+                         hashlib.sha256(Path(goal).read_bytes()).hexdigest())
+
+    def test_first_start_tracking_real_runner_reports_honest_refusal(self):
+        # The exact installed `unio track mode` setter arrives in a
+        # separate slice; until then the real native runner refuses it
+        # and the guided setup reports that engine verdict honestly
+        # while the compatible policy setters still apply.
+        ws = self.workspace()
+        goal = self.goal_file(ws)
+        feed = ['\n', 'codex\n', 'codex\n', '\n', '2\n',
+                'tracking\n', 'off\n', 'y\n']
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('$ unio track mode off', output)
+        self.assertIn('refused: unio track mode off', output)
+        self.assertIn('applied: unio mode balanced', output)
+        self.assertIn('applied: unio tier low', output)
+        self.assertIn('applied: unio lead codex', output)
+        self.assertIn('guided setup applied 3 of 4 proposed setting(s) '
+                      '(1 refused)', output)
+        self.assertFalse((ws / 'coord' / 'tracking.json').exists())
+        self.assertIn('lead session started', output)
 
     # --------------------------- planner flow reuse (in-process unit)
 

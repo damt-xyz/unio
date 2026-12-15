@@ -1636,7 +1636,7 @@ def _guided_current_lines(root, ob):
             'none, accounts {})']
 
 
-def _guided_preview(plan):
+def _guided_preview(plan, ob):
     """Current versus proposed choices, before any confirmation."""
     current = plan['current']
     proposed = plan['proposed']
@@ -1794,7 +1794,7 @@ def _guided_run(ob, root, args, goal_text):
     answers = ob.normalize_answers(
         dict(raw, schema_version=ob.SCHEMA_VERSION))
     plan = ob.build_plan(answers, context)
-    _guided_preview(plan)
+    _guided_preview(plan, ob)
     if plan['diagnostic']:
         print('unio lead-session: the existing work-policy is unreadable '
               'or malformed, so no settings are proposed; reconcile '

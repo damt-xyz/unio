@@ -1,0 +1,8 @@
+### Added
+- Optional tracking selection in the read-only `unio onboard` planner (issues #30/#31 plan integration): strict answers fields `tracking` (off/lightweight/standard/full) and `tracking_repo` (OWNER/REPO), both required for a non-off level and no repo for off, with a strict whitelist that rejects injection, shell options, control characters, whitespace, empty and dot names.
+- One plan-only `unio track mode off` or `unio track mode LEVEL --repo OWNER/REPO` proposal with a clear destination and honest current-versus-proposed tracking; a missing coord/tracking.json reads as the unconfigured local default off with no automatic tracking, and a malformed or unsafe state is reported honestly with no track command until it is reconciled.
+- Interactive tracking selection only by typing `tracking` at the existing advanced prompt (Enter/y/n paths unchanged, skip/keep is the default, repo asked only for non-off, Fast suggests Lightweight in text only); the public pace names fast/balanced/thorough are now also accepted case-insensitively alongside the menu numbers.
+- An unselected tracking leaves the schema-1 answers and the default plan output byte-identical; no remote call is ever made and nothing is activated, written or granted.
+
+### Changed
+- The managed lead start's guided setup previews current/proposed tracking with its destination and applies a confirmed choice only through the existing confirm/apply mechanism, using an exact narrow `unio track mode` setter validation in tools/lead-session-policy.py (only the two documented argv shapes; every other track command and every untrusted repo string refuses before anything runs). A declined choice preserves everything and never implicitly grants permission or changes pace/tier.
