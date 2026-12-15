@@ -4,9 +4,15 @@
   `board` operation (`unio track work preview|apply board --issue N
   --project N`). One read-only GraphQL query through the pinned
   `gh api graphql` POST resolves the repository owner (Organization or
-  User, with `projectV2(number:)` in the same request), the open issue
-  and its ProjectV2 membership page
-  (`projectItems(includeArchived:true, first:100)`); GraphQL errors, a
+  User, with `projectV2(number:)` in the same request; the project's own
+  owner login is read through the same Organization/User inline
+  fragments, because GitHub's ProjectV2Owner type offers only `id`,
+  `projectV2` and `projectsV2` and a direct `owner{login}` selection is
+  rejected by the real schema), the open
+  issue and its ProjectV2 membership page
+  (`projectItems(includeArchived:true, first:100)`); GraphQL errors (a
+  scope refusal is reported as a clear owner-facing instruction to
+  refresh the token manually; no raw error text is ever echoed), a
   missing or unreadable project, an owner or number mismatch, an
   incomplete page (`hasNextPage`), malformed nodes, archived matches
   (never re-added) and ambiguous multiple live matches are all refused.
@@ -16,7 +22,10 @@
   confirmation digest; the digest is computed locally and never sent.
 - The single mutation (`addProjectV2ItemById`) runs only inside the
   returned `apply`, only after the engine's confirmed pending receipt
-  line, once, with the returned project and content ids verified; any
+  line, once; because GitHub's mutation payload exposes only
+  `clientMutationId` and `item`, the returned item's project and content
+  ids are verified (the project and the content sit under the returned
+  item, and a reply in any other shape is treated as unverifiable); any
   transport anomaly, error reply or mismatched identifier is an uncertain
   outcome that prints Unknown, demands a manual recheck and is never
   replayed. No board, item or comment is ever created, edited or deleted

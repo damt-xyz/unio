@@ -21,12 +21,18 @@ for the caller's plan digest; it is never printed and never sent
 anywhere). It resolves the repository owner and the target issue in one
 read-only GraphQL query POSTed through gh api graphql with a bound JSON
 body: the repository's owner is resolved as ... on Organization / ... on
-User with projectV2(number:) in the same request, and the issue carries
+User with projectV2(number:) in the same request, and because GitHub's
+ProjectV2Owner type exposes only id, projectV2 and projectsV2, the
+project's own owner login is selected inside projectV2 as
+owner{... on Organization{login} ... on User{login}}. The issue carries
 projectItems(includeArchived:true, first:100){nodes{id isArchived
 project{id}} pageInfo{hasNextPage}}. The owner of the repository must
 equal the owner of the returned project, the returned project number must
 equal the requested one, and the issue must be open with the same number.
-Anything malformed, ambiguous or partial is refused: GraphQL errors, a
+Anything malformed, ambiguous or partial is refused: GraphQL errors (an
+INSUFFICIENT_SCOPES error reply is refused with a clear owner-facing
+manual-refresh message; no scope is ever refreshed here and no raw error
+text is echoed), a
 missing or unreadable project (refusing a missing scope rather than
 guessing), a page that cannot prove completeness (hasNextPage), malformed
 nodes, an archived match (archived items are never re-added) and multiple
@@ -36,11 +42,15 @@ item is ever created or deleted here.
 apply is the only mutation and is called by the engine only on an
 authorized add after its confirmed pending line. It issues exactly one
 addProjectV2ItemById mutation with the same bound-JSON gh api graphql
-POST, verifies the returned project id and the returned content's Issue
-id, returns True on verified success and raises UnknownOutcome for any
-transport anomaly, error reply or mismatched identifier, never a success
-claim; a failed read before it is a plain refusal because a GraphQL query
-changes nothing. A read whose transport fails is refused without echo of
+POST, selecting item{id project{id} content{__typename ... on Issue{id}}}
+because GitHub's AddProjectV2ItemByIdPayload exposes only clientMutationId
+and item, with the project and the content under the returned
+ProjectV2Item. It verifies the item's project id and the item's content's
+Issue id, returns True on verified success and raises UnknownOutcome for
+any transport anomaly, error reply, mismatched identifier or reply in
+the previously wrong payload-level shape, never a success claim; a
+failed read before it is a plain refusal because a GraphQL query changes
+nothing. A read whose transport fails is refused without echo of
 any upstream error text.
 
 This module is embedded into the standalone installer by
@@ -70,6 +80,13 @@ BOARD_MISSING_PROJECT = ("the GitHub project cannot be read with this "
                          "action is refused")
 BOARD_TRANSPORT = ("the GitHub GraphQL query could not be completed; the "
                    "board action is refused and nothing was attempted")
+BOARD_INSUFFICIENT_SCOPES = (
+    "the GitHub account's token does not hold the scopes GitHub requires "
+    "to read the project (GitHub reports INSUFFICIENT_SCOPES); the "
+    "operator refreshes the token manually with "
+    "'gh auth refresh -h github.com -s project' and reruns (the scope is "
+    "never refreshed or widened here and nothing was attempted); the "
+    "board action is refused")
 BOARD_QUERY = (
     "query($owner:String!,$name:String!,$issueNumber:Int!,"
     "$projectNumber:Int!){repository(owner:$owner,name:$name){id "
@@ -78,14 +95,16 @@ BOARD_QUERY = (
     "{nodes{id isArchived project{id}} pageInfo{hasNextPage}}} "
     "owner{__typename login ... on Organization{"
     "projectV2(number:$projectNumber)"
-    "{id number title owner{login}}} ... on User{"
+    "{id number title owner{... on Organization{login} "
+    "... on User{login}}}} ... on User{"
     "projectV2(number:$projectNumber)"
-    "{id number title owner{login}}}}}}"
+    "{id number title owner{... on Organization{login} "
+    "... on User{login}}}}}}}"
 )
 BOARD_MUTATION = (
     "mutation($input:AddProjectV2ItemByIdInput!)"
-    "{addProjectV2ItemById(input:$input){item{id} project{id} "
-    "content{__typename ... on Issue{id}}}}"
+    "{addProjectV2ItemById(input:$input)"
+    "{item{id project{id} content{__typename ... on Issue{id}}}}}"
 )
 
 
@@ -116,8 +135,19 @@ def _board_node_id(value):
 
 def _board_query_data(doc):
     """The validated data object of one read-only GraphQL reply; errors,
-    partial and malformed responses are refused without echo."""
-    if not isinstance(doc, dict) or doc.get("errors"):
+    partial and malformed responses are refused without echo. A reply
+    whose errors carry GitHub's INSUFFICIENT_SCOPES type is refused with
+    the operator-facing scope message; the raw error text, which may
+    quote auth material, is never echoed."""
+    if not isinstance(doc, dict):
+        raise TrackingError(BOARD_ERRORS)
+    errors = doc.get("errors")
+    if errors:
+        for error in errors:
+            if isinstance(error, dict) and (
+                    error.get("type") == "INSUFFICIENT_SCOPES"
+                    or "INSUFFICIENT_SCOPES" in str(error.get("message"))):
+                raise TrackingError(BOARD_INSUFFICIENT_SCOPES)
         raise TrackingError(BOARD_ERRORS)
     data = doc.get("data")
     if not isinstance(data, dict):
@@ -285,10 +315,15 @@ def board_plan(repo, issue_number, project_number, timeout):
             raise
         added = _board_mutation_data(reply).get("addProjectV2ItemById")
         item = added.get("item") if isinstance(added, dict) else None
-        returned_project = added.get("project") if isinstance(added, dict) \
-            else None
-        content = added.get("content") if isinstance(added, dict) else None
-        if not isinstance(item, dict) or not isinstance(returned_project, dict) \
+        if not isinstance(item, dict):
+            # AddProjectV2ItemByIdPayload carries only clientMutationId
+            # and item; the project and the content sit under item and a
+            # reply in any other shape (the previously wrong payload-level
+            # selection included) cannot be verified, so it is Unknown.
+            raise UnknownOutcome(BOARD_UNKNOWN)
+        returned_project = item.get("project")
+        content = item.get("content")
+        if not isinstance(returned_project, dict) \
                 or not isinstance(content, dict):
             raise UnknownOutcome(BOARD_UNKNOWN)
         try:

@@ -41,6 +41,30 @@ REPOSITORY_ID = "R_repository_000001"
 ITEM_ID = "PVTI_item_000001"
 OTHER_PROJECT_ID = "PVT_project_000099"
 
+# The exact GraphQL selections the module must send, pinned byte for byte
+# so a return to a schema-invalid selection (a project owner selected as
+# owner{login}, or a mutation payload that asks for project/content
+# outside the returned item) fails the tests.
+EXPECTED_QUERY = (
+    "query($owner:String!,$name:String!,$issueNumber:Int!,"
+    "$projectNumber:Int!){repository(owner:$owner,name:$name){id "
+    "issue(number:$issueNumber){id number state "
+    "projectItems(includeArchived:true,first:100)"
+    "{nodes{id isArchived project{id}} pageInfo{hasNextPage}}} "
+    "owner{__typename login ... on Organization{"
+    "projectV2(number:$projectNumber)"
+    "{id number title owner{... on Organization{login} "
+    "... on User{login}}}} ... on User{"
+    "projectV2(number:$projectNumber)"
+    "{id number title owner{... on Organization{login} "
+    "... on User{login}}}}}}}"
+)
+EXPECTED_MUTATION = (
+    "mutation($input:AddProjectV2ItemByIdInput!)"
+    "{addProjectV2ItemById(input:$input)"
+    "{item{id project{id} content{__typename ... on Issue{id}}}}}"
+)
+
 # A temporary stub for the other worker's tools/track-work.py: it proves
 # the installed wiring and the shared-namespace contract and performs no
 # write of its own.
@@ -116,12 +140,14 @@ def board_read_reply(*, nodes=(), has_next=False, issue_state="OPEN",
 
 def mutation_reply(*, item_id=ITEM_ID, project_id=PROJECT_ID,
                    issue_id=ISSUE_ID, content_typename="Issue", errors=None):
+    """One scripted GraphQL mutation reply in the actual payload shape:
+    AddProjectV2ItemByIdPayload exposes only clientMutationId and item,
+    so the project and the content sit under the returned item."""
     if errors is not None:
         return {"errors": errors}
     return {"data": {"addProjectV2ItemById": {
-        "item": {"id": item_id},
-        "project": {"id": project_id},
-        "content": {"__typename": content_typename, "id": issue_id},
+        "item": {"id": item_id, "project": {"id": project_id},
+                 "content": {"__typename": content_typename, "id": issue_id}},
     }}}
 
 
@@ -206,7 +232,8 @@ class BoardPlanTests(BoardCase):
         self.assertEqual(stubs.mutation_calls, [])
         query, timeout = stubs.read_calls[0]
         self.assertEqual(timeout, 30)
-        self.assertIn("projectItems(includeArchived:true,first:100)", query["query"])
+        self.assertEqual(query["query"], EXPECTED_QUERY)
+        self.assertNotIn("owner{login}", query["query"])
         self.assertEqual(query["variables"],
                          {"owner": OWNER, "name": "repo", "issueNumber": ISSUE,
                           "projectNumber": PROJECT})
@@ -243,6 +270,7 @@ class BoardPlanTests(BoardCase):
         self.assertIs(apply_callable(), True)
         self.assertEqual(len(stubs.mutation_calls), 1)
         body, timeout = stubs.mutation_calls[0]
+        self.assertEqual(body["query"], EXPECTED_MUTATION)
         self.assertIn("addProjectV2ItemById", body["query"])
         self.assertEqual(body["variables"],
                          {"input": {"projectId": PROJECT_ID,
@@ -307,6 +335,31 @@ class BoardPlanTests(BoardCase):
     def test_graphql_errors_refused(self):
         stubs = BoardGh(read_reply={"errors": [{"message": "FORBIDDEN"}]})
         self.refuse(stubs, "refused with errors")
+
+    def test_insufficient_scopes_error_is_an_owner_facing_refusal(self):
+        stubs = BoardGh(read_reply={"errors": [
+            {"type": "INSUFFICIENT_SCOPES",
+             "message": "raw upstream token detail"}]})
+        ns = load_namespace(stubs)
+        with self.assertRaises(ns["TrackingError"]) as caught:
+            ns["board_plan"](REPO, ISSUE, PROJECT, 30)
+        self.assertNotIsInstance(caught.exception, ns["UnknownOutcome"])
+        message = str(caught.exception)
+        self.assertIn("INSUFFICIENT_SCOPES", message)
+        self.assertIn("gh auth refresh -h github.com -s project", message)
+        self.assertNotIn("raw upstream token detail", message)
+        self.assertEqual(stubs.mutation_calls, [])
+
+    def test_insufficient_scopes_in_error_message_is_refused(self):
+        stubs = BoardGh(read_reply={"errors": [
+            {"message": "INSUFFICIENT_SCOPES: raw upstream detail"}]})
+        ns = load_namespace(stubs)
+        with self.assertRaises(ns["TrackingError"]) as caught:
+            ns["board_plan"](REPO, ISSUE, PROJECT, 30)
+        self.assertNotIsInstance(caught.exception, ns["UnknownOutcome"])
+        message = str(caught.exception)
+        self.assertIn("gh auth refresh -h github.com -s project", message)
+        self.assertNotIn("raw upstream detail", message)
 
     def test_incomplete_page_refused(self):
         stubs = BoardGh(read_reply=board_read_reply(nodes=[node()], has_next=True))
@@ -397,6 +450,36 @@ class BoardApplyTests(BoardCase):
         ns, apply_callable = self.apply(stubs)
         with self.assertRaises(ns["UnknownOutcome"]):
             apply_callable()
+
+    def test_prior_payload_level_shape_is_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply={"data": {"addProjectV2ItemById": {
+                            "item": {"id": ITEM_ID},
+                            "project": {"id": PROJECT_ID},
+                            "content": {"__typename": "Issue",
+                                        "id": ISSUE_ID}}}})
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+    def test_item_without_project_or_content_is_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply={"data": {"addProjectV2ItemById":
+                                                 {"item": {"id": ITEM_ID}}}})
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+    def test_unknown_message_demands_manual_recheck_and_no_replay(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply={"errors": [{"message": "raw"}]})
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]) as caught:
+            apply_callable()
+        message = str(caught.exception)
+        self.assertIn("recheck", message)
+        self.assertIn("never replay", message)
+        self.assertNotIn("raw", message)
 
 
 class SharedNamespaceTests(unittest.TestCase):
