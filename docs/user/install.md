@@ -92,8 +92,38 @@ It prints the local link and reuses a running dashboard. The dashboard is read-o
 `unio dashboard stop`; closing it does not stop workers. Ask your lead to run this command at session startup so you
 can follow the work. It does not attach or record an existing AI chat.
 
-## Updates
+## Upgrade and rollback
 
 New versions are listed in the [changelog](../../CHANGELOG.md) and on the
-[releases page](https://github.com/damt-xyz/unio/releases). To update, get the new release (or `git pull` your clone)
-and run `bash unio-install.sh` again. Updating the AI tools themselves is covered in [CLI updates](../CLI-UPDATES.md).
+[releases page](https://github.com/damt-xyz/unio/releases). There is one supported path for each install.
+
+Versions up to 0.5.37 do not have the commands below yet. Such older installs require re-running the released
+installer once, exactly as in the first install steps above: get the new release (or `git pull` your clone) and run
+`bash unio-install.sh` again. Unio may show an infrequent interactive notice about a new release and such a notice never
+installs anything by itself.
+
+From 0.5.38 on, use the upgrade commands. Close active work first, including work in other projects. Busy-work detection
+is best effort and cannot promise to see every workspace.
+
+```bash
+unio upgrade --check
+```
+
+`unio upgrade --check` looks for a newer stable public release of Unio itself and changes nothing.
+
+```bash
+unio upgrade
+```
+
+`unio upgrade` stages that release, checks its published SHA256SUMS, keeps your settings and existing templates,
+stores a private one-step backup, and declines changes while detected work is busy.
+
+```bash
+unio rollback
+```
+
+`unio rollback` returns to the previous install from the most recent successful upgrade, works offline and never
+rewinds projects. `unio version` confirms the result.
+
+Checking the AI tools themselves is separate. Use `unio update clis --check` for other providers' CLI versions, covered
+in [CLI updates](../CLI-UPDATES.md).
