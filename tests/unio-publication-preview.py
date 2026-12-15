@@ -1489,7 +1489,7 @@ def main():
               "<!-- unio:tracking" not in body_plain)
         check("proposed body carries release, commit, issue and unknown counts",
               TRK_TAG in body_plain and TRK_SHA in body_plain
-              and "30" in body_plain and "unknown" in body_plain.lower())
+              and "#30" in body_plain and "unknown" in body_plain.lower())
         calls = gh_log_lines()
         check("comment preview reads exactly the five comment-mode facts",
               len(calls) == 5
@@ -1903,16 +1903,12 @@ def main():
 
         # ---- comment-mode guards for the separately corrected runtime ------
         # Short black-box regression checks for the update guards that the
-        # runtime correction (TRACK-COMMENT follow-up, still in progress)
-        # adds on top of the intermediate implementation. They sit at the
-        # very end so every legacy and regular case above still runs first
-        # against that intermediate runtime; an intermediate runtime fails
-        # here at the first guard it lacks. Every refusal guard must hold
-        # without a single remote write: none of these cases may mutate.
+        # runtime correction (TRACK-COMMENT follow-up) adds on top of the
+        # implementation. Every refusal guard must hold without a single
+        # remote write: none of these cases may mutate.
 
-        # Help: while the update guards are in progress, the track usage and
-        # the help listing must each carry exactly one preview --comment
-        # entry and one apply --comment entry.
+        # Help: the track usage and the help listing must each carry exactly
+        # one preview --comment entry and one apply --comment entry.
         cp = run([unio_bin, "track"], codes=(2,))
         check("track usage shows a single preview --comment entry",
               cp.stderr.count("track preview --comment") == 1)
@@ -1960,13 +1956,18 @@ def main():
         check("canonical body naming another issue or repository refused",
               writes_log_lines() == [] and "Traceback" not in cp.stderr)
 
-        # A comment-only updated_at change (the issue's own updated_at and
-        # body unchanged) must still stale a previously confirmed plan.
-        set_gh_state([comment_item(555001, CONTRIB_NOTE, uid=OTHER_ID,
-                                  login=OTHER_LOGIN)])
+        # A comment-only updated_at change on Unio's own managed comment
+        # (the issue's own updated_at and body unchanged) must still stale
+        # a previously confirmed plan; the contract binds the managed
+        # comment's id, body and updated_at, not other contributors'
+        # comments.
+        set_gh_state([comment_item(555001, body_plain)])
         comment_fixtures(1)
         cp = cpreview(*cargs(3, 5), "--json")
-        plan_comment_ts = json.loads(cp.stdout)["plan_sha256"]
+        doc = json.loads(cp.stdout)
+        plan_comment_ts = doc["plan_sha256"]
+        check("managed comment from an uncounted status previews as replace",
+              doc["action"] == "replace" and doc["state"] == "preview")
         state = read_gh_state()
         state["comments"][0]["updated_at"] = "2026-02-01T12:00:00Z"
         gh_state.write_text(json.dumps(state), encoding="utf-8")
@@ -1974,8 +1975,16 @@ def main():
         cp = capply(*cargs(3, 5), "--confirm", plan_comment_ts,
                     "--receipt", str(base / "comment-receipt-comment-ts.jsonl"),
                     codes=(1,))
-        check("comment-only updated_at change stales the confirmed plan",
-              writes_log_lines() == [])
+        check("managed comment updated_at change stales the confirmed plan",
+              writes_log_lines() == []
+              and "confirmation digest" in cp.stderr)
+        state = read_gh_state()
+        check("stale refusal mutates nothing and is no silent no-op",
+              len(state["comments"]) == 1
+              and state["comments"][0]["id"] == 555001
+              and state["comments"][0]["body"] == body_plain
+              and state["comments"][0]["updated_at"]
+              == "2026-02-01T12:00:00Z")
 
         # A replaced release (same tag and tag commit, different release id)
         # must stale a previously confirmed plan.
