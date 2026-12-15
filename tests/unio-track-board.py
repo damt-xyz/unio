@@ -926,21 +926,56 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          proc.stderr + proc.stdout)
 
+    def assert_two_stable_regeneration_cycles(self):
+        """After a tracking-generator run, two successive regeneration
+        cycles - work generator, then tracking generator - must leave a
+        byte-identical installer and both --check runs green."""
+        cycles = []
+        for _ in range(2):
+            self.generate()
+            proc = self.run_tracking_generator()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cycles.append(self.installer_text())
+        self.assertEqual(cycles[0], cycles[1])
+        for check in (self.run_tracking_generator("--check"),
+                      self.run_generator("--check")):
+            self.assertEqual(check.returncode, 0, check.stderr)
+
     def test_mode_merge_keeps_both_generators_stable(self):
         # On the real fixture the real mode entry - the complementary
         # mode work's, preserved byte for byte - survives a refresh of
         # both generators; the stripped baseline carries the synthetic
-        # bad-merge regression instead.
+        # bad-merge regression instead: embed-track-work.py keeps the
+        # injected placeholder on its own, and the mode-aware tracking
+        # generator then rewrites that placeholder back to the canonical
+        # real mode, while the original pre-mode generator leaves the
+        # dummy exactly as it found it.
         with self.subTest(fixture="stripped baseline with synthetic mode"):
             self.strip_to_baseline()
             self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
             first = self.generate()
+            # The work generator alone must preserve the synthetic
+            # version byte for byte.
+            self.assertEqual(first.count(SYNTHETIC_MODE_HELP), 1)
+            self.assertEqual(self.mode_entry_text(first),
+                             SYNTHETIC_MODE_HELP)
+            real_mode = self.mode_entry_text(read_source(INSTALLER_PATH))
             proc = self.run_tracking_generator()
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(self.installer_text(), first)
-            for check in (self.run_tracking_generator("--check"),
-                          self.run_generator("--check")):
-                self.assertEqual(check.returncode, 0, check.stderr)
+            after = self.installer_text()
+            if real_mode is not None:
+                # The mode-aware generator owns the canonical entry and
+                # rewrites only the synthetic placeholder back to it.
+                self.assertEqual(self.mode_entry_text(after), real_mode)
+                self.assertEqual(first.replace(SYNTHETIC_MODE_HELP,
+                                               real_mode, 1), after)
+            else:
+                # The original pre-mode generator preserves the dummy.
+                self.assertEqual(self.mode_entry_text(after),
+                                 SYNTHETIC_MODE_HELP)
+                self.assertEqual(after.count(SYNTHETIC_MODE_HELP), 1)
+                self.assertEqual(after, first)
+            self.assert_two_stable_regeneration_cycles()
         with self.subTest(fixture="real installer"):
             self.reset_to_real()
             first = self.generate()
