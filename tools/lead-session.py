@@ -1678,9 +1678,13 @@ def _guided_preview(plan, ob):
               % (ob.tracking_current_text(tracking['current']),
                  tracking['proposed']['mode'], destination))
         if tracking['command'] is None:
-            print('note     : no track command proposed (the existing '
-                  'tracking state is unreadable or the work-policy is '
-                  'unresolved); reconcile first')
+            if tracking.get('conflict'):
+                print('note     : destination change refused — '
+                      + tracking['conflict'])
+            else:
+                print('note     : no track command proposed (the existing '
+                      'tracking state is unreadable or the work-policy is '
+                      'unresolved); reconcile first')
         else:
             print('note     : the tracking choice only proposes the '
                   'native `unio track mode` setter; it never grants '

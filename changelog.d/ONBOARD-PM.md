@@ -6,3 +6,7 @@
 
 ### Changed
 - The managed lead start's guided setup previews current/proposed tracking with its destination and applies a confirmed choice only through the existing confirm/apply mechanism, using an exact narrow `unio track mode` setter validation in tools/lead-session-policy.py (only the two documented argv shapes; every other track command and every untrusted repo string refuses before anything runs). A declined choice preserves everything and never implicitly grants permission or changes pace/tier.
+
+### Fixed
+- The planner and the narrow managed gate now match the real `unio track mode` setter destination shape exactly instead of inventing looser bounds: each OWNER/REPO part is 1-99 characters (the setter's own limit, independent of MAX_NAME), must start with a letter or digit, and may not end in '.' or '.git'; the previously strict double-dot and option-like rejections are preserved. The planner no longer produces impossible setter commands for destinations such as team/name.git, team/.foo or team/build.
+- A known configured active different destination with a requested non-off change is now refused honestly before any executable track setter is offered: the plan and the guided setup explain that the owner must explicitly run `unio track mode off` and then choose the new repository, propose and run neither, and change nothing. Same-repo level changes, explicit off, no selection, malformed-state reporting and the existing nontracking behavior are unchanged.

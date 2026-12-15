@@ -484,27 +484,35 @@ GUIDED_PACES = ('fast', 'balanced', 'thorough')
 GUIDED_TRACKING_LEVELS = ('lightweight', 'standard', 'full')
 GUIDED_SETTER_TIMEOUT = 60
 GUIDED_MESSAGE_BOUND = 512
+# Each OWNER/REPO part bound of the native `unio track mode` setter
+# (1-99 characters, first one alphanumeric), independent of any label
+# bound so the gate never accepts what the setter refuses.
+TRACKING_PART_MAX = 99
 
 
 def check_tracking_repo_spec(value):
     """Validate one strict OWNER/REPO tracking destination.
 
-    A repo string is never trusted: only the whitelist shape (two
-    nonempty ASCII parts of letters, digits, hyphen, underscore and dot,
-    no leading dash, no double dot, no dot-only names, one slash, no
-    whitespace or control characters) is accepted, so injection,
-    shell options and traversal-like names are rejected by construction.
+    Matches the native `unio track mode` setter exactly: two nonempty
+    ASCII parts of 1-99 characters, each starting with a letter or
+    digit, then letters, digits, hyphen, underscore and dot, never
+    ending in '.' or '.git'. The previously strict double-dot and
+    option-like (leading dash) rejections are preserved, so injection,
+    shell options, traversal-like names, control characters and
+    whitespace are rejected by construction.
     """
     if (type(value) is not str or not value
-            or len(value) > 161
+            or len(value) > TRACKING_PART_MAX * 2 + 1
             or any(ord(c) < 32 or c == 127 or c.isspace() for c in value)):
         raise Refusal('invalid tracking repo destination: %r' % (value,))
     parts = value.split('/')
     if len(parts) != 2:
         raise Refusal('invalid tracking repo destination: %r' % (value,))
     for part in parts:
-        if (not part or len(part) > 80 or part in ('.', '..')
-                or '..' in part or part.startswith('-')
+        if (not part or len(part) > TRACKING_PART_MAX
+                or part in ('.', '..') or '..' in part
+                or part.endswith('.') or part.endswith('.git')
+                or not part[0].isascii() or not part[0].isalnum()
                 or not all(c.isascii() and (c.isalnum() or c in '-_.')
                            for c in part)):
             raise Refusal('invalid tracking repo destination: %r' % (value,))

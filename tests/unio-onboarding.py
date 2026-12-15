@@ -29,16 +29,23 @@ the goal, commands or any other field, adding no pause and asking
 for no reapproval, with strict argument errors and Bash completion.
 The optional tracking preference (issue #30 plan integration) is
 proven too: strict tracking/tracking_repo answers (both required for
-a non-off level, no repo for off, strict OWNER/REPO whitelist that
-rejects injection, options, control characters, empty and dot
-names), an honest read-only coord/tracking.json read (missing means
-the unconfigured local default off; malformed proposes no track
+a non-off level, no repo for off, strict OWNER/REPO whitelist matching
+the native `unio track mode` setter exactly — 1-99 characters per
+part, leading letter or digit, never ending in '.' or '.git', still
+rejecting injection, options, control characters, double dots, empty
+and dot names), an honest read-only coord/tracking.json read (missing
+means the unconfigured local default off; malformed proposes no track
 command), one plan-only `unio track mode` proposal with a clear
-destination, an unselected tracking leaving the default output
-unchanged, pace names accepted case-insensitively beside the menu
-numbers, and tracking chosen interactively only by typing 'tracking'
-at the existing advanced prompt (Enter/y/n paths unchanged, skip is
-the default, Fast only suggests Lightweight in text).
+destination, a known configured active different destination with a
+requested non-off change refused honestly before any executable
+setter is offered (explicit `unio track mode off` then the new
+repository, neither run) while same-repo level changes and explicit
+off still propose their one command, an unselected tracking leaving
+the default output unchanged, pace names accepted case-insensitively
+beside the menu numbers, and tracking chosen interactively only by
+typing 'tracking' at the existing advanced prompt (Enter/y/n paths
+unchanged, skip is the default, Fast only suggests Lightweight in
+text).
 """
 import json
 import os
@@ -1255,6 +1262,24 @@ class Onboarding(unittest.TestCase):
                                        % (level, repo)})
             self.assertIn(tracking['command']['argv'],
                           [c['argv'] for c in plan['commands']])
+        # The 99-characters-per-part bound matches the native setter
+        # exactly: 99 passes on both parts, 100 is refused.
+        repo99 = 'a' * 99 + '/' + 'b' * 99
+        plan = self.plan(self.basic(tracking='lightweight',
+                                    tracking_repo=repo99))
+        self.assertEqual(plan['tracking']['command'],
+                         {'argv': ['unio', 'track', 'mode', 'lightweight',
+                                   '--repo', repo99],
+                          'shell': 'unio track mode lightweight --repo '
+                                   + repo99})
+        self.assertEqual(plan['tracking']['conflict'], None)
+        p = self.unio('onboard', '--answers',
+                      self.answers(self.basic(
+                          tracking='lightweight',
+                          tracking_repo='a' * 100 + '/b')),
+                      '--json', code=2)
+        self.assertIn('unio onboard:', p.stderr)
+        self.assertEqual(p.stdout, '')
         off = self.plan(self.basic(tracking='off'))
         tracking = off['tracking']
         self.assertEqual(tracking['proposed'], {'mode': 'off', 'repo': None})
@@ -1321,6 +1346,19 @@ class Onboarding(unittest.TestCase):
             {'tracking': 'lightweight', 'tracking_repo': 'o/'
              + 'r' * 200},
             {'tracking': 'lightweight', 'tracking_repo': 7},
+            # The real setter refuses these shapes, so the planner must
+            # refuse them too instead of proposing impossible commands.
+            {'tracking': 'lightweight', 'tracking_repo': 'team/name.git'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/build.'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/.foo'},
+            {'tracking': 'lightweight', 'tracking_repo': '.team/foo'},
+            {'tracking': 'lightweight', 'tracking_repo': '-team/foo'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/-foo'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/foo..bar'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team.name.git/x'},
+            {'tracking': 'lightweight', 'tracking_repo': 'a' * 100 + '/b'},
+            {'tracking': 'lightweight', 'tracking_repo': 'a/'
+             + 'b' * 100},
         ]
         for extra in cases:
             p = self.unio('onboard', '--answers',
@@ -1331,15 +1369,54 @@ class Onboarding(unittest.TestCase):
 
     def test_tracking_reads_existing_state_and_malformed_honestly(self):
         self.init_project()
-        (self.coord / 'tracking.json').write_text(json.dumps({
+        tracking_path = self.coord / 'tracking.json'
+        tracking_path.write_text(json.dumps({
             'schema_version': 1, 'mode': 'lightweight',
             'repo': 'octo/app'}), encoding='utf-8')
-        plan = self.plan(self.basic(tracking='standard',
-                                    tracking_repo='octo/app2'),
-                         cwd=self.repo)
+        # The real conflict: a known configured active different
+        # destination with a requested non-off change is refused
+        # honestly before any executable setter is offered — the plan
+        # proposes no track command, explains the explicit two-step
+        # path (`unio track mode off`, then the new repository) and
+        # runs neither.
+        doc = self.basic(tracking='standard', tracking_repo='octo/app2')
+        plan = self.plan(doc, cwd=self.repo)
         self.assertEqual(plan['tracking']['current'],
                          {'configured': True, 'mode': 'lightweight',
                           'repo': 'octo/app', 'error': None})
+        self.assertIsNone(plan['tracking']['command'])
+        self.assertIn('already configured as octo/app',
+                      plan['tracking']['conflict'])
+        self.assertFalse(any(c['argv'][1] == 'track'
+                             for c in plan['commands']))
+        self.assertTrue(any('tracking destination change refused' in u
+                            for u in plan['unknowns']))
+        self.assertTrue(any('`unio track mode off`' in u
+                            for u in plan['unknowns']))
+        self.assertEqual(tracking_path.read_text(encoding='utf-8'),
+                         json.dumps({'schema_version': 1,
+                                     'mode': 'lightweight',
+                                     'repo': 'octo/app'}))
+        text = self.unio('onboard', '--answers', self.answers(doc),
+                         cwd=self.repo).stdout
+        self.assertNotIn('$ unio track', text)
+        self.assertIn('destination change refused', text)
+        self.assertIn('already configured as octo/app', text)
+        self.assertIn('unio track mode off', text)
+        # A valid same-repo level change is still proposed: the same
+        # destination with a different level is a real setter command.
+        same = self.basic(tracking='standard', tracking_repo='octo/app')
+        plan = self.plan(same, cwd=self.repo)
+        self.assertEqual(plan['tracking']['conflict'], None)
+        self.assertEqual(plan['tracking']['command']['argv'],
+                         ['unio', 'track', 'mode', 'standard',
+                          '--repo', 'octo/app'])
+        self.assertIn(plan['tracking']['command']['argv'],
+                      [c['argv'] for c in plan['commands']])
+        # Explicit off still proposes the one clear command.
+        plan = self.plan(self.basic(tracking='off'), cwd=self.repo)
+        self.assertEqual(plan['tracking']['command']['argv'],
+                         ['unio', 'track', 'mode', 'off'])
         text = self.unio('onboard', '--answers',
                          self.answers(self.basic(tracking='off')),
                          cwd=self.repo).stdout

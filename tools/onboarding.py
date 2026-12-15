@@ -117,6 +117,11 @@ LEAD_PREFERENCE = ('codex', 'claude', 'antigravity', 'grok', 'opencode', 'vibe')
 # automatic tracking.
 TRACKING_LEVELS = ('off', 'lightweight', 'standard', 'full')
 TRACKING_KEYS = frozenset(('schema_version', 'mode', 'repo'))
+# Each OWNER/REPO part bound of the native `unio track mode` setter:
+# 1-99 characters, first one alphanumeric. This is the setter's own
+# limit and stays independent of MAX_NAME so a proposed command can
+# never be impossible for the setter to apply.
+MAX_TRACKING_PART = 99
 TRACKING_DESCRIPTIONS = {
     'off': ('Off: no automatic tracking; once explicitly configured, off '
             'blocks all remote track operations.'),
@@ -162,23 +167,30 @@ def is_plain_text(value):
 
 
 def is_repo_part(value):
-    """True for one strict ASCII GitHub owner or repository name part.
+    """True for one strict owner or repository part of a destination.
 
-    The whitelist (ASCII letters, digits, hyphen, underscore, dot)
-    rejects injection metacharacters, shell options (leading dash),
-    control characters, whitespace, empty and dot names by construction;
-    traversal-like double dots are refused outright.
+    Matches the native `unio track mode` setter exactly: 1-99 ASCII
+    characters, the first one a letter or digit, then letters, digits,
+    hyphen, underscore and dot, never ending in '.' or '.git'. The
+    setter's own bound is used (independent of MAX_NAME) so a proposed
+    command is never impossible to apply; the previously strict
+    double-dot and option-like (leading dash) rejections are preserved,
+    and injection metacharacters, control characters, whitespace and
+    empty names are rejected by construction.
     """
-    if (not isinstance(value, str) or not value or len(value) > MAX_NAME
+    if (not isinstance(value, str) or not value
+            or len(value) > MAX_TRACKING_PART
             or value in ('.', '..') or '..' in value
-            or value.startswith('-')):
+            or value.endswith('.') or value.endswith('.git')
+            or not value[0].isascii() or not value[0].isalnum()):
         return False
     return all(c.isascii() and (c.isalnum() or c in '-_.') for c in value)
 
 
 def is_repo_spec(value):
     """True for a strict OWNER/REPO tracking destination."""
-    if not isinstance(value, str) or len(value) > MAX_NAME * 2 + 1:
+    if (not isinstance(value, str)
+            or len(value) > MAX_TRACKING_PART * 2 + 1):
         return False
     if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in value):
         return False
@@ -560,9 +572,10 @@ def normalize_answers(doc):
                 fail('tracking_repo must not be set when tracking is off')
         elif not is_repo_spec(repo):
             fail('tracking %s requires tracking_repo as a strict '
-                 'OWNER/REPO destination (letters, digits, hyphen, '
-                 'underscore, dot; no options, spaces or control '
-                 'characters)' % tracking)
+                 'OWNER/REPO destination (each part 1-99 characters, '
+                 'starting with a letter or digit, then letters, digits, '
+                 'hyphen, underscore or dot, not ending in . or .git; no '
+                 'options, spaces or control characters)' % tracking)
         norm['tracking'] = tracking
         norm['tracking_repo'] = None if tracking == 'off' else repo
     elif repo is not None:
@@ -748,10 +761,31 @@ def build_plan(answers, context, superpowers='off'):
     # track command until it is reconciled. No remote call is ever made.
     tracking_section = None
     track_command = None
+    track_conflict = None
     if answers['tracking'] is not None:
         state = read_tracking_state(context['root'])
         tracking_now = tracking_current(state)
-        if tracking_now['error']:
+        # The native setter refuses changing directly from one non-off
+        # destination to a different one, and only an explicit off
+        # clears the destination. The planner refuses the same conflict
+        # honestly before offering any executable setter: no track
+        # command is proposed, nothing is written, and the owner is told
+        # the explicit two-step path (run `unio track mode off`, then
+        # choose the new repository) without either being run.
+        if (tracking_now['configured'] and not tracking_now['error']
+                and tracking_now['mode'] != 'off'
+                and tracking_now['repo'] is not None
+                and answers['tracking'] != 'off'
+                and answers['tracking_repo'] != tracking_now['repo']):
+            track_conflict = (
+                'the tracking destination is already configured as '
+                + tracking_now['repo'] + '; changing it directly to '
+                + answers['tracking_repo'] + ' is refused by the native '
+                'setter, so no track command is proposed here — '
+                'explicitly run `unio track mode off` first, then choose '
+                'the new repository; neither is run by this plan')
+            track_command = None
+        elif tracking_now['error']:
             track_command = None
         elif not policy_error:
             if answers['tracking'] == 'off':
@@ -766,6 +800,7 @@ def build_plan(answers, context, superpowers='off'):
             'proposed': {'mode': answers['tracking'],
                          'repo': answers['tracking_repo']},
             'command': track_command,
+            'conflict': track_conflict,
         }
 
     # Commands use the canonical public paces of this baseline; the
@@ -850,6 +885,10 @@ def build_plan(answers, context, superpowers='off'):
                 + tracking_section['current']['error']
                 + ') — no track command is proposed until '
                 'coord/tracking.json is reconciled')
+        elif tracking_section['conflict']:
+            unknowns.insert(
+                0, 'tracking destination change refused: '
+                + tracking_section['conflict'])
         unknowns.append(
             'tracking destination '
             + (tracking_section['proposed']['repo']
@@ -1183,9 +1222,14 @@ def render_text(plan):
                      % (tracking_current_text(tracking['current']),
                         tracking['proposed']['mode'], destination))
         if tracking['command'] is None:
-            lines.append('           no track command proposed (the '
-                         'existing tracking state is unreadable or the '
-                         'work-policy is unresolved); reconcile first')
+            if tracking['conflict']:
+                lines.append('           destination change refused: '
+                             + tracking['conflict'])
+            else:
+                lines.append('           no track command proposed (the '
+                             'existing tracking state is unreadable or '
+                             'the work-policy is unresolved); reconcile '
+                             'first')
     lines.append('commands : plan only, NOT run:')
     if plan['commands']:
         for item in plan['commands']:
@@ -1273,9 +1317,10 @@ def ask_tracking(context, pace):
     repo = ask_valid(
         '   tracking repo OWNER/REPO (destination for tracking): ',
         is_repo_spec,
-        'tracking repo must be a strict OWNER/REPO destination '
-        '(letters, digits, hyphen, underscore, dot; no options, '
-        'spaces or control characters)')
+        'tracking repo must be a strict OWNER/REPO destination (each '
+        'part 1-99 characters, starting with a letter or digit, then '
+        'letters, digits, hyphen, underscore or dot, not ending in . '
+        'or .git; no options, spaces or control characters)')
     return mode, repo
 
 

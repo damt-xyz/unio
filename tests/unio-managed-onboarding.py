@@ -44,7 +44,13 @@ network is ever touched. Proves the managed-start offer contract:
   mock native runner records the exact argv; untrusted repo strings,
   options and control characters refuse before anything runs), never
   grants permission, never changes the pace/tier/model, and a decline
-  preserves everything; until the separate installed `unio track mode`
+  preserves everything; the narrow gate matches the native setter's
+  own destination shape (1-99 characters per part, leading letter or
+  digit, never ending in '.' or '.git'), and a known configured active
+  different destination with a requested non-off change is refused
+  honestly before any executable setter is offered (explicit
+  `unio track mode off` then the new repository, neither run); until
+  the separate installed `unio track mode`
   setter ships, the real native runner's honest refusal is reported
   as-is while compatible policy setters still apply.
 """
@@ -663,13 +669,37 @@ class ManagedStartOnboarding(unittest.TestCase):
                     ['unio', 'track', 'mode', 'full', '-repo', 'o/r'],
                     ['unio', 'track', 'preview'],
                     ['unio', 'track', 'apply', '--comment'],
-                    ['unio', 'track', 'mode']):
+                    ['unio', 'track', 'mode'],
+                    # The gate matches the native setter shape: these
+                    # destinations are refused exactly like the setter
+                    # refuses them, never passed through to a runner.
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'team/name.git'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'team.name.git/x'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'team/build.'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'team/.foo'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     '.team/foo'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'team/-foo'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'a' * 100 + '/b'],
+                    ['unio', 'track', 'mode', 'full', '--repo',
+                     'a/' + 'b' * 100]):
             with self.assertRaises(lp.Refusal):
                 lp.run_guided_setter(root, ok, bad)
-        # Every planner-proposed destination passes the narrow gate.
+        # Every planner-proposed destination passes the narrow gate,
+        # including the 99-characters-per-part boundary the native
+        # setter itself accepts.
         for level in ('lightweight', 'standard', 'full'):
             lp.check_guided_setter_argv(
                 ['unio', 'track', 'mode', level, '--repo', 'A-b_c.1/x'])
+            lp.check_guided_setter_argv(
+                ['unio', 'track', 'mode', level, '--repo',
+                 'a' * 99 + '/' + 'b' * 99])
 
     def test_first_start_tracking_preview_confirm_and_apply(self):
         ws = self.workspace()
@@ -731,6 +761,40 @@ class ManagedStartOnboarding(unittest.TestCase):
         self.assertEqual(Path(goal).read_text(),
                          'deliver the guided setup slice\n')
         self.assertFalse((ws / 'coord' / 'tracking.json').exists())
+        self.assertIn('lead session started', output)
+
+    def test_first_start_tracking_destination_change_refused(self):
+        # A known configured active different destination with a
+        # requested non-off change is refused honestly before any
+        # executable track setter is offered: the preview explains the
+        # explicit `unio track mode off` then new repository path, no
+        # track command is proposed or run, and the existing tracking
+        # state stays untouched while the compatible policy setters
+        # still apply after confirmation.
+        ws = self.workspace()
+        (ws / 'coord' / 'tracking.json').write_text(
+            json.dumps({'schema_version': 1, 'mode': 'lightweight',
+                       'repo': 'octo/app'}) + '\n', encoding='utf-8')
+        goal = self.goal_file(ws)
+        feed = ['\n', 'codex\n', 'codex\n', '\n', '2\n',
+                'tracking\n', 'standard\n', 'octo/app2\n', 'y\n']
+        output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('tracking : current mode lightweight, repo octo/app',
+                      output)
+        self.assertIn('proposed standard — destination octo/app2', output)
+        self.assertIn('destination change refused', output)
+        self.assertIn('already configured as octo/app', output)
+        self.assertIn('unio track mode off', output)
+        self.assertNotIn('$ unio track', output)
+        self.assertIn('applied: unio mode balanced', output)
+        self.assertIn('applied: unio tier low', output)
+        self.assertIn('applied: unio lead codex', output)
+        self.assertIn('guided setup applied 3 of 3 proposed setting(s)',
+                      output)
+        self.assertEqual(
+            json.loads((ws / 'coord' / 'tracking.json').read_text()),
+            {'schema_version': 1, 'mode': 'lightweight', 'repo': 'octo/app'})
         self.assertIn('lead session started', output)
 
     def test_first_start_tracking_declined_preserves_everything(self):
