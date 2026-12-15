@@ -1,10 +1,13 @@
-# Tracking preview (issue #30, first slice)
+# Unio tracking preview
 
-`unio track preview` is the first useful, read-only slice of issue #30: one
-command shows what a lightweight Unio status update for an existing GitHub
-issue would say. It observes; it never acts. This is not a full delivery of
-issue #30 — applying updates, gate integration and automation are out of
-scope for this slice.
+`unio track preview` shows what a lightweight Unio status update for an
+existing GitHub issue would say. There are two options. The default preview
+is read-only and prints a suggested issue-body edit that you apply by hand.
+The optional `--comment` flow is opt-in and manages one generated status
+comment on the issue instead. The sections below describe the default manual
+preview first and the `--comment` flow last. Neither option ever edits the
+issue description automatically. This is the first slice of issue #30, so
+gate integration and automation remain out of scope.
 
 ## Command
 
@@ -89,10 +92,13 @@ validated inputs), the checked facts, and what stays pending. Stable JSON
 an additive `marker.destination` field naming the issue description as the
 edit destination; no remote body text is output. Raw remote bodies,
 account ids, paths, URLs, authentication data and gh error output are never
-printed. Applying any suggested edit or comment is always a human action;
-the preview never prompts and never posts.
+printed. Applying any suggested edit or comment is a human action in the
+default preview. The preview never prompts and never posts.
 
 ## Limits
+
+These limits apply to the default manual preview only. The opt-in
+`--comment` flow has separate rules in its own section.
 
 - read-only observation only: no update is ever applied by the command;
 - one release tag and one issue per preview; no batch mode;
@@ -100,3 +106,57 @@ the preview never prompts and never posts.
 - freshness of the release, commit and issue is not re-verified beyond the
   single read-only pass;
 - issue #30 is not fully delivered by this slice.
+
+## Opt-in comment mode (candidate)
+
+The candidate adds an optional `--comment` flag. The flag is opt-in and is
+off by default. It manages one status comment on the issue itself. It stays
+separate from the manual issue-body marker above and never edits the issue
+description. It uses the signed-in GitHub CLI user as its identity.
+
+Start with a preview. It reads the same release, tag and issue facts plus
+your GitHub identity and the existing comments, then prints the destination,
+the action, the exact generated comment and the confirmation digest
+`plan_sha256`, 64 lowercase hex characters. One page of fewer than 100
+comments is supported. A preview makes no remote write.
+
+```text
+unio track preview --comment --repo OWNER/REPO --release v1.2.0 --issue 42 \
+  --gate-revision FULL_SHA --passed 7 --total 7 --json
+```
+
+Omit all three gate flags if the counts are unknown.
+
+To apply, repeat the same options and add `--confirm` with the full 64
+lowercase hex digest the preview printed plus `--receipt` naming a new
+private local JSONL file outside the repository, for example
+"$HOME/unio-comment-42-receipt.jsonl".
+
+```text
+unio track apply --comment --repo OWNER/REPO --release v1.2.0 --issue 42 \
+  --gate-revision FULL_SHA --passed 7 --total 7 \
+  --confirm PLAN_SHA256_FROM_PREVIEW_64_LOWERCASE_HEX \
+  --receipt "$HOME/unio-comment-42-receipt.jsonl"
+```
+
+Apply re-fetches only the exact facts the plan used and refuses if any of
+them changed since the preview. Preview again after such a refusal. The
+inputs changed, so the old digest no longer applies.
+
+With a matching digest, fresh facts and a new receipt file, apply can add
+one comment, replace an older generated status comment the same signed-in
+user left on the same issue, or leave the remote unchanged when the comment
+is already current. It never edits the issue description and never touches
+unrelated comments. Apply refuses ambiguous or noncanonical marked text, a
+marked comment written by a different user, more than one marked comment at
+once and an incomplete first page of comments.
+
+When the comment is already current no remote write is needed. An explicit
+apply still writes the new private receipt.
+
+The receipt records what actually happened. A pending line is written before
+the remote attempt. If recording succeeds, apply adds a terminal line
+reporting applied, unchanged or unknown. A lone pending line or an unknown
+result means the remote outcome is not known. Check the issue on GitHub by
+hand before deciding what to do next. A write is never replayed
+automatically. There is no atomic write guarantee across machines.
