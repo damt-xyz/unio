@@ -1677,6 +1677,96 @@
       "lanes": [
         "static"
       ]
+    },
+    {
+      "id": "embed-upgrade-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-upgrade.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "embed-track-work-check",
+      "argv": [
+        "python3",
+        "-B",
+        "tools/embed-track-work.py",
+        "--check"
+      ],
+      "lanes": [
+        "static"
+      ]
+    },
+    {
+      "id": "test-unio-upgrade-fetch",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-upgrade-fetch.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
+      "id": "test-unio-upgrade-files",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-upgrade-files.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
+      "id": "test-unio-upgrade-wiring",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-upgrade-wiring.py"
+      ],
+      "lanes": [
+        "install-smoke"
+      ]
+    },
+    {
+      "id": "test-unio-track-mode",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-track-mode.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
+      "id": "test-unio-track-work",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-track-work.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
+    },
+    {
+      "id": "test-unio-track-board",
+      "argv": [
+        "python3",
+        "-B",
+        "tests/unio-track-board.py"
+      ],
+      "lanes": [
+        "safety-core"
+      ]
     }
   ]
 }
