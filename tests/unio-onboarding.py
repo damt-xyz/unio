@@ -27,6 +27,25 @@ plan/task add one short unverified request to the starter prompt
 such as systematic-debugging for the single task) without touching
 the goal, commands or any other field, adding no pause and asking
 for no reapproval, with strict argument errors and Bash completion.
+The optional tracking preference (issue #30 plan integration) is
+proven too: strict tracking/tracking_repo answers (both required for
+a non-off level, no repo for off, strict OWNER/REPO whitelist matching
+the native `unio track mode` setter exactly — 1-99 characters per
+part, leading letter or digit, never ending in '.' or '.git', still
+rejecting injection, options, control characters, double dots, empty
+and dot names), an honest read-only coord/tracking.json read (missing
+means the unconfigured local default off; malformed proposes no track
+command), one plan-only `unio track mode` proposal with a clear
+destination, a known configured active different destination with a
+requested non-off change refused honestly before any executable
+setter is offered (explicit `unio track mode off` then the new
+repository, neither run) while same-repo level changes and explicit
+off still propose their one command, an unselected tracking leaving
+the default output unchanged, pace names accepted case-insensitively
+beside the menu numbers, and tracking chosen interactively only by
+typing 'tracking' at the existing advanced prompt (Enter/y/n paths
+unchanged, skip is the default, Fast only suggests Lightweight in
+text).
 """
 import json
 import os
@@ -1059,6 +1078,115 @@ class Onboarding(unittest.TestCase):
         self.assertEqual(os.waitstatus_to_exitcode(status), 2)
         self.assertIn('input ended; no plan was produced', output)
 
+    # --------------------------------------------------- tracking (pty)
+
+    def test_interactive_tracking_selected_via_advanced_prompt(self):
+        feed = ['codex claude\n', 'recommend\n', 'build a demo\n',
+                '2\n', 'unknown\n', 'tracking\n', 'lightweight\n',
+                'octo/app\n']
+        output, status = self.run_pty(['onboard'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        # The advanced prompt still accepts Enter/y/n and now tracking.
+        self.assertIn('type tracking to pick a tracking mode', output)
+        self.assertIn('tracking mode [off/lightweight/standard/full]', output)
+        for needle in ('Off: no automatic tracking',
+                       'Lightweight: link an existing issue',
+                       'Standard: adds planning issues',
+                       'Full: adds project board',
+                       'no level writes automatically',
+                       'current: unconfigured (local default off, no '
+                       'automatic tracking)'):
+            self.assertIn(needle, output)
+        self.assertIn('tracking repo OWNER/REPO', output)
+        self.assertIn('$ unio track mode lightweight --repo octo/app',
+                      output)
+        self.assertIn('tracking : current unconfigured', output)
+        # A balanced pace never suggests Lightweight.
+        self.assertNotIn('usually enough', output)
+
+    def test_interactive_tracking_skip_keeps_plan_unchanged(self):
+        # Enter at the tracking question keeps the current state: the
+        # plan stays exactly the unselected baseline with no tracking
+        # key, no track command and no tracking text.
+        feed = ['codex claude\n', 'recommend\n', 'build a demo\n',
+                '2\n', 'unknown\n', 'tracking\n', '\n']
+        output, status = self.run_pty(['onboard', '--json'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        plan = json.loads(output[output.index('{\n'):])
+        self.assertNotIn('tracking', plan)
+        self.assertNotIn('unio track', output)
+        self.assertNotIn('tracking', plan['answers'])
+
+    def test_interactive_tracking_off_and_reasks(self):
+        # Invalid answers are reasked; explicit off proposes the clear
+        # command without any destination.
+        feed = ['codex\n', 'codex\n', 'a goal\n', '1\n', 'tracking\n',
+                'bogus\n', 'off\n', 'repo-anyway/x\n']
+        output, status = self.run_pty(['onboard'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('choose off, lightweight, standard or full', output)
+        self.assertIn('$ unio track mode off', output)
+        self.assertNotIn('--repo', output)
+
+    def test_interactive_tracking_reasks_invalid_repo(self):
+        feed = ['codex\n', 'codex\n', 'a goal\n', '1\n', 'tracking\n',
+                'standard\n', 'bad repo\n', 'owner/app;rm\n',
+                'owner/app\n']
+        output, status = self.run_pty(['onboard'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('strict OWNER/REPO destination', output)
+        self.assertIn('$ unio track mode standard --repo owner/app',
+                      output)
+
+    def test_interactive_tracking_fast_suggests_lightweight_text_only(self):
+        # Fast may suggest Lightweight in text only; the owner can still
+        # choose another level and nothing is activated or changed.
+        feed = ['codex\n', 'codex\n', 'a goal\n', 'fast\n', 'tracking\n',
+                'standard\n', 'octo/app\n']
+        output, status = self.run_pty(['onboard'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('Fast pace: Lightweight is usually enough', output)
+        self.assertIn('suggestion only', output)
+        self.assertIn('$ unio track mode standard --repo octo/app',
+                      output)
+
+    def test_interactive_pace_names_alongside_menu_numbers(self):
+        # The public pace names are accepted case-insensitively next to
+        # the menu numbers, and the numeric path still works.
+        for name, pace in (('fast', 'Fast'), ('BALANCED', 'Balanced'),
+                           ('Thorough', 'Thorough'), ('2', 'Balanced')):
+            feed = ['codex\n', 'codex\n', 'a goal\n', name + '\n', 'n\n']
+            output, status = self.run_pty(['onboard'], feed, self.case)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+            self.assertIn('proposed : pace ' + pace, output)
+
+    def test_interactive_advanced_yes_path_is_unchanged(self):
+        # Answering y to the advanced prompt asks exactly the existing
+        # tier and lead+worker questions; no tracking question appears
+        # and no mandatory extra question was added.
+        feed = ['codex\n', 'codex\n', 'a goal\n', '2\n', 'y\n',
+                'medium\n', 'n\n']
+        output, status = self.run_pty(['onboard'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('tier [low/medium/high]', output)
+        self.assertIn('lead plus one shared-budget worker', output)
+        self.assertNotIn('tracking mode [off', output)
+        self.assertNotIn('unio track', output)
+
+    def test_interactive_tracking_same_builder_as_answers(self):
+        feed = ['codex claude\n', 'recommend\n', 'build a demo site\n',
+                '2\n', 'unknown\n', 'tracking\n', 'lightweight\n',
+                'octo/app\n']
+        output, status = self.run_pty(['onboard', '--json'], feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        interactive = json.loads(output[output.index('{\n'):])
+        filed = self.plan(self.basic(tracking='lightweight',
+                                     tracking_repo='octo/app'))
+        self.assertEqual(interactive['tracking'], filed['tracking'])
+        self.assertEqual(interactive['commands'], filed['commands'])
+        self.assertEqual(interactive['unknowns'], filed['unknowns'])
+        self.assertEqual(interactive['notes'], filed['notes'])
+
     # --------------------------------------------------- embedding parity
 
     def test_embedding_parity(self):
@@ -1113,6 +1241,253 @@ class Onboarding(unittest.TestCase):
                     self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual((root / 'unio-install.sh').read_text(
                     encoding='utf-8'), clean)
+
+    # --------------------------------------------------- tracking plan
+
+    def test_tracking_answers_plan_and_command(self):
+        for level, repo in (('lightweight', 'octo/app'),
+                            ('standard', 'o-rg_/re-po.1'),
+                            ('full', 'A/B')):
+            plan = self.plan(self.basic(tracking=level, tracking_repo=repo))
+            tracking = plan['tracking']
+            self.assertEqual(tracking['proposed'],
+                             {'mode': level, 'repo': repo})
+            self.assertEqual(tracking['current'],
+                             {'configured': False, 'mode': 'off',
+                              'repo': None, 'error': None})
+            self.assertEqual(tracking['command'],
+                             {'argv': ['unio', 'track', 'mode', level,
+                                       '--repo', repo],
+                              'shell': 'unio track mode %s --repo %s'
+                                       % (level, repo)})
+            self.assertIn(tracking['command']['argv'],
+                          [c['argv'] for c in plan['commands']])
+        # The 99-characters-per-part bound matches the native setter
+        # exactly: 99 passes on both parts, 100 is refused.
+        repo99 = 'a' * 99 + '/' + 'b' * 99
+        plan = self.plan(self.basic(tracking='lightweight',
+                                    tracking_repo=repo99))
+        self.assertEqual(plan['tracking']['command'],
+                         {'argv': ['unio', 'track', 'mode', 'lightweight',
+                                   '--repo', repo99],
+                          'shell': 'unio track mode lightweight --repo '
+                                   + repo99})
+        self.assertEqual(plan['tracking']['conflict'], None)
+        p = self.unio('onboard', '--answers',
+                      self.answers(self.basic(
+                          tracking='lightweight',
+                          tracking_repo='a' * 100 + '/b')),
+                      '--json', code=2)
+        self.assertIn('unio onboard:', p.stderr)
+        self.assertEqual(p.stdout, '')
+        off = self.plan(self.basic(tracking='off'))
+        tracking = off['tracking']
+        self.assertEqual(tracking['proposed'], {'mode': 'off', 'repo': None})
+        self.assertEqual(tracking['command'],
+                         {'argv': ['unio', 'track', 'mode', 'off'],
+                          'shell': 'unio track mode off'})
+        # Honest plan-only framing: no automatic writes, no grant, and
+        # the native setter decides.
+        joined = ' '.join(off['notes'])
+        self.assertIn('plan-only proposal of one native', joined)
+        self.assertIn('no level writes automatically', joined)
+        self.assertIn('never activates anything', joined)
+        self.assertIn('changes the pace or tier', joined)
+        self.assertTrue(any('no remote call' in u for u in off['unknowns']))
+        text = self.unio('onboard', '--answers',
+                        self.answers(self.basic(tracking='off'))).stdout
+        self.assertIn('tracking : current unconfigured', text)
+        self.assertIn('destination cleared on explicit off', text)
+
+    def test_tracking_unselected_output_unchanged(self):
+        # An unselected tracking adds no plan key, no command and no
+        # tracking text: the default output stays the baseline shape,
+        # byte-identical for JSON and text views.
+        doc = self.basic()
+        p = self.unio('onboard', '--answers', self.answers(doc), '--json')
+        plan = json.loads(p.stdout)
+        self.assertNotIn('tracking', plan)
+        self.assertNotIn('tracking', plan['answers'])
+        self.assertNotIn('track', p.stdout)
+        self.assertFalse(any(c['argv'][1] == 'track'
+                             for c in plan['commands']))
+        text = self.unio('onboard', '--answers', self.answers(doc)).stdout
+        self.assertNotIn('track', text)
+
+    def test_tracking_answers_validation(self):
+        # Both fields are required together for a non-off level; off
+        # takes no repo; the repo string is never trusted.
+        cases = [
+            {'tracking': 'bogus'},
+            {'tracking': 'LIGHTWEIGHT'},
+            {'tracking': ['off']},
+            {'tracking': 'lightweight'},
+            {'tracking': 'lightweight', 'tracking_repo': None},
+            {'tracking': 'off', 'tracking_repo': 'o/r'},
+            {'tracking_repo': 'o/r'},
+            {'tracking': 'lightweight', 'tracking_repo': 'owner'},
+            {'tracking': 'lightweight', 'tracking_repo': '/repo'},
+            {'tracking': 'lightweight', 'tracking_repo': 'owner/'},
+            {'tracking': 'lightweight', 'tracking_repo': 'a/b/c'},
+            {'tracking': 'lightweight', 'tracking_repo': './app'},
+            {'tracking': 'lightweight', 'tracking_repo': '.'},
+            {'tracking': 'lightweight', 'tracking_repo': '..'},
+            {'tracking': 'lightweight', 'tracking_repo': 'ow..ner/app'},
+            {'tracking': 'lightweight', 'tracking_repo': '-o/app'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/-app'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/app;rm -rf /'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/app $(id)'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/app`id`'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/app|cat'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o app/x'},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/app\t'},
+            {'tracking': 'lightweight', 'tracking_repo': 'ó/app'},
+            {'tracking': 'lightweight', 'tracking_repo': ''},
+            {'tracking': 'lightweight', 'tracking_repo': 'o/'
+             + 'r' * 200},
+            {'tracking': 'lightweight', 'tracking_repo': 7},
+            # The real setter refuses these shapes, so the planner must
+            # refuse them too instead of proposing impossible commands.
+            {'tracking': 'lightweight', 'tracking_repo': 'team/name.git'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/build.'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/.foo'},
+            {'tracking': 'lightweight', 'tracking_repo': '.team/foo'},
+            {'tracking': 'lightweight', 'tracking_repo': '-team/foo'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/-foo'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team/foo..bar'},
+            {'tracking': 'lightweight', 'tracking_repo': 'team.name.git/x'},
+            {'tracking': 'lightweight', 'tracking_repo': 'a' * 100 + '/b'},
+            {'tracking': 'lightweight', 'tracking_repo': 'a/'
+             + 'b' * 100},
+        ]
+        for extra in cases:
+            p = self.unio('onboard', '--answers',
+                          self.answers(self.basic(**extra)), '--json',
+                          code=2)
+            self.assertIn('unio onboard:', p.stderr)
+            self.assertEqual(p.stdout, '')
+
+    def test_tracking_reads_existing_state_and_malformed_honestly(self):
+        self.init_project()
+        tracking_path = self.coord / 'tracking.json'
+        tracking_path.write_text(json.dumps({
+            'schema_version': 1, 'mode': 'lightweight',
+            'repo': 'octo/app'}), encoding='utf-8')
+        # The real conflict: a known configured active different
+        # destination with a requested non-off change is refused
+        # honestly before any executable setter is offered — the plan
+        # proposes no track command, explains the explicit two-step
+        # path (`unio track mode off`, then the new repository) and
+        # runs neither.
+        doc = self.basic(tracking='standard', tracking_repo='octo/app2')
+        plan = self.plan(doc, cwd=self.repo)
+        self.assertEqual(plan['tracking']['current'],
+                         {'configured': True, 'mode': 'lightweight',
+                          'repo': 'octo/app', 'error': None})
+        self.assertIsNone(plan['tracking']['command'])
+        self.assertIn('already configured as octo/app',
+                      plan['tracking']['conflict'])
+        self.assertFalse(any(c['argv'][1] == 'track'
+                             for c in plan['commands']))
+        self.assertTrue(any('tracking destination change refused' in u
+                            for u in plan['unknowns']))
+        self.assertTrue(any('`unio track mode off`' in u
+                            for u in plan['unknowns']))
+        self.assertEqual(tracking_path.read_text(encoding='utf-8'),
+                         json.dumps({'schema_version': 1,
+                                     'mode': 'lightweight',
+                                     'repo': 'octo/app'}))
+        text = self.unio('onboard', '--answers', self.answers(doc),
+                         cwd=self.repo).stdout
+        self.assertNotIn('$ unio track', text)
+        self.assertIn('destination change refused', text)
+        self.assertIn('already configured as octo/app', text)
+        self.assertIn('unio track mode off', text)
+        # A valid same-repo level change is still proposed: the same
+        # destination with a different level is a real setter command.
+        same = self.basic(tracking='standard', tracking_repo='octo/app')
+        plan = self.plan(same, cwd=self.repo)
+        self.assertEqual(plan['tracking']['conflict'], None)
+        self.assertEqual(plan['tracking']['command']['argv'],
+                         ['unio', 'track', 'mode', 'standard',
+                          '--repo', 'octo/app'])
+        self.assertIn(plan['tracking']['command']['argv'],
+                      [c['argv'] for c in plan['commands']])
+        # Explicit off still proposes the one clear command.
+        plan = self.plan(self.basic(tracking='off'), cwd=self.repo)
+        self.assertEqual(plan['tracking']['command']['argv'],
+                         ['unio', 'track', 'mode', 'off'])
+        text = self.unio('onboard', '--answers',
+                         self.answers(self.basic(tracking='off')),
+                         cwd=self.repo).stdout
+        self.assertIn('tracking : current mode lightweight, repo octo/app',
+                      text)
+        # Malformed existing state is caught honestly: the error is
+        # reported and no track command is proposed until it is
+        # reconciled (the native setter still decides on apply).
+        malformed = [
+            '{not json',
+            '{"schema_version": 1, "mode": "off", "mode": "off"}',
+            json.dumps({'schema_version': 2, 'mode': 'off', 'repo': None}),
+            json.dumps({'schema_version': 1, 'mode': 'bogus', 'repo': None}),
+            json.dumps({'schema_version': 1, 'mode': 'off', 'repo': 'o/r'}),
+            json.dumps({'schema_version': 1, 'mode': 'lightweight',
+                        'repo': 'bad repo'}),
+            json.dumps({'schema_version': 1, 'mode': 'lightweight'}),
+            json.dumps({'schema_version': 1, 'mode': 'off', 'repo': None,
+                        'extra': 1}),
+            json.dumps([1, 2]),
+        ]
+        for text_case in malformed:
+            (self.coord / 'tracking.json').write_text(text_case,
+                                                       encoding='utf-8')
+            plan = self.plan(self.basic(tracking='off'), cwd=self.repo)
+            tracking = plan['tracking']
+            self.assertIsNotNone(tracking['current']['error'], text_case)
+            self.assertIsNone(tracking['command'], text_case)
+            self.assertFalse(any(c['argv'][1] == 'track'
+                                 for c in plan['commands']), text_case)
+            self.assertTrue(any('no track command is proposed' in u
+                                for u in plan['unknowns']), text_case)
+        # A symlinked tracking state is refused like the policy state.
+        (self.coord / 'tracking.json').unlink()
+        (self.coord / 'tracking.json').symlink_to(self.case / 'no.json')
+        plan = self.plan(self.basic(tracking='off'), cwd=self.repo)
+        self.assertIsNone(plan['tracking']['command'])
+        self.assertIn('unsafe tracking.json',
+                      plan['tracking']['current']['error'])
+
+    def test_tracking_plan_is_read_only_and_offline(self):
+        self.init_project()
+        before = tree_digest(self.project)
+        plan = self.plan(self.basic(tracking='full', tracking_repo='o/r'),
+                         cwd=self.repo)
+        self.assertTrue(plan['plan_only'])
+        self.assertEqual(plan['writes'], 0)
+        self.assertEqual(plan['provider_calls'], 0)
+        # No coord/tracking.json is ever created or read-then-written by
+        # this plan, and the tree is byte-identical.
+        self.assertFalse((self.coord / 'tracking.json').exists())
+        self.assertEqual(tree_digest(self.project), before)
+        self.assertTrue(any('no remote call' in u for u in plan['unknowns']))
+        self.assertTrue(any('existence, access and permissions Unknown'
+                            in u for u in plan['unknowns']))
+
+    def test_tracking_diagnostic_plan_blocks_track_command(self):
+        # An unreadable work-policy keeps proposing no setting-changing
+        # command at all, including the tracking setter.
+        self.init_project()
+        (self.coord / 'work-policy.json').write_text('{not json',
+                                                     encoding='utf-8')
+        doc = self.basic(tracking='lightweight', tracking_repo='o/r')
+        plan = self.plan(doc, cwd=self.repo)
+        self.assertTrue(plan['diagnostic'])
+        self.assertIsNone(plan['tracking']['command'])
+        self.assertEqual(plan['commands'], [])
+        text = self.unio('onboard', '--answers', self.answers(doc),
+                         cwd=self.repo).stdout
+        self.assertNotIn('$ unio track', text)
+        self.assertIn('no track command proposed', text)
 
     # --------------------------------------------------- post-0.5.34 fixes
 

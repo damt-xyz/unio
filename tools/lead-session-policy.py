@@ -477,18 +477,53 @@ def lead_session_guard(root):
 
 
 # Guided setup (issue #31): the only supported settings are the exact native
-# policy setter commands the read-only onboarding planner proposes. Anything
+# policy setter commands the read-only onboarding planner proposes, plus the
+# exact native tracking mode setter (issue #30 plan integration). Anything
 # else — init, grants, auth, provider configuration — is refused here.
 GUIDED_PACES = ('fast', 'balanced', 'thorough')
+GUIDED_TRACKING_LEVELS = ('lightweight', 'standard', 'full')
 GUIDED_SETTER_TIMEOUT = 60
 GUIDED_MESSAGE_BOUND = 512
+# Each OWNER/REPO part bound of the native `unio track mode` setter
+# (1-99 characters, first one alphanumeric), independent of any label
+# bound so the gate never accepts what the setter refuses.
+TRACKING_PART_MAX = 99
+
+
+def check_tracking_repo_spec(value):
+    """Validate one strict OWNER/REPO tracking destination.
+
+    Matches the native `unio track mode` setter exactly: two nonempty
+    ASCII parts of 1-99 characters, each starting with a letter or
+    digit, then letters, digits, hyphen, underscore and dot, never
+    ending in '.' or '.git'. The previously strict double-dot and
+    option-like (leading dash) rejections are preserved, so injection,
+    shell options, traversal-like names, control characters and
+    whitespace are rejected by construction.
+    """
+    if (type(value) is not str or not value
+            or len(value) > TRACKING_PART_MAX * 2 + 1
+            or any(ord(c) < 32 or c == 127 or c.isspace() for c in value)):
+        raise Refusal('invalid tracking repo destination: %r' % (value,))
+    parts = value.split('/')
+    if len(parts) != 2:
+        raise Refusal('invalid tracking repo destination: %r' % (value,))
+    for part in parts:
+        if (not part or len(part) > TRACKING_PART_MAX
+                or part in ('.', '..') or '..' in part
+                or part.endswith('.') or part.endswith('.git')
+                or not part[0].isascii() or not part[0].isalnum()
+                or not all(c.isascii() and (c.isalnum() or c in '-_.')
+                           for c in part)):
+            raise Refusal('invalid tracking repo destination: %r' % (value,))
 
 
 def check_guided_setter_argv(argv):
     """Validate one proposed plan command as a supported native setter.
 
     Accepts exactly the bounded argv shapes `unio mode`, `unio tier`,
-    `unio account` and `unio lead` emit; every other command refuses.
+    `unio account`, `unio lead` and the tracking mode setter
+    `unio track mode` emit; every other command refuses.
     """
     if (not isinstance(argv, (list, tuple)) or len(argv) < 2
             or any(not isinstance(item, str) or not item for item in argv)):
@@ -517,6 +552,22 @@ def check_guided_setter_argv(argv):
                           % (list(argv[1:]),))
         if argv[2] != 'none':
             check_label(argv[2], 'lead agent')
+    elif name == 'track':
+        # Exactly two shapes: clearing/holding off without a destination,
+        # or one non-off level with its explicit OWNER/REPO destination
+        # (a first non-off set always requires the repo). No other track
+        # subcommand is a settings setter and none is accepted here.
+        if (len(argv) == 4 and argv[2] == 'mode' and argv[3] == 'off'):
+            return
+        if (len(argv) == 6 and argv[2] == 'mode'
+                and argv[3] in GUIDED_TRACKING_LEVELS
+                and argv[4] == '--repo'):
+            check_tracking_repo_spec(argv[5])
+            return
+        raise Refusal('unsupported guided track command (only '
+                      "'unio track mode off' or 'unio track mode "
+                      "LEVEL --repo OWNER/REPO' apply here): %r"
+                      % (list(argv[1:]),))
     else:
         raise Refusal('unsupported guided-setup command: %r'
                       % (list(argv[1:]),))
@@ -525,7 +576,8 @@ def check_guided_setter_argv(argv):
 def run_guided_setter(root, runner, argv, timeout=GUIDED_SETTER_TIMEOUT):
     """Apply one confirmed proposal through the real native policy CLI.
 
-    The native `unio mode/tier/account/lead` setters are the policy API:
+    The native `unio mode/tier/account/lead` setters and the native
+    `unio track mode` tracking setter are the policy API:
     they enforce the project transaction lock, busy-state guards, real
     account mappings, holds and capacity limits themselves, so a refusal
     here is the engine's own honest verdict. Returns (applied, bounded

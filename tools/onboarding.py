@@ -33,6 +33,14 @@ This helper is strictly read-only and observational:
   stay Unknown; no model, allowance or lab is invented;
 - goal text is opaque data: it is never interpolated into, evaluated as
   or appended to a shell command;
+- an optional tracking preference (the strict answers `tracking` and
+  `tracking_repo`, or typing `tracking` at the interactive advanced
+  prompt) only adds one `unio track mode` proposal with a strictly
+  validated OWNER/REPO destination to the plan: nothing is written,
+  activated, granted or remotely checked, no remote call is ever made,
+  the existing coord/tracking.json is read honestly (missing means the
+  unconfigured local default off with no automatic tracking) and a
+  malformed state proposes no track command until it is reconciled;
 - the plan does not claim authorization, readiness or acceptance, and
   applying it is a future explicit feature.
 
@@ -101,8 +109,36 @@ WORKER_ONLY_ROUTES = ('copilot', 'perplexity', 'pplx')
 AUTO_BACKEND_LEAD = 'codex'
 LEAD_PREFERENCE = ('codex', 'claude', 'antigravity', 'grok', 'opencode', 'vibe')
 
+# Optional tracking preference (issue #30 plan integration): a chosen
+# level only adds one `unio track mode` proposal to this read-only plan.
+# Nothing is written, activated or granted here, no remote call is ever
+# made, and the native track setter (a separate slice) decides. Missing
+# coord/tracking.json means the unconfigured local default off with no
+# automatic tracking.
+TRACKING_LEVELS = ('off', 'lightweight', 'standard', 'full')
+TRACKING_KEYS = frozenset(('schema_version', 'mode', 'repo'))
+# Each OWNER/REPO part bound of the native `unio track mode` setter:
+# 1-99 characters, first one alphanumeric. This is the setter's own
+# limit and stays independent of MAX_NAME so a proposed command can
+# never be impossible for the setter to apply.
+MAX_TRACKING_PART = 99
+TRACKING_DESCRIPTIONS = {
+    'off': ('Off: no automatic tracking; once explicitly configured, off '
+            'blocks all remote track operations.'),
+    'lightweight': ('Lightweight: link an existing issue; preview and '
+                    'confirm a single maintained summary.'),
+    'standard': ('Standard: adds planning issues, draft PRs, labels and '
+                 'milestones.'),
+    'full': ('Full: adds project board, blockers, review outcomes, '
+             'handoffs and decision summaries.'),
+}
+TRACKING_NOTE = ('no level writes automatically, no level closes an issue '
+                 'or grants permission, and higher operations not '
+                 'implemented yet stay manual')
+
 ANSWER_KEYS = ('schema_version', 'tools', 'lead', 'goal', 'pace',
-               'shared_groups', 'tier', 'lead_plus_worker')
+               'shared_groups', 'tier', 'lead_plus_worker', 'tracking',
+               'tracking_repo')
 
 
 def fail(message):
@@ -128,6 +164,38 @@ def is_plain_text(value):
     """True for bounded printable text (no control characters)."""
     return (isinstance(value, str) and value
             and not any(ord(c) < 32 or ord(c) == 127 for c in value))
+
+
+def is_repo_part(value):
+    """True for one strict owner or repository part of a destination.
+
+    Matches the native `unio track mode` setter exactly: 1-99 ASCII
+    characters, the first one a letter or digit, then letters, digits,
+    hyphen, underscore and dot, never ending in '.' or '.git'. The
+    setter's own bound is used (independent of MAX_NAME) so a proposed
+    command is never impossible to apply; the previously strict
+    double-dot and option-like (leading dash) rejections are preserved,
+    and injection metacharacters, control characters, whitespace and
+    empty names are rejected by construction.
+    """
+    if (not isinstance(value, str) or not value
+            or len(value) > MAX_TRACKING_PART
+            or value in ('.', '..') or '..' in value
+            or value.endswith('.') or value.endswith('.git')
+            or not value[0].isascii() or not value[0].isalnum()):
+        return False
+    return all(c.isascii() and (c.isalnum() or c in '-_.') for c in value)
+
+
+def is_repo_spec(value):
+    """True for a strict OWNER/REPO tracking destination."""
+    if (not isinstance(value, str)
+            or len(value) > MAX_TRACKING_PART * 2 + 1):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in value):
+        return False
+    parts = value.split('/')
+    return len(parts) == 2 and all(is_repo_part(part) for part in parts)
 
 
 def is_worker_only(name):
@@ -303,6 +371,86 @@ def read_current_policy(root):
             'error': None}
 
 
+def read_tracking_state(root):
+    """Read the existing project tracking state read-only, honestly.
+
+    A missing coord/tracking.json means the unconfigured local default
+    off with no automatic tracking. Unreadable, malformed or unsafe
+    state is reported as an error aligned with the native tracking
+    contract and never guessed, repaired or silently ignored.
+    """
+    if not root:
+        return {'present': False, 'doc': None, 'error': None}
+    coord_dir = os.path.join(root, 'coord')
+    path = os.path.join(coord_dir, 'tracking.json')
+    if os.path.islink(root) or os.path.islink(coord_dir) or \
+            os.path.islink(path):
+        return {'present': True, 'doc': None,
+                'error': 'unsafe tracking.json path (symlink refused)'}
+    if not os.path.lexists(path):
+        return {'present': False, 'doc': None, 'error': None}
+    try:
+        raw = read_bounded(path, MAX_POLICY_BYTES, nofollow=True,
+                           require_single_link=True)
+        doc = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
+                         parse_constant=_reject_constant)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return {'present': True, 'doc': None,
+                'error': 'unreadable tracking.json: %s' % exc}
+    if not isinstance(doc, dict):
+        return {'present': True, 'doc': None,
+                'error': 'tracking.json does not match schema 1'}
+    unknown = set(doc) - TRACKING_KEYS
+    if unknown:
+        return {'present': True, 'doc': None,
+                'error': 'tracking.json has unknown keys: '
+                + ', '.join(sorted(unknown))}
+    if type(doc.get('schema_version')) is not int or \
+            doc.get('schema_version') != SCHEMA_VERSION:
+        return {'present': True, 'doc': None,
+                'error': 'tracking.json does not match schema 1'}
+    for req in ('mode', 'repo'):
+        if req not in doc:
+            return {'present': True, 'doc': None,
+                    'error': 'tracking.json is missing key: ' + req}
+    mode = doc['mode']
+    repo = doc['repo']
+    if type(mode) is not str or mode not in TRACKING_LEVELS:
+        return {'present': True, 'doc': None,
+                'error': 'tracking.json has an invalid mode'}
+    if mode == 'off' and repo is not None:
+        return {'present': True, 'doc': None,
+                'error': 'tracking.json has a repo while mode is off'}
+    if repo is not None and not is_repo_spec(repo):
+        return {'present': True, 'doc': None,
+                'error': 'tracking.json has an invalid repo'}
+    return {'present': True, 'doc': {'mode': mode, 'repo': repo},
+            'error': None}
+
+
+def tracking_current(state):
+    """Normalized honest current-tracking view of a read state."""
+    if state['doc'] is not None:
+        return {'configured': True, 'mode': state['doc']['mode'],
+                'repo': state['doc']['repo'], 'error': None}
+    if state['present']:
+        return {'configured': None, 'mode': None, 'repo': None,
+                'error': state['error']}
+    return {'configured': False, 'mode': 'off', 'repo': None, 'error': None}
+
+
+def tracking_current_text(current):
+    """One short honest text line for the current tracking state."""
+    if current['error']:
+        return 'unreadable — ' + current['error']
+    if current['configured']:
+        return ('mode %s, repo %s' % (current['mode'],
+                                      current['repo'] or 'none'))
+    if current['configured'] is None:
+        return 'unresolved'
+    return 'unconfigured (local default off, no automatic tracking)'
+
+
 def _unique_object(pairs):
     obj = {}
     for key, value in pairs:
@@ -344,7 +492,8 @@ def normalize_answers(doc):
             type(doc.get('schema_version')) is not int:
         fail('answers schema_version must be 1')
     norm = {'tools': None, 'lead': None, 'goal': None, 'pace': None,
-            'shared_groups': None, 'tier': None, 'lead_plus_worker': None}
+            'shared_groups': None, 'tier': None, 'lead_plus_worker': None,
+            'tracking': None, 'tracking_repo': None}
 
     tools = doc.get('tools')
     if tools is not None:
@@ -408,6 +557,29 @@ def normalize_answers(doc):
         if type(preference) is not bool:
             fail('lead_plus_worker must be true or false')
         norm['lead_plus_worker'] = preference
+
+    # Optional tracking preference: both fields are required together
+    # for a non-off level, and off takes no repo (the destination is
+    # cleared on explicit off). A repo string is never trusted: only the
+    # strict OWNER/REPO whitelist shape is accepted.
+    tracking = doc.get('tracking')
+    repo = doc.get('tracking_repo')
+    if tracking is not None:
+        if not isinstance(tracking, str) or tracking not in TRACKING_LEVELS:
+            fail('tracking must be one of off/lightweight/standard/full')
+        if tracking == 'off':
+            if repo is not None:
+                fail('tracking_repo must not be set when tracking is off')
+        elif not is_repo_spec(repo):
+            fail('tracking %s requires tracking_repo as a strict '
+                 'OWNER/REPO destination (each part 1-99 characters, '
+                 'starting with a letter or digit, then letters, digits, '
+                 'hyphen, underscore or dot, not ending in . or .git; no '
+                 'options, spaces or control characters)' % tracking)
+        norm['tracking'] = tracking
+        norm['tracking_repo'] = None if tracking == 'off' else repo
+    elif repo is not None:
+        fail('tracking_repo requires a tracking level')
     return norm
 
 
@@ -581,6 +753,56 @@ def build_plan(answers, context, superpowers='off'):
                      'lead — distinct from unverified Codex capability; '
                      'effective effort stays fixed/Unknown')
 
+    # Optional tracking preference: only an explicitly chosen level
+    # adds anything (an unselected tracking leaves the plan output
+    # byte-identical to the baseline). The proposal is one `unio track
+    # mode` command with a strictly validated destination; the existing
+    # tracking state is read honestly and a malformed state proposes no
+    # track command until it is reconciled. No remote call is ever made.
+    tracking_section = None
+    track_command = None
+    track_conflict = None
+    if answers['tracking'] is not None:
+        state = read_tracking_state(context['root'])
+        tracking_now = tracking_current(state)
+        # The native setter refuses changing directly from one non-off
+        # destination to a different one, and only an explicit off
+        # clears the destination. The planner refuses the same conflict
+        # honestly before offering any executable setter: no track
+        # command is proposed, nothing is written, and the owner is told
+        # the explicit two-step path (run `unio track mode off`, then
+        # choose the new repository) without either being run.
+        if (tracking_now['configured'] and not tracking_now['error']
+                and tracking_now['mode'] != 'off'
+                and tracking_now['repo'] is not None
+                and answers['tracking'] != 'off'
+                and answers['tracking_repo'] != tracking_now['repo']):
+            track_conflict = (
+                'the tracking destination is already configured as '
+                + tracking_now['repo'] + '; changing it directly to '
+                + answers['tracking_repo'] + ' is refused by the native '
+                'setter, so no track command is proposed here — '
+                'explicitly run `unio track mode off` first, then choose '
+                'the new repository; neither is run by this plan')
+            track_command = None
+        elif tracking_now['error']:
+            track_command = None
+        elif not policy_error:
+            if answers['tracking'] == 'off':
+                track_argv = ['unio', 'track', 'mode', 'off']
+            else:
+                track_argv = ['unio', 'track', 'mode', answers['tracking'],
+                             '--repo', answers['tracking_repo']]
+            track_command = {'argv': track_argv,
+                             'shell': shlex.join(track_argv)}
+        tracking_section = {
+            'current': tracking_now,
+            'proposed': {'mode': answers['tracking'],
+                         'repo': answers['tracking_repo']},
+            'command': track_command,
+            'conflict': track_conflict,
+        }
+
     # Commands use the canonical public paces of this baseline; the
     # stored schema-1 values stay compatibility data, not the proposed
     # command. Account mappings must precede lead registration because
@@ -612,6 +834,8 @@ def build_plan(answers, context, superpowers='off'):
         if lead is not None and (current_doc is None
                                  or current_doc['lead_agent'] != lead):
             commands.append(['unio', 'lead', lead])
+        if track_command is not None:
+            commands.append(track_command['argv'])
 
     unknowns = [
         'capacity/allowance per route: Unknown (no quota probe)',
@@ -654,6 +878,23 @@ def build_plan(answers, context, superpowers='off'):
     if tools_unconfigured:
         unknowns.append('not present in agents metadata (no agents.conf '
                         'line): ' + ', '.join(tools_unconfigured))
+    if tracking_section is not None:
+        if tracking_section['current']['error']:
+            unknowns.insert(
+                0, 'current tracking state: unresolved ('
+                + tracking_section['current']['error']
+                + ') — no track command is proposed until '
+                'coord/tracking.json is reconciled')
+        elif tracking_section['conflict']:
+            unknowns.insert(
+                0, 'tracking destination change refused: '
+                + tracking_section['conflict'])
+        unknowns.append(
+            'tracking destination '
+            + (tracking_section['proposed']['repo']
+               or '(cleared on explicit off)')
+            + ': existence, access and permissions Unknown (no remote '
+            'call, no network)')
 
     notes = [
         'review plan follows the applicable owner/project policy, not the '
@@ -698,6 +939,20 @@ def build_plan(answers, context, superpowers='off'):
             'for a future per-task native one-use 15-minute consent and '
             'narrow temporary tier at dispatch; it is never precreated or '
             'persisted by this plan')
+    if tracking_section is not None:
+        notes.append(
+            'tracking: plan-only proposal of one native `unio track '
+            'mode` command; ' + TRACKING_NOTE + '; the native track '
+            'setter decides and this plan never activates anything, '
+            'grants permission or changes the pace or tier')
+
+    # The plan's answers echo keeps the default output byte-identical
+    # when tracking is unselected: the two optional keys appear only
+    # when a tracking level was actually chosen.
+    answers_view = dict(answers)
+    if answers_view.get('tracking') is None:
+        answers_view.pop('tracking', None)
+        answers_view.pop('tracking_repo', None)
 
     plan = {
         'schema_version': SCHEMA_VERSION,
@@ -722,7 +977,7 @@ def build_plan(answers, context, superpowers='off'):
             'accounts': current_doc['accounts'] if current_doc else None,
             'error': current['error'],
         },
-        'answers': dict(answers),
+        'answers': answers_view,
         'proposed': {
             'pace': pace,
             'pace_source': pace_source,
@@ -764,6 +1019,8 @@ def build_plan(answers, context, superpowers='off'):
         'unknowns': unknowns,
         'notes': notes,
     }
+    if tracking_section is not None:
+        plan['tracking'] = tracking_section
     return plan
 
 
@@ -956,6 +1213,23 @@ def render_text(plan):
                  'lead, per applicable owner/project policy (not '
                  'machine-resolved; stricter may apply)')
     lines.append('auto     : ' + proposed['auto_effort']['note'])
+    if 'tracking' in plan:
+        tracking = plan['tracking']
+        destination = (tracking['proposed']['repo']
+                       if tracking['proposed']['mode'] != 'off'
+                       else 'none (destination cleared on explicit off)')
+        lines.append('tracking : current %s; proposed %s — destination %s'
+                     % (tracking_current_text(tracking['current']),
+                        tracking['proposed']['mode'], destination))
+        if tracking['command'] is None:
+            if tracking['conflict']:
+                lines.append('           destination change refused: '
+                             + tracking['conflict'])
+            else:
+                lines.append('           no track command proposed (the '
+                             'existing tracking state is unreadable or '
+                             'the work-policy is unresolved); reconcile '
+                             'first')
     lines.append('commands : plan only, NOT run:')
     if plan['commands']:
         for item in plan['commands']:
@@ -991,6 +1265,63 @@ def ask_valid(prompt, validate, error):
             return value
         out('unio onboard: ' + error)
     fail('too many invalid answers; no plan was produced')
+
+
+PACE_MENU = {'1': 'fast', '2': 'balanced', '3': 'thorough'}
+
+
+def pace_menu_choice(value):
+    """Menu number or public pace name (case-insensitive) -> pace.
+
+    Preserves the numeric menu path exactly; adds the public pace
+    names accepted case-insensitively alongside the numbers.
+    """
+    v = value.strip().lower()
+    if v in ('', '1', '2', '3'):
+        return PACE_MENU[v or '2']
+    if v in PACE_MENU.values():
+        return v
+    return None
+
+
+def ask_tracking(context, pace):
+    """Optional tracking mode selection; plan-only, never activation.
+
+    Returns (mode, repo), or (None, None) when skipped or kept: Enter
+    keeps the current tracking state and proposes nothing (an
+    unselected tracking leaves the plan output unchanged). A chosen
+    level only adds one `unio track mode` proposal; no remote call is
+    made and nothing is activated, written or granted.
+    """
+    out('Tracking (optional): link Unio status updates to one GitHub '
+        'repository; every level only proposes the native command.')
+    for level in TRACKING_LEVELS:
+        out('   ' + level + ' — ' + TRACKING_DESCRIPTIONS[level])
+    out('   ' + TRACKING_NOTE + '.')
+    current = tracking_current(read_tracking_state(context['root']))
+    out('   current: ' + tracking_current_text(current))
+    if pace == 'fast':
+        out('   Fast pace: Lightweight is usually enough (suggestion '
+            'only; nothing is activated or changed).')
+    raw = ask_valid(
+        '   tracking mode [off/lightweight/standard/full] '
+        '(Enter = keep current/skip): ',
+        lambda v: v == '' or v.lower() in TRACKING_LEVELS,
+        'choose off, lightweight, standard or full (Enter keeps the '
+        'current state)')
+    if not raw:
+        return None, None
+    mode = raw.lower()
+    if mode == 'off':
+        return 'off', None
+    repo = ask_valid(
+        '   tracking repo OWNER/REPO (destination for tracking): ',
+        is_repo_spec,
+        'tracking repo must be a strict OWNER/REPO destination (each '
+        'part 1-99 characters, starting with a letter or digit, then '
+        'letters, digits, hyphen, underscore or dot, not ending in . '
+        'or .git; no options, spaces or control characters)')
+    return mode, repo
 
 
 def interactive_answers(context, banner=None, goal_default=None):
@@ -1074,10 +1405,10 @@ def interactive_answers(context, banner=None, goal_default=None):
     out('   1. ' + PACE_DESCRIPTIONS['fast'])
     out('   2. ' + PACE_DESCRIPTIONS['balanced'])
     out('   3. ' + PACE_DESCRIPTIONS['thorough'])
-    raw = ask_valid('   choice [1-3] (Enter = 2): ',
-                    lambda v: v in ('', '1', '2', '3'),
-                    'choose 1, 2 or 3')
-    pace = {'1': 'fast', '2': 'balanced', '3': 'thorough'}[raw or '2']
+    raw = ask_valid('   choice [1-3 or fast/balanced/thorough] (Enter = 2): ',
+                    lambda v: pace_menu_choice(v) is not None,
+                    'choose 1, 2 or 3, or fast, balanced or thorough')
+    pace = pace_menu_choice(raw)
 
     shared_groups = {}
     if len(tools) > 1:
@@ -1104,10 +1435,14 @@ def interactive_answers(context, banner=None, goal_default=None):
 
     tier = None
     preference = None
+    tracking = None
+    tracking_repo = None
     raw = ask_valid(
-        'Adjust advanced settings now? (tier, lead+worker preference) '
-        '[y/N]: ', lambda v: v in ('', 'y', 'n', 'yes', 'no'),
-        'answer y or n')
+        'Adjust advanced settings now? (tier, lead+worker preference; '
+        'type tracking to pick a tracking mode) [y/N]: ',
+        lambda v: v in ('', 'y', 'n', 'yes', 'no')
+        or v.lower() == 'tracking',
+        'answer y or n, or type tracking')
     if raw in ('y', 'yes'):
         raw = ask_valid('   tier [low/medium/high] (Enter = low): ',
                         lambda v: v in ('', 'low', 'medium', 'high'),
@@ -1118,10 +1453,13 @@ def interactive_answers(context, banner=None, goal_default=None):
                         lambda v: v in ('', 'y', 'n', 'yes', 'no'),
                         'answer y or n')
         preference = raw in ('y', 'yes')
+    elif raw.lower() == 'tracking':
+        tracking, tracking_repo = ask_tracking(context, pace)
 
     return {'tools': tools, 'lead': lead, 'goal': goal, 'pace': pace,
             'shared_groups': shared_groups or None, 'tier': tier,
-            'lead_plus_worker': preference}
+            'lead_plus_worker': preference, 'tracking': tracking,
+            'tracking_repo': tracking_repo}
 
 
 def usage():

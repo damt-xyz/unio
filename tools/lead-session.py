@@ -1636,7 +1636,7 @@ def _guided_current_lines(root, ob):
             'none, accounts {})']
 
 
-def _guided_preview(plan):
+def _guided_preview(plan, ob):
     """Current versus proposed choices, before any confirmation."""
     current = plan['current']
     proposed = plan['proposed']
@@ -1669,6 +1669,28 @@ def _guided_preview(plan):
         '%s=%s' % (name, group or 'Unknown')
         for name, group in sorted(proposed['budget_groups'].items()))
         or 'Unknown'))
+    tracking = plan.get('tracking')
+    if tracking is not None:
+        destination = (tracking['proposed']['repo']
+                       if tracking['proposed']['mode'] != 'off'
+                       else 'none (destination cleared on explicit off)')
+        print('tracking : current %s; proposed %s — destination %s'
+              % (ob.tracking_current_text(tracking['current']),
+                 tracking['proposed']['mode'], destination))
+        if tracking['command'] is None:
+            if tracking.get('conflict'):
+                print('note     : destination change refused — '
+                      + tracking['conflict'])
+            else:
+                print('note     : no track command proposed (the existing '
+                      'tracking state is unreadable or the work-policy is '
+                      'unresolved); reconcile first')
+        else:
+            print('note     : the tracking choice only proposes the '
+                  'native `unio track mode` setter; it never grants '
+                  'permission, changes the pace or tier, or activates '
+                  'anything (no level writes automatically; higher '
+                  'operations not implemented stay manual)')
     print('commands : applied only after explicit confirmation:')
     for item in plan['commands']:
         print('  $ ' + item['shell'])
@@ -1776,7 +1798,7 @@ def _guided_run(ob, root, args, goal_text):
     answers = ob.normalize_answers(
         dict(raw, schema_version=ob.SCHEMA_VERSION))
     plan = ob.build_plan(answers, context)
-    _guided_preview(plan)
+    _guided_preview(plan, ob)
     if plan['diagnostic']:
         print('unio lead-session: the existing work-policy is unreadable '
               'or malformed, so no settings are proposed; reconcile '
