@@ -1522,8 +1522,11 @@ def main():
         check("different counts give a different body and digest",
               "5/5" in body_55 and body_55 != body_35 and plan_55 != plan_35)
         cp = cpreview(*cargs(3, 5))
+        # Leading display indentation is ignored; the proposed lines must
+        # appear exactly, one output line each.
+        out_lines = [line.lstrip() for line in cp.stdout.splitlines()]
         check("human comment preview shows destination, action, comment and digest",
-              all(f"  {line}" in cp.stdout for line in body_35.splitlines())
+              all(line in out_lines for line in body_35.splitlines())
               and plan_35 in cp.stdout
               and TRK_REPO in cp.stdout and "add" in cp.stdout.lower())
         check("human comment preview leaks nothing private",
@@ -1698,11 +1701,28 @@ def main():
         payload = json.loads(writes[0]["stdin"])
         check("the POST payload carries only the generated comment body",
               set(payload) == {"body"} and payload["body"] == body_add)
-        created = next(c for c in read_gh_state()["comments"]
-                      if c["id"] == doc["comment_id"])
+        # The apply output deliberately omits the raw comment id; the synced
+        # private applied receipt is the authoritative place for it.
+        lines, receipt_text = receipt_lines(receipt)
+        applied = [rec for rec in lines if rec.get("state") == "applied"]
+        check("the applied receipt carries the one verified comment id",
+              len(applied) == 1
+              and isinstance(applied[0].get("comment_id"), int)
+              and applied[0]["comment_id"] > 0)
+        verified_id = applied[0]["comment_id"]
+        store = read_gh_state()
+        created = [c for c in store["comments"] if c["id"] == verified_id]
+        check("the receipt id identifies the only comment the POST created",
+              len(created) == 1 and len(store["comments"]) == 1
+              and created[0]["body"] == body_add
+              and created[0]["user"]["id"] == ACTOR_ID)
         check("the stub reply comment carries the canonical repos/ issue url",
-              created["issue_url"]
+              created[0]["issue_url"]
               == f"https://api.github.com/repos/{TRK_REPO}/issues/{TRK_ISSUE}")
+        check("stdout, stderr and the json result omit the comment id",
+              "comment_id" not in doc and "comment_id" not in cp.stdout
+              and "comment_id" not in cp.stderr
+              and str(verified_id) not in cp.stdout + cp.stderr)
         all_logged = (gh_log.read_text(encoding="utf-8")
                       + gh_writes_log.read_text(encoding="utf-8"))
         check("confirmation digest and receipt path are never sent remotely",
@@ -1852,6 +1872,7 @@ def main():
             check(f"uncertain receipt records pending then unknown: {label}",
                   lines and lines[0].get("state") == "pending"
                   and lines[-1].get("state") == "unknown"
+                  and all("comment_id" not in rec for rec in lines)
                   and private_leaks(receipt_text) is None)
 
         # ---- apply: a receipt file is created new, never reused ------------
