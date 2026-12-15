@@ -1321,7 +1321,7 @@ def work_apply(args, setting, board_plan):
             return 1
         try:
             receipt_append(fd, dict(base_record, state="applied", **result))
-        except OSError:
+        except Exception:
             work_receipt_unknown(fd, base_record)
             print("unio track work: Unknown: the write happened but the "
                   "receipt could not be synced; recheck the target manually "
@@ -1337,9 +1337,10 @@ def work_apply(args, setting, board_plan):
             return 1
         return 0
     finally:
+        # Cleanup never masks a primary failure, whatever it raised.
         try:
             os.close(fd)
-        except OSError:
+        except Exception:
             pass
 
 
@@ -1348,8 +1349,10 @@ def work_main(argv, root, board_plan):
     safe with a nonzero exit."""
     argv = list(argv)
     label = argv[1] if len(argv) > 1 and argv[1] in WORK_OPS else "work"
+    sub = None
     try:
         args = work_parse_args(argv)
+        sub = args["sub"]
         setting = work_setting(root)
         if args["sub"] == "preview":
             return work_preview(args, setting, board_plan)
@@ -1361,6 +1364,16 @@ def work_main(argv, root, board_plan):
         print(f"unio track work {label}: {exc}", file=sys.stderr)
         return 1
     except Exception:
-        print("unio track work: refused: an unexpected internal error "
-              "occurred; nothing was written", file=sys.stderr)
+        # On apply this handler cannot prove whether the failure struck
+        # before or after the write, so it reports an unknown outcome
+        # with a manual recheck instead of a "nothing was written"
+        # claim; a parse failure (sub is None) or a preview never wrote.
+        if sub == "apply":
+            print("unio track work: an unexpected internal error "
+                  "occurred; the write outcome is unknown; recheck the "
+                  "target manually and never replay this apply",
+                  file=sys.stderr)
+        else:
+            print("unio track work: refused: an unexpected internal error "
+                  "occurred; nothing was written", file=sys.stderr)
         return 1

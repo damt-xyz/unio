@@ -611,6 +611,46 @@ class StatusFlowTests(TrackWorkCase):
         records = read_receipt(receipt)
         self.assertEqual([r["state"] for r in records], ["pending", "unknown"])
 
+    def test_runtime_error_terminal_sync_is_unknown(self):
+        # A non-OSError bug in the terminal applied sync must not fall
+        # through to the outer handler claiming nothing was written.
+        stubs = GhStubs()
+        self.script_status(stubs)
+        ns = self.fresh_project(stubs=stubs)
+        code, out, _ = run_work(
+            ns, ["preview", "status", "--issue", "5", "--text", "hi",
+                 "--json"], self.root)
+        confirm = json.loads(out)["plan_sha256"]
+        stubs.expect_write(f"repos/{REPO}/issues/5/comments", "POST",
+                           lambda payload: {
+                               "id": 9001, "user": {"id": 7},
+                               "issue_url": f"{API_REPO}/issues/5",
+                               "body": payload["body"]})
+        real_append = ns["receipt_append"]
+
+        def buggy_append(fd, record):
+            if record.get("state") == "applied":
+                raise RuntimeError("terminal sync bug")
+            return real_append(fd, record)
+        ns["receipt_append"] = buggy_append
+        receipt = self.receipt_path()
+        code, out, err = run_work(
+            ns, ["apply", "status", "--issue", "5", "--text", "hi",
+                 "--confirm", confirm, "--receipt", receipt], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("Unknown", err)
+        self.assertIn("receipt could not be synced", err)
+        self.assertIn("recheck", err)
+        self.assertIn("never replay", err)
+        self.assertNotIn("nothing was written", err)
+        self.assertNotIn("unexpected internal error", err)
+        self.assertEqual(len(stubs.write_calls), 1)
+        endpoint, method, _payload = stubs.write_calls[0]
+        self.assertEqual((endpoint, method),
+                         (f"repos/{REPO}/issues/5/comments", "POST"))
+        records = read_receipt(receipt)
+        self.assertEqual([r["state"] for r in records], ["pending", "unknown"])
+
     def test_edited_comment_refused(self):
         stubs = GhStubs()
         ns = self.fresh_project(stubs=stubs)
