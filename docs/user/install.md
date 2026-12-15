@@ -92,20 +92,18 @@ It prints the local link and reuses a running dashboard. The dashboard is read-o
 `unio dashboard stop`; closing it does not stop workers. Ask your lead to run this command at session startup so you
 can follow the work. It does not attach or record an existing AI chat.
 
-## Updates
-
-New versions are listed in the [changelog](../../CHANGELOG.md) and on the
-[releases page](https://github.com/damt-xyz/unio/releases). To update, get the new release (or `git pull` your clone)
-and run `bash unio-install.sh` again. Updating the AI tools themselves is covered in [CLI updates](../CLI-UPDATES.md).
-
 ## Upgrade and rollback
 
-Unio 0.5.38 introduces three commands. Versions up to 0.5.37 need the released installer once to get them, using the
-first install steps above. Unio may show an infrequent interactive notice about a new release and such a notice never
+New versions are listed in the [changelog](../../CHANGELOG.md) and on the
+[releases page](https://github.com/damt-xyz/unio/releases). There is one supported path for each install.
+
+Versions up to 0.5.37 do not have the commands below yet. Such older installs require re-running the released
+installer once, exactly as in the first install steps above: get the new release (or `git pull` your clone) and run
+`bash unio-install.sh` again. Unio may show an infrequent interactive notice about a new release and such a notice never
 installs anything by itself.
 
-Close active work first, including work in other projects. Busy-work detection is best effort and cannot promise to
-see every workspace.
+From 0.5.38 on, use the upgrade commands. Close active work first, including work in other projects. Busy-work detection
+is best effort and cannot promise to see every workspace.
 
 ```bash
 unio upgrade --check
@@ -127,4 +125,5 @@ unio rollback
 `unio rollback` returns to the previous install from the most recent successful upgrade, works offline and never
 rewinds projects. `unio version` confirms the result.
 
-Checking the AI tools themselves is separate. Use `unio update clis --check` for other providers' CLI versions.
+Checking the AI tools themselves is separate. Use `unio update clis --check` for other providers' CLI versions, covered
+in [CLI updates](../CLI-UPDATES.md).

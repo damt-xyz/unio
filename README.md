@@ -59,10 +59,8 @@ unio selftest   # a full rehearsal with pretend AIs: no AI account, no allowance
 
 Each [GitHub release](https://github.com/damt-xyz/unio/releases/latest) also ships the installer and a source archive.
 Then open your AI coding tool in your project and paste the [lead prompt](docs/user/start-with-your-ai.md), or run
-`unio onboard` for a guided setup. [Install Unio](docs/user/install.md) covers the first real task, where files live
-and updates.
-
-Moving between releases later is covered by the [upgrade and rollback guide](docs/user/install.md#upgrade-and-rollback).
+`unio onboard` for a guided setup. [Install Unio](docs/user/install.md) covers the first real task, where files live,
+updates, upgrades and rollbacks.
 
 ## Good to know
 
@@ -73,6 +71,8 @@ machine without important keys. AI tools send your prompts and code to their pro
 ## Documentation
 
 - [Install Unio](docs/user/install.md)
+- [Quick onboarding](docs/QUICK-ONBOARDING.md)
+- [Track work on GitHub](docs/TRACKING.md)
 - [Start with your AI](docs/user/start-with-your-ai.md)
 - [Features and dashboard screenshots](docs/user/features.md)
 - [How Unio works](docs/user/how-it-works.md)

@@ -10,9 +10,10 @@ use the command.
 asks four basic questions in owner order and prints a read-only
 current-versus-proposed workflow plan: exact native commands and a
 copyable starter prompt. It is a plan only. Nothing is applied,
-written or launched: no settings, grants, tier, registration, auth or
-provider calls. Applying the plan is a future explicit feature; this
-command never fakes it.
+written or launched: no settings, grants, tier, registration, auth,
+tracking or provider calls. The one place a confirmed plan can be
+applied is the interactive managed lead start described below. This
+command never fakes an apply.
 
 It works outside projects (new-project defaults) and inside an existing
 project (current choices are read and preserved when unspecified).
@@ -37,9 +38,23 @@ unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
     interactions and review meaningful changes.
   - Check thoroughly — Thorough: smaller steps, broader tests and
     careful risk review; good for sensitive changes.
+- Question 4 accepts the menu numbers `1`, `2` or `3`, or the pace
+  names `fast`, `balanced` or `thorough` in any capitalization. Enter
+  alone keeps the default Balanced.
 - A shared-subscription/group follow-up is asked only where needed
   (two or more routes whose budget group is not already mapped), and
-  advanced settings (tier, lead-plus-worker preference) are optional.
+  the advanced-settings prompt is optional: answer `y` to adjust the
+  tier or the lead-plus-worker preference, type `tracking` to pick an
+  optional tracking mode, or press Enter to keep the current settings.
+- Typing `tracking` at the advanced prompt lists the four tracking
+  levels (`off`, `lightweight`, `standard`, `full`) with the current
+  state and asks for one. Enter keeps the current tracking settings and
+  proposes nothing. Every level except `off` then asks for the tracking
+  repository as a strict `OWNER/REPO` destination. Under the Fast pace
+  the prompt mentions Lightweight as a usual fit, as a suggestion
+  only. The choice
+  adds one `unio track mode` proposal to the plan. Tracking is never
+  set automatically.
 - Without a TTY and without `--answers`, the command refuses
   immediately; it never hangs waiting for input.
 
@@ -60,11 +75,21 @@ no plan. Paths with spaces are supported.
   "pace": "balanced",
   "shared_groups": {"codex": "chatgpt", "claude": "chatgpt"},
   "tier": "low",
-  "lead_plus_worker": false
+  "lead_plus_worker": false,
+  "tracking": "lightweight",
+  "tracking_repo": "OWNER/REPO"
 }
 ```
 
-All fields except `schema_version` are optional. `pace` accepts the
+All fields except `schema_version` are optional. `tracking` and
+`tracking_repo` are optional and only add one `unio track mode`
+proposal, never an applied setting. `tracking` is one of `off`,
+`lightweight`, `standard` or `full`, and every level except `off`
+requires `tracking_repo` as a strict `OWNER/REPO` destination (ASCII
+letters, digits, hyphen, underscore and dot). `off` takes no repo,
+because an explicit off clears the destination. Tracking is never set
+automatically and an unselected tracking leaves the plan unchanged.
+`pace` accepts the
 public names `fast`/`balanced`/`thorough` and the legacy machine values
 `yolo`/`medium`/`safe`; the plan always reports the public pace and the
 stored schema-1 mode. `lead` accepts a name or `recommend`, and an
@@ -102,6 +127,15 @@ worker-only routes (for example `copilot`, `perplexity`, `*-free` or
   (`coord/work-policy.json`) or explicitly declared `shared_groups` —
   never from subscription or AI-lab counts. Unmapped routes stay
   Unknown with a pointer to `unio account`.
+- An optional tracking selection (typed `tracking` at the advanced
+  prompt, or the `tracking`/`tracking_repo` answers) adds exactly one
+  `unio track mode` command with a strictly validated `OWNER/REPO`
+  destination, listed after the lead command and never run. The
+  existing `coord/tracking.json` is read honestly: missing means the
+  unconfigured local default off with no automatic tracking, and an
+  unreadable or malformed state proposes no track command until it is
+  reconciled. No remote call is ever made, so the destination's
+  existence, access and permissions stay Unknown.
 - Proposed defaults: existing choices are preserved when unspecified;
   a new project proposes Balanced and the conservative low tier — one
   independent workflow per shared provider/account budget, including
@@ -221,11 +255,13 @@ precreated or persisted by this command.
 
 ## Guided setup at a managed lead start
 
-`unio onboard` itself stays read-only. The one place confirmed setup
-is applied is an interactive managed lead start: the first
+`unio onboard` itself stays read-only and only previews. The one place
+confirmed setup is applied is an interactive managed lead start: the first
 `unio lead-session start` run on a terminal (TTY stdin and stdout,
 human text output, no existing workspace owner session) offers the
-same guided flow before admission.
+same guided flow before admission. Only an explicit confirmation inside
+that managed start can apply the plan. The standalone `unio onboard`
+command never applies anything.
 
 - The offer is explicit: run guided setup or skip. Skipping applies
   nothing, calls no provider, starts no worker and changes neither the
@@ -240,7 +276,8 @@ same guided flow before admission.
   input and every noninteractive path keep the requested goal exactly.
 - A current-versus-proposed preview is shown before anything can
   change: pace (with its stored schema-1 mode), tier, lead and budget
-  groups, plus the exact native commands and this route's requirement
+  groups, plus the optional tracking proposal with its current mode and
+  repository, the exact native commands and this route's requirement
   that the registered lead stays `codex`. Coordination pace and tier
   are presented as separate from the managed lead's requested reasoning
   effort (`--ceiling`/`--effort` are untouched).
@@ -248,10 +285,13 @@ same guided flow before admission.
   covers a goal-only change as well as the policy setters. Declining
   applies nothing and the start proceeds.
 - On confirmation, only the proposed native `unio mode`, `unio tier`,
-  `unio account` and `unio lead` commands run — through the real
+  `unio account`, `unio lead` and `unio track mode` commands run —
+  through the real
   native policy engine, so its transaction lock, busy-state guards,
   real account mappings, owner holds and capacity limits always
-  decide. Proposals that would strand this start (a non-`codex` lead,
+  decide. Only `unio track mode off` and
+  `unio track mode LEVEL --repo OWNER/REPO` apply here, and the track
+  work actions never do. Proposals that would strand this start (a non-`codex` lead,
   or a `codex` account remap away from an explicit requested
   `--budget-label`) are refused without running, so the original lead
   registration and account mappings are preserved. Every applied and
@@ -274,6 +314,9 @@ same guided flow before admission.
 
 - Apply, write or launch anything; change mode, tier, lead, accounts,
   grants, registration, auth or provider configuration
+- Set, activate or write tracking. An explicit selection only adds one
+  listed `unio track mode` command to the plan, and tracking is never
+  proposed or set without an explicit choice
 - Activate, install, load, copy, execute or search for any skill or
   plugin. `--superpowers` only adds one clearly-unverified request to
   the starter prompt
