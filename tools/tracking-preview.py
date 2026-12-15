@@ -112,13 +112,19 @@ Once configured, off blocks every remote track operation and a non-off
 mode permits only its exact destination - enforced before any gh request.
 An unreadable, oversized, symlinked or malformed configuration (including
 duplicated keys) is refused and never silently treated as unconfigured.
-Lightweight links an existing issue and previews and confirms one
-maintained summary; standard additionally names planning issues, draft
-pull requests, labels and milestones; full additionally names the project
-board, blockers, review outcomes, handoffs and decision summaries.
-Operations beyond the maintained status comment are not automated at any
-level: they are shown as manual steps, no issue is ever closed
-automatically and no permission is ever granted. The shell wrapper
+The complementary project work commands ('unio track work preview ACTION
+[OPTIONS] [--json]' and 'unio track work apply ACTION [OPTIONS] --confirm
+SHA256 --receipt PATH [--json]') require this configuration and take
+their repository only from it, never from the command line. Lightweight
+permits the status work action; standard additionally the issue, draft,
+label and milestone work actions; full additionally board and the
+blocker, review, handoff and decision comments. Every work action runs
+only after its matching explicit confirmation - one preview, one
+confirmed apply - with no background sync, no automatic writes and no
+guarantees; nothing is ever closed, merged, deleted, published or
+granted, and operations outside the listed work actions stay manual.
+Unconfigured keeps the one-shot release preview and apply above available
+while project work is unavailable. The shell wrapper
 resolves the project root itself with find_root and passes it internally
 ('-' when no project surrounds the caller); this helper never guesses a
 root from the working directory and offers no root option.
@@ -625,73 +631,92 @@ def parse_mode_args(options):
     return {"level": level, "repo": repo, "json": as_json}
 
 
-def mode_guidance(mode, repo):
-    """The concrete per-level workflow checklist and limitations. Only the
-    maintained status comment is automated (the preview and apply above);
-    every other operation is named as a manual step, never claimed as
-    automated support."""
+def mode_guidance(mode, repo, configured):
+    """The short practical next steps, the concrete available project
+    work actions and the limitations of one level. Every work action is
+    one 'unio track work preview' plus its matching explicitly confirmed
+    apply; nothing runs in the background or on its own."""
     if mode == "off":
-        checklist = [
-            "remote track operations (preview and apply) are blocked inside "
-            "this project while off is configured",
-            "to enable tracking, set a level with an explicit destination: "
-            "unio track mode lightweight --repo OWNER/REPO (or standard/full)",
-            "outside a configured project the one-shot preview and apply keep "
-            "their original unconfigured behavior",
-        ]
-        limitations = [
-            "configured off blocks every remote track operation inside this "
-            "project",
-            "no tracking ever starts automatically; a missing configuration "
-            "also means off",
-        ]
-        return checklist, limitations
-    checklist = [
-        f"link the release work to existing issues on {repo}: confirm each "
-        "issue number by hand in GitHub first",
-        f"unio track preview --repo {repo} --release TAG --issue NUMBER: "
-        "read-only check of the published release, the exact tag commit and "
-        "the issue",
-        f"unio track preview --comment --repo {repo} --release TAG --issue "
-        "NUMBER: read-only preview of the one maintained status comment",
-        f"unio track apply --comment --repo {repo} --release TAG --issue "
-        "NUMBER --confirm DIGEST --receipt PATH: the single confirmed "
-        "comment write",
+        if configured:
+            return ([
+                "configured off blocks every remote track operation in "
+                "this project, before any request",
+                "to track again set a level with its destination: unio "
+                "track mode lightweight --repo OWNER/REPO (or standard "
+                "or full)",
+            ], [
+                "release preview/apply and every project work action "
+                "are refused while off is configured",
+                "no tracking ever starts automatically; there is no "
+                "background sync at any level",
+            ])
+        return ([
+            "the explicit one-shot release preview and apply stay "
+            "available for any destination",
+            "project work is unavailable until a level is configured: "
+            "unio track mode lightweight --repo OWNER/REPO",
+        ], [
+            "a missing configuration means off: no automatic tracking "
+            "and no project work actions",
+            "release preview and apply stay one-shot explicit commands; "
+            "nothing is written without your confirmation",
+        ])
+    steps = [
+        f"each project work action on {repo} runs as 'unio track work "
+        "preview ACTION [OPTIONS]' followed by 'unio track work apply "
+        "ACTION [OPTIONS] --confirm SHA256 --receipt PATH': one "
+        "matching explicit confirmation, never automatic, no "
+        "background sync",
+        f"the one-shot release status comment above stays available, "
+        f"restricted to {repo}",
     ]
-    limitations = [
-        f"only the configured destination {repo} is permitted for preview "
-        "and apply; any other repository is refused before any request",
-        "exactly one maintained status comment per issue; the issue "
-        "description marker edit stays a manual action",
-        "no issue is ever closed automatically, no permission is ever "
-        "granted and no gate count is treated as native proof",
-        "other issue and pull request actions are not implemented here; a "
-        "future 'unio track work' subcommand may cover them - until then "
-        "they stay manual",
+    limits = [
+        f"only the configured destination {repo} is permitted; any "
+        "other repository is refused before any request",
+        "commands run only on your matching explicit confirmation; an "
+        "unverified write prints Unknown and needs a manual recheck - "
+        "no guarantees",
+        "nothing is ever closed, merged, deleted, published or granted "
+        "automatically; operations outside the listed work actions "
+        "(closing, merging, publishing, granting permission) stay manual",
     ]
-    if mode in ("standard", "full"):
-        checklist += [
-            f"planning issues: manual - create and maintain them by hand "
-            f"on {repo}",
-            "draft pull requests: manual - open, update and merge drafts by "
-            "hand; Unio never opens, merges or publishes anything",
-            f"labels and milestones: manual - assign them by hand on {repo}",
-        ]
-        limitations.append(
-            "planning issues, draft pull requests, labels and milestones "
-            "are not automated at this level; they are manual actions")
-    if mode == "full":
-        checklist += [
-            "project board: manual - manage the GitHub project board by hand",
-            "blockers: manual - record them by hand on the tracked issues",
-            "review outcomes, handoffs and decision summaries: manual - "
-            "write them by hand; Unio records none automatically",
-        ]
-        limitations.append(
-            "project board, blockers, review outcomes, handoffs and "
-            "decision summaries are not automated at this level; they are "
-            "manual actions")
-    return checklist, limitations
+    if mode == "lightweight":
+        steps.append(
+            "lightweight offers one work action: status, a short public "
+            "update kept as one replaceable status comment on an "
+            "existing issue")
+        steps.append(
+            "example: unio track work preview status --issue 30 --text "
+            "'Release v1.0 tracked' [--json]")
+        limits.append(
+            "the issue, draft, label and milestone work actions need "
+            "standard; board and the blocker, review, handoff and "
+            "decision comments need full")
+    elif mode == "standard":
+        steps.append(
+            "standard also offers the issue, draft, label and milestone "
+            "work actions: create or find one open issue, open a "
+            "same-repo draft pull request, add one existing label, "
+            "assign one open milestone")
+        steps.append(
+            "example: unio track work preview issue --key release-plan "
+            "--title 'Plan the next release' [--json]")
+        limits.append(
+            "board and the blocker, review, handoff and decision "
+            "comments need full")
+    else:
+        steps.append(
+            "full also offers board and the blocker, review, handoff "
+            "and decision work actions: add an existing issue to an "
+            "existing ProjectV2 in the same owner account, and keep "
+            "each comment type as its own maintained comment")
+        steps.append(
+            "example: unio track work preview board --issue 30 "
+            "--project 1 [--json]")
+        limits.append(
+            "board adds an existing issue to an existing project only; "
+            "boards are never created or deleted")
+    return steps, limits
 
 
 def render_mode(report):
@@ -754,7 +779,7 @@ def mode_command(root, options):
 
 
 def show_mode(mode, repo, configured, as_json):
-    checklist, limitations = mode_guidance(mode, repo)
+    checklist, limitations = mode_guidance(mode, repo, configured)
     report = {"schema_version": SCHEMA_VERSION, "mode": mode, "repo": repo,
               "configured": configured, "checklist": checklist,
               "limitations": limitations}

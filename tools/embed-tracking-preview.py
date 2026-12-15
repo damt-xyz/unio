@@ -118,10 +118,16 @@ help_extra = ('track preview --comment    optional status-comment preview: the s
               'track mode                 show or set the project tracking mode\n'
               '                                     (off|lightweight|standard|full); first\n'
               '                                     non-off set needs --repo, off clears it;\n'
-              '                                     persisted only in coord/tracking.json; no automatic\n'
-              '                                     tracking at any level; configured off\n'
-              '                                     blocks remote track work, non-off permits\n'
-              '                                     only its exact destination\n')
+              '                                     persisted only in coord/tracking.json;\n'
+              '                                     unconfigured keeps the one-shot release\n'
+              '                                     preview/apply, project work needs a\n'
+              '                                     configured level; lightweight offers the\n'
+              '                                     status work action, standard also issue,\n'
+              '                                     draft, label, milestone, full also board\n'
+              '                                     and the blocker, review, handoff, decision\n'
+              '                                     comments; each work action runs only on\n'
+              '                                     its matching explicit confirmation, never\n'
+              '                                     in the background\n')
 
 
 def strip_comment_help(text):

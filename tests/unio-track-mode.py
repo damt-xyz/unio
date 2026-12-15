@@ -194,6 +194,9 @@ def main():
         check("unconfigured show reports off and unconfigured",
               "tracking mode      : off (unconfigured" in cp.stdout
               and "destination        : none" in cp.stdout)
+        check("unconfigured distinguishes release preview/apply from work",
+              "project work" in cp.stdout and "unavailable" in cp.stdout
+              and "release" in cp.stdout and "one-shot" in cp.stdout)
         check("unconfigured show writes no config file",
               config_bytes() is None)
         cp = mode("--json")
@@ -252,9 +255,11 @@ def main():
               b'{"mode": "lightweight", "repo": "owner/repo", "schema_version": 1}\n')
         check("no temp files left behind by the atomic replace",
               not list((proj / "coord").glob(".tracking.json.*")))
-        check("mode checklist names the concrete lightweight workflow",
-              any("track preview" in item for item in doc["checklist"])
-              and any("track apply" in item for item in doc["checklist"]))
+        check("mode checklist names the work actions and their confirmation",
+              any("track work preview" in item for item in doc["checklist"])
+              and any("track work apply" in item
+                      and "--confirm" in item and "--receipt" in item
+                      for item in doc["checklist"]))
 
         # ---- changing the non-off level reuses the destination -------------
         cp = mode("standard")
@@ -269,22 +274,40 @@ def main():
               "already configured as owner/repo" in cp.stderr
               and json.loads(config_path().read_text())["mode"] == "full")
 
-        # ---- standard and full mark unimplemented operations as manual -----
+        # ---- standard and full name their available work actions ------
         cp = mode("full", "--json")
         doc = json.loads(cp.stdout)
-        check("full names the manual additions",
-              sum("manual" in item for item in doc["checklist"]) >= 6
-              and any("project board" in item for item in doc["checklist"])
-              and any("planning issues" in item for item in doc["checklist"])
-              and any("labels and milestones" in item
+        check("full names all its work actions",
+              any("board" in item for item in doc["checklist"])
+              and all(word in cp.stdout
+                      for word in ("blocker", "review", "handoff",
+                                   "decision")))
+        check("full example is the board work action",
+              sum("example:" in item for item in doc["checklist"]) == 1
+              and any(item.startswith("example:") and "board" in item
                       for item in doc["checklist"]))
-        check("full never claims automation of the higher operations",
-              all("not automated" in item for item in doc["limitations"]
-                  if "project board" in item or "planning issues" in item))
+        check("no level claims the work actions are manual-only",
+              not any("not automated" in item or "manual -" in item
+                      or "by hand" in item
+                      for item in doc["checklist"] + doc["limitations"]))
+        check("operations outside the work actions stay manual",
+              any("stay manual" in item for item in doc["limitations"]))
+        cp = mode("standard", "--json")
+        doc = json.loads(cp.stdout)
+        check("standard names its added work actions",
+              any(all(word in item for word in ("issue", "draft", "label",
+                                               "milestone"))
+                  for item in doc["checklist"]))
+        check("standard example is the issue work action",
+              sum("example:" in item for item in doc["checklist"]) == 1
+              and any(item.startswith("example:") and "issue --key" in item
+                      for item in doc["checklist"]))
         cp = mode("lightweight")
-        check("lightweight omits the standard/full manual steps",
-              "project board" not in cp.stdout
-              and "planning issues" not in cp.stdout)
+        check("lightweight offers the status work action only",
+              "status" in cp.stdout
+              and "track work preview status" in cp.stdout
+              and "milestone work actions need" in cp.stdout
+              and "decision comments need full" in cp.stdout)
 
         # ---- explicit off clears the destination ---------------------------
         cp = mode("off", "--repo", OTHER, codes=(2,))
