@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
-"""Offline tests for the allowlisted publication preview (issue #16) and the
-read-only GitHub tracking preview (issue #30, first slice).
+"""Offline tests for the allowlisted publication preview (issue #16), the
+read-only GitHub tracking preview (issue #30) and its optional explicit
+status-comment workflow (issue #30, comment slice).
 
 Uses only private synthetic bare remotes, injected local remote-tracking
 facts, ordinary offline mock files and a stub gh that answers read-only GET
-requests. Never pushes, fetches or contacts a provider; both previews are
-proven offline through a git command wrapper and an in-process recorder, and
-the tracking preview is proven against a stub gh on PATH.
+requests plus the single allowed managed-comment write. Never pushes,
+fetches or contacts a provider; both previews are proven offline through a
+git command wrapper and an in-process recorder, and the tracking preview
+and status-comment workflow are proven against a stub gh on PATH.
 """
 import contextlib
 import importlib.util
@@ -757,21 +759,28 @@ def main():
         check("source change refused",
               code == 1 and "source change" in err.getvalue())
 
-        # ---- tracking preview: offline stub gh (issue #30, first slice) ----
-        # The installed `unio track preview` is exercised against a stub gh
-        # on PATH. The stub answers only explicit GET requests to
-        # github.com from fixture JSON, requires disabled interactive
+        # ---- tracking preview: offline stub gh (issue #30) -----------------
+        # The installed `unio track` is exercised against a stub gh on PATH.
+        # The stub answers explicit GET requests to github.com from fixture
+        # JSON or, for the comment workflow, from a private state file (GET
+        # user and GET the issue comments); it requires disabled interactive
         # prompts, requires the raw-sha Accept header for tag commit
-        # lookups, refuses every other method, logs its full argv, and
-        # never contacts any network service.
+        # lookups, refuses every other method and endpoint, performs only
+        # the single allowed issue-comment POST/PATCH with one JSON object
+        # on stdin, logs its full argv plus every write attempt, and never
+        # contacts any network service.
         gh_stub_dir = base / "gh stub"
         gh_stub_dir.mkdir()
         gh_stub = gh_stub_dir / "gh"
         gh_log = base / "gh-calls.log"
         gh_fixtures = base / "gh-fixtures.json"
+        # Private stub-side remote state: the GET user and issue-comment
+        # facts plus the mutable comment list the one allowed write changes.
+        gh_state = base / "gh-stub-state.json"
+        gh_writes_log = base / "gh-writes.log"
         gh_stub.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys, time\n"
+            "import json, os, re, sys, time\n"
             "argv = sys.argv[1:]\n"
             "log = os.environ.get('UNIO_GH_STUB_LOG')\n"
             "if log:\n"
@@ -784,32 +793,116 @@ def main():
             "def option(name):\n"
             "    return argv[argv.index(name) + 1] if name in argv else None\n"
             "\n"
-            "if option('--hostname') != 'github.com' or option('--method') != 'GET':\n"
-            "    sys.stderr.write('stub gh: only explicit GET to github.com is supported\\n')\n"
-            "    sys.exit(3)\n"
+            "def die(msg, code):\n"
+            "    sys.stderr.write('stub gh: ' + msg + '\\n')\n"
+            "    sys.exit(code)\n"
+            "\n"
+            "method = option('--method')\n"
+            "if option('--hostname') != 'github.com' \\\n"
+            "        or method not in ('GET', 'POST', 'PATCH'):\n"
+            "    die('only explicit GET, POST and PATCH to github.com are supported', 3)\n"
+            "endpoint = ''\n"
+            "for arg in argv[1:]:\n"
+            "    if arg == 'user' or arg == '/user' \\\n"
+            "            or arg.startswith('repos/') or arg.startswith('/repos/'):\n"
+            "        endpoint = arg\n"
+            "norm = endpoint[1:] if endpoint.startswith('/') else endpoint\n"
+            "GET_COMMENTS = re.compile(\n"
+            "    r'^repos/[^/]+/[^/]+/issues/\\d+/comments\\?per_page=100$')\n"
+            "POST_COMMENT = re.compile(r'^repos/[^/]+/[^/]+/issues/\\d+/comments$')\n"
+            "PATCH_COMMENT = re.compile(r'^repos/[^/]+/[^/]+/issues/comments/\\d+$')\n"
+            "allowed_write = (method == 'POST' and POST_COMMENT.match(norm)) \\\n"
+            "    or (method == 'PATCH' and PATCH_COMMENT.match(norm))\n"
+            "if method != 'GET' and not allowed_write:\n"
+            "    die('only explicit GET, POST and PATCH to github.com are supported', 3)\n"
             "if os.environ.get('GH_PROMPT_DISABLED') != '1':\n"
-            "    sys.stderr.write('stub gh: interactive prompts must be disabled\\n')\n"
-            "    sys.exit(7)\n"
+            "    die('interactive prompts must be disabled', 7)\n"
             "with open(os.environ['UNIO_GH_STUB_FIXTURES'], encoding='utf-8') as fh:\n"
             "    fixtures = json.load(fh)\n"
-            "endpoint = argv[-1]\n"
-            "if '/commits/refs/tags/' in endpoint \\\n"
-            "        and option('-H') != 'Accept: application/vnd.github.sha':\n"
-            "    sys.stderr.write('stub gh: tag commit lookups must request the raw sha media type\\n')\n"
-            "    sys.exit(6)\n"
-            "if endpoint not in fixtures:\n"
-            "    sys.stderr.write('stub gh: unexpected endpoint\\n')\n"
-            "    sys.exit(4)\n"
-            "item = fixtures[endpoint]\n"
-            "if item.get('fail'):\n"
-            "    sys.stderr.write('gh: token ghp_STUBSECRET123 invalid for this repo\\n')\n"
+            "state = None\n"
+            "state_path = os.environ.get('UNIO_GH_STUB_STATE')\n"
+            "if state_path and os.path.exists(state_path):\n"
+            "    with open(state_path, encoding='utf-8') as fh:\n"
+            "        state = json.load(fh)\n"
+            "if method == 'GET':\n"
+            "    if norm == 'user':\n"
+            "        if state is None:\n"
+            "            die('unexpected endpoint', 4)\n"
+            "        sys.stdout.write(json.dumps(state['user']))\n"
+            "        sys.exit(0)\n"
+            "    if GET_COMMENTS.match(norm):\n"
+            "        if state is None:\n"
+            "            die('unexpected endpoint', 4)\n"
+            "        sys.stdout.write(json.dumps(state['comments']))\n"
+            "        sys.exit(0)\n"
+            "    if '/commits/refs/tags/' in endpoint \\\n"
+            "            and option('-H') != 'Accept: application/vnd.github.sha':\n"
+            "        die('tag commit lookups must request the raw sha media type', 6)\n"
+            "    if endpoint not in fixtures:\n"
+            "        die('unexpected endpoint', 4)\n"
+            "    item = fixtures[endpoint]\n"
+            "    if item.get('fail'):\n"
+            "        sys.stderr.write('gh: token ghp_STUBSECRET123 invalid for this repo\\n')\n"
+            "        sys.exit(1)\n"
+            "    if 'slow' in item:\n"
+            "        time.sleep(item['slow'])\n"
+            "    if 'raw' in item:\n"
+            "        sys.stdout.write(item['raw'])\n"
+            "    else:\n"
+            "        sys.stdout.write(json.dumps(item['json']))\n"
+            "    sys.exit(0)\n"
+            "if option('--input') != '-':\n"
+            "    die('writes must stream the JSON body on stdin via --input -', 5)\n"
+            "raw = sys.stdin.read(1048577)\n"
+            "writes_log = os.environ.get('UNIO_GH_STUB_WRITES_LOG')\n"
+            "if writes_log:\n"
+            "    with open(writes_log, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps({'method': method, 'endpoint': endpoint,\n"
+            "                             'argv': argv, 'stdin': raw}) + '\\n')\n"
+            "try:\n"
+            "    payload = json.loads(raw)\n"
+            "except ValueError:\n"
+            "    payload = None\n"
+            "if not isinstance(payload, dict) or set(payload) != {'body'} \\\n"
+            "        or not isinstance(payload['body'], str):\n"
+            "    die('the write payload must be one JSON object with only a body', 5)\n"
+            "if state is None:\n"
+            "    die('unexpected endpoint', 4)\n"
+            "mode = state.get('mode', 'ok')\n"
+            "if mode == 'fail':\n"
+            "    sys.stderr.write('gh: connection reset during the write\\n')\n"
             "    sys.exit(1)\n"
-            "if 'slow' in item:\n"
-            "    time.sleep(item['slow'])\n"
-            "if 'raw' in item:\n"
-            "    sys.stdout.write(item['raw'])\n"
+            "if mode == 'ambiguous':\n"
+            "    sys.stdout.write('HTTP/2.0 201 created but this is not json')\n"
+            "    sys.exit(0)\n"
+            "actor = dict(state['user'])\n"
+            "if mode == 'wrong_author':\n"
+            "    actor = {'id': 999999, 'login': 'someone-else'}\n"
+            "body = payload['body']\n"
+            "if mode == 'wrong_body':\n"
+            "    body = body + ' TAMPERED'\n"
+            "if method == 'POST':\n"
+            "    cid = state['next_id']\n"
+            "    state['next_id'] = cid + 1\n"
+            "    comment = {'id': cid, 'body': body, 'user': actor,\n"
+            "                'issue_url': 'https://api.github.com/'\n"
+            "                + norm[:-len('/comments')],\n"
+            "                'created_at': '2026-02-03T00:00:00Z',\n"
+            "                'updated_at': '2026-02-03T00:00:00Z'}\n"
+            "    state['comments'].append(comment)\n"
             "else:\n"
-            "    sys.stdout.write(json.dumps(item['json']))\n",
+            "    cid = int(norm.rsplit('/', 1)[1])\n"
+            "    comment = next((c for c in state['comments'] if c['id'] == cid),\n"
+            "                   None)\n"
+            "    if comment is None:\n"
+            "        sys.stderr.write('gh: comment not found\\n')\n"
+            "        sys.exit(1)\n"
+            "    comment['body'] = body\n"
+            "    comment['user'] = actor\n"
+            "    comment['updated_at'] = '2026-02-03T00:00:00Z'\n"
+            "with open(state_path, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(state, fh)\n"
+            "sys.stdout.write(json.dumps(comment))\n",
             encoding="utf-8")
         gh_stub.chmod(0o755)
 
@@ -829,6 +922,8 @@ def main():
                 "PATH": str(gh_stub_dir) + os.pathsep + env["PATH"],
                 "UNIO_GH_STUB_FIXTURES": str(gh_fixtures),
                 "UNIO_GH_STUB_LOG": str(gh_log),
+                "UNIO_GH_STUB_STATE": str(gh_state),
+                "UNIO_GH_STUB_WRITES_LOG": str(gh_writes_log),
             }
             merged.update(extra or {})
             return merged
@@ -842,16 +937,22 @@ def main():
                 EP_RELEASE: release, EP_COMMIT: commit, EP_ISSUE: issue},
                 ensure_ascii=False), encoding="utf-8")
 
-        def release_item(draft=False, published="2026-01-01T00:00:00Z", tag_name=TRK_TAG):
+        def release_item(draft=False, published="2026-01-01T00:00:00Z",
+                         tag_name=TRK_TAG, release_id=13579):
             return {"json": {"tag_name": tag_name, "draft": draft,
-                            "published_at": published, "id": 13579}}
+                            "published_at": published, "id": release_id}}
 
         def commit_item(sha=TRK_SHA):
             return {"raw": sha + "\n"}
 
-        def issue_item(body=CONTRIB_SECRET, state="open", number=TRK_ISSUE):
-            doc = {"number": number, "state": state, "id": 987654321,
-                   "user": {"login": CONTRIB_LOGIN},
+        def issue_item(body=CONTRIB_SECRET, state="open", number=TRK_ISSUE,
+                       comments=0, repo=None, user_id=111002,
+                       issue_id=987654321, updated="2026-02-02T03:04:05Z"):
+            doc = {"number": number, "state": state, "id": issue_id,
+                   "user": {"login": CONTRIB_LOGIN, "id": user_id},
+                   "repository_url": f"https://api.github.com/repos/{repo or TRK_REPO}",
+                   "url": f"https://api.github.com/repos/{TRK_REPO}/issues/{number}",
+                   "updated_at": updated, "comments": comments,
                    "html_url": f"https://github.com/{TRK_REPO}/issues/{number}"}
             if body is not None:
                 doc["body"] = body
@@ -1268,6 +1369,659 @@ def main():
                      for p in (base / "conf").rglob("*")) == conf_before
               and sorted(str(p.relative_to(proj_root))
                           for p in proj_root.rglob("*")) == tree_before)
+
+        # ---- status-comment workflow (issue #30, comment slice) -----------
+        # Black-box tests for the optional explicit comment mode. Preview
+        # never writes and never applies implicitly; apply recomputes the
+        # plan from fresh facts, performs at most the one allowed POST or
+        # PATCH of the managed comment, and records a private pending then
+        # terminal JSONL receipt. The stub gh above serves GET user and GET
+        # the issue comments from the private state file and performs only
+        # the two allowed comment writes; no real provider is contacted.
+        ACTOR_ID = 444001
+        ACTOR_LOGIN = "unio-release-actor"
+        OTHER_ID = 777001
+        OTHER_LOGIN = "octo-contributor"
+        CONTRIB_NOTE = "UNIQUE-UNRELATED-COMMENT-TEXT-555555"
+        CMARK = "<!-- unio:status-comment v1 -->"
+        EP_COMMENTS_GET = (
+            f"repos/{TRK_REPO}/issues/{TRK_ISSUE}/comments?per_page=100")
+        EP_COMMENTS_POST = f"repos/{TRK_REPO}/issues/{TRK_ISSUE}/comments"
+
+        def comment_item(cid, body, uid=ACTOR_ID, login=ACTOR_LOGIN,
+                         issue_url=None):
+            return {"id": cid, "body": body,
+                    "user": {"id": uid, "login": login},
+                    "issue_url": issue_url or (
+                        f"https://api.github.com/repos/{TRK_REPO}/issues/"
+                        f"{TRK_ISSUE}"),
+                    "created_at": "2026-02-01T00:00:00Z",
+                    "updated_at": "2026-02-01T00:00:00Z"}
+
+        def set_gh_state(comments=(), mode="ok", user_id=ACTOR_ID):
+            gh_state.write_text(json.dumps({
+                "user": {"id": user_id, "login": ACTOR_LOGIN},
+                "comments": list(comments), "next_id": 555100,
+                "mode": mode}), encoding="utf-8")
+
+        def read_gh_state():
+            return json.loads(gh_state.read_text(encoding="utf-8"))
+
+        def reset_writes_log():
+            gh_writes_log.write_text("", encoding="utf-8")
+
+        def writes_log_lines():
+            if not gh_writes_log.exists():
+                return []
+            return [json.loads(line) for line in
+                    gh_writes_log.read_text(encoding="utf-8").splitlines() if line]
+
+        def comment_fixtures(comments, **kw):
+            set_gh_fixtures(release_item(), commit_item(),
+                           issue_item(comments=comments, **kw))
+
+        def call_endpoint(call):
+            for arg in reversed(call):
+                if arg.startswith("-") or arg == "api":
+                    continue
+                if arg == "user" or arg.startswith("repos/") \
+                        or arg.startswith("/repos/"):
+                    return arg.lstrip("/")
+            return None
+
+        def call_method(call):
+            return call[call.index("--method") + 1] if "--method" in call else None
+
+        def comment_issue_number(doc):
+            issue = doc.get("issue")
+            if isinstance(issue, dict):
+                return issue.get("number")
+            for key in ("issue_number", "issue", "number"):
+                if key in doc:
+                    return doc[key]
+            return None
+
+        def private_leaks(text):
+            for value in (str(ACTOR_ID), str(OTHER_ID), ACTOR_LOGIN, OTHER_LOGIN,
+                          "987654321", "13579", "111002", "https://api.github.com",
+                          CONTRIB_SECRET, CONTRIB_NOTE, str(base)):
+                if value in text:
+                    return value
+            return None
+
+        def cargs(passed=None, total=None):
+            args = ["--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30"]
+            if passed is not None:
+                args += ["--gate-revision", TRK_SHA, "--passed", str(passed)]
+                if total is not None:
+                    args += ["--total", str(total)]
+            return args
+
+        def cpreview(*args, codes=(0,), extra=None):
+            return track("--comment", *args, codes=codes, extra=extra)
+
+        def capply(*args, codes=(0,), extra=None):
+            return run([unio_bin, "track", "apply", "--comment", *args],
+                       codes=codes, extra=track_env(extra))
+
+        def receipt_lines(path):
+            text = path.read_text(encoding="utf-8")
+            return [json.loads(line) for line in text.splitlines() if line], text
+
+        # ---- comment preview: add, no writes, exact read shape -------------
+        set_gh_state([])
+        comment_fixtures(0)
+        reset_gh_log()
+        reset_writes_log()
+        cp = cpreview(*cargs(), "--json")
+        doc = json.loads(cp.stdout)
+        check("comment preview reports state preview with action add",
+              doc["state"] == "preview" and doc["action"] == "add")
+        check("comment preview success fields name repo and issue",
+              doc["repo"] == TRK_REPO and comment_issue_number(doc) == TRK_ISSUE)
+        plan_plain = doc["plan_sha256"]
+        body_plain = doc["proposed_body"]
+        check("comment plan digest is full lowercase sha256",
+              re.fullmatch(r"[0-9a-f]{64}", plan_plain) is not None)
+        check("proposed comment starts with the exact managed marker",
+              body_plain.splitlines()[0] == CMARK)
+        check("proposed comment is distinct from the legacy body marker",
+              "<!-- unio:tracking" not in body_plain)
+        check("proposed body carries release, commit, issue and unknown counts",
+              TRK_TAG in body_plain and TRK_SHA in body_plain
+              and "#30" in body_plain and "unknown" in body_plain.lower())
+        calls = gh_log_lines()
+        check("comment preview reads exactly the five comment-mode facts",
+              len(calls) == 5
+              and sorted(call_endpoint(c) for c in calls)
+              == sorted([EP_RELEASE, EP_COMMIT, EP_ISSUE, "user", EP_COMMENTS_GET]))
+        check("comment preview reads are explicit github.com GETs",
+              all(call_method(c) == "GET" and "--hostname" in c
+                  and c[c.index("--hostname") + 1] == "github.com" for c in calls))
+        check("comment preview never writes and never applies implicitly",
+              writes_log_lines() == [])
+        check("comment preview leaks no ids, prose, paths or upstream output",
+              private_leaks(cp.stdout + cp.stderr) is None)
+        cp = cpreview(*cargs(), "--json")
+        doc = json.loads(cp.stdout)
+        check("comment preview is deterministic for identical inputs",
+              doc["plan_sha256"] == plan_plain
+              and doc["proposed_body"] == body_plain)
+        cp = cpreview(*cargs(3, 5), "--json")
+        doc = json.loads(cp.stdout)
+        body_35 = doc["proposed_body"]
+        plan_35 = doc["plan_sha256"]
+        check("operator counts reach the proposed comment body",
+              "3/5" in body_35 and doc["action"] == "add")
+        check("operator counts change the plan digest",
+              plan_35 != plan_plain and body_35 != body_plain)
+        cp = cpreview(*cargs(5, 5), "--json")
+        doc = json.loads(cp.stdout)
+        body_55 = doc["proposed_body"]
+        plan_55 = doc["plan_sha256"]
+        check("different counts give a different body and digest",
+              "5/5" in body_55 and body_55 != body_35 and plan_55 != plan_35)
+        cp = cpreview(*cargs(3, 5))
+        # Leading display indentation is ignored; the proposed lines must
+        # appear exactly, one output line each.
+        out_lines = [line.lstrip() for line in cp.stdout.splitlines()]
+        check("human comment preview shows destination, action, comment and digest",
+              all(line in out_lines for line in body_35.splitlines())
+              and plan_35 in cp.stdout
+              and TRK_REPO in cp.stdout and "add" in cp.stdout.lower())
+        check("human comment preview leaks nothing private",
+              private_leaks(cp.stdout + cp.stderr) is None)
+
+        # ---- comment mode: options are validated before any gh call --------
+        reset_gh_log()
+        cp = cpreview("--repo", TRK_REPO, codes=(2,))
+        check("comment preview without required options prints usage",
+              "usage" in cp.stderr and gh_log_lines() == [])
+        reset_gh_log()
+        cp = cpreview(*cargs(), "--bogus", "x", codes=(2,))
+        check("unknown comment option refused before gh",
+              "unknown argument '--bogus'" in cp.stderr and gh_log_lines() == [])
+        reset_gh_log()
+        cp = cpreview(*cargs(3), codes=(2,))
+        check("partial gate option set refused on comment preview",
+              "must be supplied together" in cp.stderr and gh_log_lines() == [])
+        cp = run([unio_bin, "track", "apply"], codes=(2,), extra=track_env())
+        check("track apply without options prints usage", "usage" in cp.stderr)
+        reset_gh_log()
+        cp = capply(*cargs(), codes=(2,))
+        check("apply without --confirm and --receipt refused before gh",
+              "usage" in cp.stderr and gh_log_lines() == [])
+        reset_gh_log()
+        cp = capply(*cargs(), "--confirm", "b" * 64, codes=(2,))
+        check("apply without --receipt refused before gh",
+              "usage" in cp.stderr and gh_log_lines() == [])
+        reset_gh_log()
+        cp = capply(*cargs(), "--receipt", str(base / "comment-receipt-x.jsonl"),
+                    codes=(2,))
+        check("apply without --confirm refused before gh",
+              "usage" in cp.stderr and gh_log_lines() == [])
+        reset_gh_log()
+        cp = capply("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                    "--passed", "3", codes=(2,))
+        check("partial gate option set refused on apply",
+              "must be supplied together" in cp.stderr and gh_log_lines() == [])
+        for label, bad in (("short", "abcd"), ("uppercase", "A" * 64),
+                           ("non-hex", "z" * 64)):
+            reset_gh_log()
+            cp = capply(*cargs(), "--confirm", bad,
+                        "--receipt", str(base / "comment-receipt-x.jsonl"),
+                        codes=(1,))
+            check(f"malformed --confirm refused before gh: {label}",
+                  gh_log_lines() == [])
+        reset_gh_log()
+        cp = cpreview("--repo", TRK_REPO, "--release", "v1 0", "--issue", "30",
+                      codes=(1,))
+        check("existing tag validation unchanged in comment mode",
+              "safe git tag name" in cp.stderr and gh_log_lines() == [])
+
+        # ---- comment mode: canonical remote facts are validated ------------
+        reset_writes_log()
+        comment_fixtures(0, repo="other/repo")
+        cp = cpreview(*cargs(), codes=(1,))
+        check("noncanonical issue repository_url refused without a write",
+              writes_log_lines() == [] and "Traceback" not in cp.stderr)
+        reset_writes_log()
+        comment_fixtures(0, number=31)
+        cp = cpreview(*cargs(), codes=(1,))
+        check("issue response naming another number refused",
+              writes_log_lines() == [])
+        reset_writes_log()
+        comment_fixtures(0, user_id="111002")
+        cp = cpreview(*cargs(), codes=(1,))
+        check("issue user id that is not a positive integer refused",
+              writes_log_lines() == [])
+        reset_writes_log()
+        comment_fixtures(0, issue_id="987654321")
+        cp = cpreview(*cargs(), codes=(1,))
+        check("issue id that is not a positive integer refused",
+              writes_log_lines() == [])
+        reset_writes_log()
+        set_gh_state([comment_item(555002, CONTRIB_NOTE, uid=OTHER_ID,
+                                   login=OTHER_LOGIN)])
+        comment_fixtures(5)
+        cp = cpreview(*cargs(), codes=(1,))
+        check("comment count mismatch refused", writes_log_lines() == [])
+        reset_writes_log()
+        set_gh_state([comment_item(600000 + i, f"note {i}\n", uid=OTHER_ID,
+                                   login=OTHER_LOGIN) for i in range(100)])
+        comment_fixtures(100)
+        cp = cpreview(*cargs(), codes=(1,))
+        check("at least 100 comments refused as possibly truncated",
+              writes_log_lines() == [])
+
+        # ---- comment mode: only Unio's own managed comment counts ---------
+        reset_writes_log()
+        set_gh_state([comment_item(555000, body_35), comment_item(555002, body_35)])
+        comment_fixtures(2)
+        cp = cpreview(*cargs(3, 5), codes=(1,))
+        check("duplicate managed comments refused as ambiguous",
+              writes_log_lines() == [] and "Traceback" not in cp.stderr)
+        reset_writes_log()
+        set_gh_state([comment_item(555000, body_35, uid=OTHER_ID,
+                                   login=OTHER_LOGIN)])
+        comment_fixtures(1)
+        cp = cpreview(*cargs(3, 5), codes=(1,))
+        check("managed comment belonging to another user refused",
+              writes_log_lines() == [])
+        for label, marker_body in (
+                ("added prose on the marker line",
+                 CMARK + " and some added prose\nsecond line\n"),
+                ("truncated marker line", "<!-- unio:status-comment v1\nrest\n"),
+                ("newer marker version",
+                 "<!-- unio:status-comment v2 -->\nrest\n")):
+            reset_writes_log()
+            set_gh_state([comment_item(555000, marker_body)])
+            comment_fixtures(1)
+            cp = cpreview(*cargs(), codes=(1,))
+            check(f"noncanonical managed comment refused: {label}",
+                  writes_log_lines() == [] and "Traceback" not in cp.stderr)
+        reset_writes_log()
+        set_gh_state([comment_item(555000, body_35 + "\nhand-edited tail\n")])
+        comment_fixtures(1)
+        cp = cpreview(*cargs(3, 5), codes=(1,))
+        check("own comment with edited prose is never edited (refused)",
+              writes_log_lines() == [])
+        reset_writes_log()
+        comment_fixtures(0, state="closed")
+        cp = cpreview(*cargs(), codes=(1,))
+        check("closed issue refused in comment mode", writes_log_lines() == [])
+        reset_writes_log()
+        pr = issue_item(comments=0)
+        pr["json"]["pull_request"] = {
+            "url": f"https://github.com/{TRK_REPO}/pull/30"}
+        set_gh_fixtures(release_item(), commit_item(), pr)
+        cp = cpreview(*cargs(), codes=(1,))
+        check("pull request refused in comment mode", writes_log_lines() == [])
+        reset_writes_log()
+        set_gh_state([])
+        comment_fixtures(0, body=f"notes\n{trk_marker('3/5')}\n")
+        cp = cpreview(*cargs(3, 5), "--json")
+        doc = json.loads(cp.stdout)
+        check("legacy issue-body marker is not a comment-mode marker",
+              doc["action"] == "add" and writes_log_lines() == [])
+
+        # ---- apply: create the managed comment, readback, then no-op ------
+        set_gh_state([])
+        comment_fixtures(0)
+        cp = cpreview(*cargs(3, 5), "--json")
+        doc = json.loads(cp.stdout)
+        plan_add = doc["plan_sha256"]
+        body_add = doc["proposed_body"]
+        check("comment preview before the first apply proposes add",
+              doc["action"] == "add" and doc["state"] == "preview")
+        receipt = base / "comment-receipt-create.jsonl"
+        reset_gh_log()
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", plan_add, "--receipt", str(receipt),
+                    "--json")
+        doc = json.loads(cp.stdout)
+        check("apply reports the created comment",
+              doc["state"] == "applied" and doc["action"] == "add"
+              and doc["repo"] == TRK_REPO
+              and comment_issue_number(doc) == TRK_ISSUE
+              and doc["plan_sha256"] == plan_add)
+        gets = {call_endpoint(c) for c in gh_log_lines()
+                if call_method(c) == "GET"}
+        check("apply re-reads exactly the five comment-mode facts",
+              gets == {EP_RELEASE, EP_COMMIT, EP_ISSUE, "user", EP_COMMENTS_GET})
+        writes = writes_log_lines()
+        check("apply performs exactly one POST to the issue comments",
+              len(writes) == 1 and writes[0]["method"] == "POST"
+              and call_endpoint(writes[0]["argv"]) == EP_COMMENTS_POST)
+        wargv = writes[0]["argv"]
+        check("the POST is an explicit github.com write streaming stdin",
+              "--hostname" in wargv
+              and wargv[wargv.index("--hostname") + 1] == "github.com"
+              and "--input" in wargv and wargv[wargv.index("--input") + 1] == "-")
+        payload = json.loads(writes[0]["stdin"])
+        check("the POST payload carries only the generated comment body",
+              set(payload) == {"body"} and payload["body"] == body_add)
+        # The apply output deliberately omits the raw comment id; the synced
+        # private applied receipt is the authoritative place for it.
+        lines, receipt_text = receipt_lines(receipt)
+        applied = [rec for rec in lines if rec.get("state") == "applied"]
+        check("the applied receipt carries the one verified comment id",
+              len(applied) == 1
+              and isinstance(applied[0].get("comment_id"), int)
+              and applied[0]["comment_id"] > 0)
+        verified_id = applied[0]["comment_id"]
+        store = read_gh_state()
+        created = [c for c in store["comments"] if c["id"] == verified_id]
+        check("the receipt id identifies the only comment the POST created",
+              len(created) == 1 and len(store["comments"]) == 1
+              and created[0]["body"] == body_add
+              and created[0]["user"]["id"] == ACTOR_ID)
+        check("the stub reply comment carries the canonical repos/ issue url",
+              created[0]["issue_url"]
+              == f"https://api.github.com/repos/{TRK_REPO}/issues/{TRK_ISSUE}")
+        check("stdout, stderr and the json result omit the comment id",
+              "comment_id" not in doc and "comment_id" not in cp.stdout
+              and "comment_id" not in cp.stderr
+              and str(verified_id) not in cp.stdout + cp.stderr)
+        all_logged = (gh_log.read_text(encoding="utf-8")
+                      + gh_writes_log.read_text(encoding="utf-8"))
+        check("confirmation digest and receipt path are never sent remotely",
+              plan_add not in all_logged and str(receipt) not in all_logged)
+        check("apply output leaks no ids, prose, paths or upstream output",
+              private_leaks(cp.stdout + cp.stderr) is None)
+        st = os.stat(receipt)
+        lines, receipt_text = receipt_lines(receipt)
+        check("receipt is a new private regular JSONL file",
+              receipt.is_file() and st.st_mode & 0o777 == 0o600)
+        check("receipt records pending then applied",
+              len(lines) >= 2 and lines[0].get("state") == "pending"
+              and lines[-1].get("state") == "applied")
+        check("receipt leaks no ids, prose, paths or upstream output",
+              private_leaks(receipt_text) is None)
+        comment_fixtures(1)
+        cp = cpreview(*cargs(3, 5), "--json")
+        doc = json.loads(cp.stdout)
+        check("new preview after create sees the current managed comment",
+              doc["action"] == "none" and doc["state"] == "preview"
+              and doc.get("proposed_body") in (None, body_add))
+        receipt2 = base / "comment-receipt-unchanged.jsonl"
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", doc["plan_sha256"],
+                    "--receipt", str(receipt2), "--json")
+        doc2 = json.loads(cp.stdout)
+        check("apply of a current comment is unchanged with no remote write",
+              doc2["state"] == "unchanged" and doc2["action"] == "none"
+              and writes_log_lines() == [])
+        lines, _ = receipt_lines(receipt2)
+        check("unchanged receipt ends in the unchanged state",
+              lines and lines[-1].get("state") == "unchanged")
+
+        # ---- apply: replace only the own stale comment, preserve the rest --
+        set_gh_state([comment_item(555000, body_35),
+                     comment_item(555001, CONTRIB_NOTE, uid=OTHER_ID,
+                                  login=OTHER_LOGIN)])
+        comment_fixtures(2)
+        cp = cpreview(*cargs(5, 5), "--json")
+        doc = json.loads(cp.stdout)
+        check("stale own comment proposes a replace",
+              doc["action"] == "replace" and doc["state"] == "preview")
+        plan_rep = doc["plan_sha256"]
+        receipt3 = base / "comment-receipt-replace.jsonl"
+        reset_gh_log()
+        reset_writes_log()
+        cp = capply(*cargs(5, 5), "--confirm", plan_rep, "--receipt", str(receipt3),
+                    "--json")
+        doc = json.loads(cp.stdout)
+        check("apply replaces the stale comment",
+              doc["state"] == "applied" and doc["action"] == "replace")
+        writes = writes_log_lines()
+        check("apply performs exactly one PATCH of the managed comment",
+              len(writes) == 1 and writes[0]["method"] == "PATCH"
+              and call_endpoint(writes[0]["argv"])
+              == f"repos/{TRK_REPO}/issues/comments/555000")
+        payload = json.loads(writes[0]["stdin"])
+        check("the PATCH payload carries only the new generated comment",
+              set(payload) == {"body"} and payload["body"] == body_55)
+        state = read_gh_state()
+        by_id = {c["id"]: c for c in state["comments"]}
+        check("the managed comment now carries the new body",
+              by_id[555000]["body"] == body_55)
+        check("unrelated comments and prose are never edited",
+              by_id[555001]["body"] == CONTRIB_NOTE
+              and len(state["comments"]) == 2)
+        lines, receipt_text = receipt_lines(receipt3)
+        check("replace receipt records pending then applied",
+              len(lines) >= 2 and lines[0].get("state") == "pending"
+              and lines[-1].get("state") == "applied"
+              and private_leaks(receipt_text) is None)
+        check("replace output leaks no ids, prose, paths or upstream output",
+              private_leaks(cp.stdout + cp.stderr) is None)
+        cp = cpreview(*cargs(5, 5), "--json")
+        check("new preview after replace is current",
+              json.loads(cp.stdout)["action"] == "none")
+
+        # ---- apply: stale plans are refused before any mutation ------------
+        set_gh_state([])
+        comment_fixtures(0)
+        cp = cpreview(*cargs(3, 5), "--json")
+        plan_stale = json.loads(cp.stdout)["plan_sha256"]
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", "a" * 64,
+                    "--receipt", str(base / "comment-receipt-wrong.jsonl"),
+                    codes=(1,))
+        check("well-formed but wrong confirmation refused without a write",
+              writes_log_lines() == [])
+        reset_writes_log()
+        comment_fixtures(0, body="edited prose while applying\n",
+                         updated="2026-02-09T08:00:00Z")
+        cp = capply(*cargs(3, 5), "--confirm", plan_stale,
+                    "--receipt", str(base / "comment-receipt-drift.jsonl"),
+                    codes=(1,))
+        check("issue drift between preview and apply refused before mutation",
+              writes_log_lines() == [])
+        reset_writes_log()
+        set_gh_state([], user_id=444002)
+        comment_fixtures(0)
+        cp = capply(*cargs(3, 5), "--confirm", plan_stale,
+                    "--receipt", str(base / "comment-receipt-actor.jsonl"),
+                    codes=(1,))
+        check("actor change between preview and apply refused before mutation",
+              writes_log_lines() == [])
+        reset_writes_log()
+        set_gh_state([comment_item(555000, body_35)])
+        comment_fixtures(1)
+        cp = cpreview(*cargs(5, 5), "--json")
+        plan_comment = json.loads(cp.stdout)["plan_sha256"]
+        state = read_gh_state()
+        state["comments"][0]["body"] = body_55
+        gh_state.write_text(json.dumps(state), encoding="utf-8")
+        cp = capply(*cargs(5, 5), "--confirm", plan_comment,
+                    "--receipt", str(base / "comment-receipt-comment.jsonl"),
+                    codes=(1,))
+        check("previous comment changed between preview and apply refused",
+              writes_log_lines() == [])
+        reset_writes_log()
+        set_gh_state([])
+        comment_fixtures(0)
+        cp = capply(*cargs(5, 5), "--confirm", plan_stale,
+                    "--receipt", str(base / "comment-receipt-counts.jsonl"),
+                    codes=(1,))
+        check("counts differing from the confirmed plan refused",
+              writes_log_lines() == [])
+
+        # ---- apply: uncertain writes end Unknown, never replayed -----------
+        for label, mode in (("gh transport failure", "fail"),
+                            ("unparseable post reply", "ambiguous"),
+                            ("post reply with a different body", "wrong_body"),
+                            ("post reply from another author", "wrong_author")):
+            set_gh_state([], mode=mode)
+            comment_fixtures(0)
+            cp = cpreview(*cargs(3, 5), "--json")
+            plan_u = json.loads(cp.stdout)["plan_sha256"]
+            receipt_u = base / f"comment-receipt-unknown-{mode}.jsonl"
+            reset_writes_log()
+            cp = capply(*cargs(3, 5), "--confirm", plan_u,
+                        "--receipt", str(receipt_u), codes=(1, 2))
+            check(f"uncertain comment write reported as unknown: {label}",
+                  ("unknown" in (cp.stdout + cp.stderr).lower()
+                   or "uncertain" in (cp.stdout + cp.stderr).lower())
+                  and "Traceback" not in cp.stderr)
+            check(f"uncertain comment write never replays: {label}",
+                  len(writes_log_lines()) == 1)
+            lines, receipt_text = receipt_lines(receipt_u)
+            check(f"uncertain receipt records pending then unknown: {label}",
+                  lines and lines[0].get("state") == "pending"
+                  and lines[-1].get("state") == "unknown"
+                  and all("comment_id" not in rec for rec in lines)
+                  and private_leaks(receipt_text) is None)
+
+        # ---- apply: a receipt file is created new, never reused ------------
+        set_gh_state([])
+        comment_fixtures(0)
+        cp = cpreview(*cargs(3, 5), "--json")
+        plan_reuse = json.loads(cp.stdout)["plan_sha256"]
+        reused = base / "comment-receipt-reused.jsonl"
+        reused.write_text("sentinel never overwritten\n", encoding="utf-8")
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", plan_reuse, "--receipt", str(reused),
+                    codes=(1,))
+        check("an existing receipt file is refused, never reused",
+              reused.read_text(encoding="utf-8") == "sentinel never overwritten\n"
+              and writes_log_lines() == [])
+
+        # ---- the plain tracking preview is unchanged by the feature --------
+        set_gh_state([])
+        comment_fixtures(0)
+        reset_gh_log()
+        cp = track("--repo", TRK_REPO, "--release", TRK_TAG, "--issue", "30",
+                   "--json")
+        calls = gh_log_lines()
+        check("preview without --comment still reads only the three legacy facts",
+              len(calls) == 3
+              and sorted(call_endpoint(c) for c in calls)
+              == sorted([EP_RELEASE, EP_COMMIT, EP_ISSUE]))
+
+        # ---- comment-mode guards for the separately corrected runtime ------
+        # Short black-box regression checks for the update guards that the
+        # runtime correction (TRACK-COMMENT follow-up) adds on top of the
+        # implementation. Every refusal guard must hold without a single
+        # remote write: none of these cases may mutate.
+
+        # Help: the track usage and the help listing must each carry exactly
+        # one preview --comment entry and one apply --comment entry.
+        cp = run([unio_bin, "track"], codes=(2,))
+        check("track usage shows a single preview --comment entry",
+              cp.stderr.count("track preview --comment") == 1)
+        check("track usage shows a single apply --comment entry",
+              cp.stderr.count("track apply --comment") == 1)
+        cp = run([unio_bin, "help"], codes=(0,))
+        check("help lists a single track preview --comment entry",
+              cp.stdout.count("track preview --comment") == 1)
+        check("help lists a single track apply --comment entry",
+              cp.stdout.count("track apply --comment") == 1)
+
+        # A managed comment that lives on a foreign issue (its issue_url
+        # names another issue) is not this issue's managed comment.
+        reset_writes_log()
+        set_gh_state([comment_item(
+            555000, body_35,
+            issue_url=f"https://api.github.com/repos/{TRK_REPO}/issues/31")])
+        comment_fixtures(1)
+        cp = cpreview(*cargs(3, 5), codes=(1,))
+        check("managed comment with a foreign issue_url refused without a write",
+              writes_log_lines() == [] and "Traceback" not in cp.stderr)
+
+        # Repeated comment ids on one page cannot identify one comment.
+        reset_writes_log()
+        set_gh_state([comment_item(555000, CONTRIB_NOTE, uid=OTHER_ID,
+                                  login=OTHER_LOGIN),
+                      comment_item(555000, "another note\n", uid=OTHER_ID,
+                                   login=OTHER_LOGIN)])
+        comment_fixtures(2)
+        cp = cpreview(*cargs(), codes=(1,))
+        check("repeated comment ids refused without a write",
+              writes_log_lines() == [] and "Traceback" not in cp.stderr)
+
+        # A canonical managed body that names another issue or repository
+        # is not a managed comment of this issue.
+        reset_writes_log()
+        foreign_body = "\n".join([
+            CMARK,
+            "Unio status comment for issue #31 in other/repo.",
+            f"Tracked release: {TRK_TAG} (revision {TRK_SHA}).",
+            "Unio gate checks: 3/5 passed (operator-reported)."])
+        set_gh_state([comment_item(555000, foreign_body)])
+        comment_fixtures(1)
+        cp = cpreview(*cargs(3, 5), codes=(1,))
+        check("canonical body naming another issue or repository refused",
+              writes_log_lines() == [] and "Traceback" not in cp.stderr)
+
+        # A comment-only updated_at change on Unio's own managed comment
+        # (the issue's own updated_at and body unchanged) must still stale
+        # a previously confirmed plan; the contract binds the managed
+        # comment's id, body and updated_at, not other contributors'
+        # comments.
+        set_gh_state([comment_item(555001, body_plain)])
+        comment_fixtures(1)
+        cp = cpreview(*cargs(3, 5), "--json")
+        doc = json.loads(cp.stdout)
+        plan_comment_ts = doc["plan_sha256"]
+        check("managed comment from an uncounted status previews as replace",
+              doc["action"] == "replace" and doc["state"] == "preview")
+        state = read_gh_state()
+        state["comments"][0]["updated_at"] = "2026-02-01T12:00:00Z"
+        gh_state.write_text(json.dumps(state), encoding="utf-8")
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", plan_comment_ts,
+                    "--receipt", str(base / "comment-receipt-comment-ts.jsonl"),
+                    codes=(1,))
+        check("managed comment updated_at change stales the confirmed plan",
+              writes_log_lines() == []
+              and "confirmation digest" in cp.stderr)
+        state = read_gh_state()
+        check("stale refusal mutates nothing and is no silent no-op",
+              len(state["comments"]) == 1
+              and state["comments"][0]["id"] == 555001
+              and state["comments"][0]["body"] == body_plain
+              and state["comments"][0]["updated_at"]
+              == "2026-02-01T12:00:00Z")
+
+        # A replaced release (same tag and tag commit, different release id)
+        # must stale a previously confirmed plan.
+        set_gh_state([])
+        comment_fixtures(0)
+        cp = cpreview(*cargs(3, 5), "--json")
+        plan_release = json.loads(cp.stdout)["plan_sha256"]
+        set_gh_fixtures(release_item(release_id=24680), commit_item(),
+                        issue_item(comments=0))
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", plan_release,
+                    "--receipt", str(base / "comment-receipt-release.jsonl"),
+                    codes=(1,))
+        check("replaced release with a new release id stales the confirmed plan",
+              writes_log_lines() == [])
+
+        # An ambiguous write outcome reports the unknown status, demands a
+        # manual follow-up and attempts exactly one write.
+        set_gh_state([], mode="ambiguous")
+        comment_fixtures(0)
+        cp = cpreview(*cargs(3, 5), "--json")
+        plan_amb = json.loads(cp.stdout)["plan_sha256"]
+        receipt_amb = base / "comment-receipt-guard-ambiguous.jsonl"
+        reset_writes_log()
+        cp = capply(*cargs(3, 5), "--confirm", plan_amb,
+                    "--receipt", str(receipt_amb), codes=(1, 2))
+        out = cp.stdout + cp.stderr
+        check("ambiguous write outcome reports unknown and a manual follow-up",
+              ("unknown" in out.lower() or "uncertain" in out.lower())
+              and "manual" in out.lower()
+              and "Traceback" not in cp.stderr)
+        check("ambiguous write outcome attempts exactly one write",
+              len(writes_log_lines()) == 1)
+        lines, receipt_text = receipt_lines(receipt_amb)
+        check("ambiguous receipt ends unknown without leaking",
+              lines and lines[-1].get("state") == "unknown"
+              and private_leaks(receipt_text) is None)
 
     print(f"publication + tracking preview: {passed} checks passed")
 
