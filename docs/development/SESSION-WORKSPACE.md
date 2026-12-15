@@ -9,6 +9,44 @@ CLI session, send input and return to its files, checks and reviews. Keep the
 current dashboard as the shared interface, with a future Sessions view and
 an optional desktop window around it.
 
+## Desktop design direction
+
+Recorded on 2026-12-14 from the owner's guidance. The delivered dashboard
+keeps its own design and brand. Nothing here has shipped, and these visual
+choices do not change the implementation sequence, roadmap priority or
+grants. [Astryx components](https://astryx.atmeta.com/components) and
+[IDE and AI chat patterns](https://astryx.atmeta.com/templates) guide the
+composition as public design references, with no copied code, screenshots
+or assets.
+
+The window opens on the daily view. A left column lists the project and its
+tasks, with Needs you and Running prominent and completed work quieter. The
+center column carries the lead conversation alongside access to each worker,
+and the right column is a resizable inspector for live output, changes and
+diff, checks and review. No agent owns a permanent terminal pane. Output
+opens on demand, the target of your typing is labeled before you send, and
+read-only viewing stays visually separate from control. A new draft always
+shows its recipient, and viewing a worker never silently retargets a lead
+message.
+
+No save is promised, and one may not exist or be resumable. When a worker
+stops at a limit, the inspector shows its last confirmed checkpoint and its
+age if one exists, or says there is none and shows the last available output
+or its absence. It offers to inspect the saved work before deciding on a
+transfer. Starting anything needs separate authorization, and no restart is
+automatic.
+
+Narrow or zoomed windows focus on one pane with a clear way back and no
+horizontal page scroll. Keyboard resizing and pane navigation, visible
+focus, strong contrast and reduced motion are required. The look follows
+[BRAND.md](../BRAND.md) with the Doto identity, charcoal and light surfaces,
+a compact status square plus text, a plain X and no colored edge bars.
+
+The prototype check is one demonstration. Open the window and within a
+minute identify what needs your attention, type a draft to the lead, inspect
+that worker's changes, and return with the same draft, focus and recipient.
+That is the desired experience, not the current reality.
+
 ## One engine, several entry points
 
 The CLI, local browser and any future desktop app should use the same task

@@ -13,6 +13,9 @@ green, red and yellow on map nodes, with a textual legend. Surfaces, controls an
 selection remain neutral. Exact host terminal theme colors are not inspected.
 The sections below preserve the earlier UX proposal and prototype context.
 
+Current desktop visual choices are recorded in the
+[interactive session workspace](development/SESSION-WORKSPACE.md).
+
 ## Future visual milestone: Marathon direction
 
 Owner-selected on 2026-10-08 from supplied Marathon UI screenshots, including
