@@ -44,15 +44,64 @@ decision - against the issue body only, because posting a comment never
 updates that body - missing or unreadable or duplicated markers are
 refused as ambiguous, and no remote body text, previous marker text,
 account id, path, URL or authentication data is ever copied into the human
-output. This is a first slice, not a full delivery of issue #30.
+output. The plain preview is the first slice of issue #30 and stays
+exactly as it is, including its GETs, its output and the manual body
+marker; nothing below changes it.
+
+The optional, explicitly confirmed status-comment workflow is the second
+part of issue #30. `unio track preview --comment ...` and `unio track
+apply --comment ... --confirm DIGEST --receipt PATH` manage exactly one
+status comment on the issue: its unique first line is exactly
+`<!-- unio:status-comment v1 -->` - distinct from the legacy issue-body
+marker - followed by a deterministic body built only from the validated
+release, commit, issue number and the explicitly operator-reported counts
+(unknown when absent). Comment mode reads the same three facts plus the
+authenticated `user` and one page of the issue's comments (per_page=100);
+it validates the canonical issue.repository_url, the positive integer
+issue and user ids and the exact issue number to avoid redirects, and
+every listed comment must carry the canonical issue url of the target
+issue, a unique positive id, an author id, a text body and an updated_at
+timestamp. It refuses comment-count mismatches, one hundred comments or
+more, duplicated markers, managed comments that belong to another author,
+canonical-looking marked bodies naming a different issue or repository,
+and malformed or noncanonical bodies (including added prose), and never
+touches the issue description, unrelated comments or any contributor
+prose.
+
+Preview computes a plan digest (sha256) binding the target repository, the
+issue identity, the actor, the issue's updated_at and body digest, the
+immutable release (its positive id and published_at included, so a
+recreated release invalidates any prior confirmation), the tag commit, the
+reported counts, the previous managed comment's id, updated_at, body and
+version (or its absence) and the exact proposed bytes. It writes nothing
+and shows the destination, the action
+(add when absent, replace when stale, none when current), the exact
+generated comment and the confirmation digest. Apply fetches the same
+facts fresh, recomputes the plan and refuses before any mutation when
+`--confirm` does not equal the full 64 lowercase hex digest of the same
+inputs and current state; `--receipt` must be a new private local JSONL
+file (exclusive 0600 create, verified as an ordinary 0600 file, synced).
+After the pending line is recorded,
+apply performs at most one confirmed gh api POST or PATCH with a JSON
+stdin containing only the body, never retries, verifies the returned id,
+author, issue URL and exact body, and appends a synced terminal line:
+applied, unchanged (action none; no remote write) or unknown (any
+uncertain remote outcome - bad reply, transport or post-write persistence
+failure - which always prints Unknown, demands a manual recheck and is
+never replayed). No
+account ids, raw upstream output, previous prose, paths or credentials
+appear in any printed output or receipt, and no cross-machine update is
+ever claimed atomic.
 
 This module is embedded into the standalone installer by
 tools/embed-tracking-preview.py.
 """
+import hashlib
 import json
 import os
 import re
 import selectors
+import stat
 import subprocess
 import sys
 import time
@@ -61,6 +110,11 @@ SCHEMA_VERSION = 1
 MAX_ARGV = 32
 USAGE = ("usage: unio track preview --repo OWNER/REPO --release TAG --issue NUMBER "
          "[--gate-revision FULL_SHA --passed N --total N] [--json]")
+USAGE_COMMENT = ("usage: unio track preview --comment --repo OWNER/REPO --release TAG "
+                 "--issue NUMBER [--gate-revision FULL_SHA --passed N --total N] [--json]")
+USAGE_APPLY = ("usage: unio track apply --comment --repo OWNER/REPO --release TAG "
+               "--issue NUMBER [--gate-revision FULL_SHA --passed N --total N] "
+               "--confirm SHA256 --receipt PATH [--json]")
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 600
 TIMEOUT_ENV = "UNIO_TRACK_TIMEOUT"
@@ -72,6 +126,11 @@ MAX_BODY_CHARS = 65536
 MAX_COUNT_DIGITS = 7
 GH_HOSTNAME = "github.com"
 GH_TIMEOUT_DEFAULT = 30
+API_BASE = "https://api.github.com/repos/"
+MAX_COMMENTS = 100
+MAX_RECEIPT_PATH = 4096
+UNKNOWN_OUTCOME = ("Unknown: the status-comment write outcome could not be verified; "
+                   "recheck the issue's comments manually and never replay this apply")
 FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 REPO_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,98}")
 ISSUE_NUMBER = re.compile(r"[1-9][0-9]{0,9}")
@@ -87,6 +146,13 @@ MARKER_FIELDS = re.compile(
     r"checks=(unknown|[0-9]{1,7}/[0-9]{1,7})$")
 AMBIGUOUS = ("the issue carries an unreadable Unio tracking marker; ambiguous "
              "markers are refused")
+# The managed status comment (issue #30, comment workflow): the marker is the
+# exact unique first line and the rest is one deterministic template.
+STATUS_MARKER = "<!-- unio:status-comment v1 -->"
+STATUS_SIGNATURE = "<!-- unio:status-comment"
+PLAN_HEX = re.compile(r"[0-9a-f]{64}")
+COMMENT_NONCANONICAL = ("the Unio status comment on this issue is malformed or "
+                        "noncanonical; it is never touched")
 PENDING = (
     "nothing is posted, edited, merged or published by this preview; applying "
     "any suggested body marker edit or comment is always a human action",
@@ -107,6 +173,10 @@ class UsageError(Exception):
     """Invalid command line."""
 
 
+class UnknownOutcome(TrackingError):
+    """A comment write whose remote outcome could not be verified."""
+
+
 def gh_timeout():
     """Whole-second gh time limit; UNIO_TRACK_TIMEOUT overrides the default."""
     raw = os.environ.get(TIMEOUT_ENV)
@@ -123,17 +193,30 @@ def gh_timeout():
 
 
 def parse_args(argv):
+    """Strict option parsing; every missing or invalid option is refused
+    here, before any gh request. The plain preview path is unchanged."""
     if len(argv) > MAX_ARGV:
         raise UsageError(f"too many arguments (bound: {MAX_ARGV})")
-    if not argv or argv[0] != "preview":
+    if not argv or argv[0] not in ("preview", "apply"):
         raise UsageError(USAGE)
+    sub = argv[0]
     values = {"--repo": None, "--release": None, "--issue": None,
-              "--gate-revision": None, "--passed": None, "--total": None}
+              "--gate-revision": None, "--passed": None, "--total": None,
+              "--confirm": None, "--receipt": None}
+    comment = False
+    seen_comment = False
     as_json = False
     seen_json = False
     i = 1
     while i < len(argv):
         arg = argv[i]
+        if arg == "--comment":
+            if seen_comment:
+                raise UsageError("duplicate option '--comment'")
+            seen_comment = True
+            comment = True
+            i += 1
+            continue
         if arg == "--json":
             if seen_json:
                 raise UsageError("duplicate option '--json'")
@@ -151,7 +234,9 @@ def parse_args(argv):
             continue
         raise UsageError(f"unknown argument '{arg}'")
     if values["--repo"] is None or values["--release"] is None or values["--issue"] is None:
-        raise UsageError(USAGE)
+        if sub == "apply":
+            raise UsageError(USAGE_APPLY)
+        raise UsageError(USAGE_COMMENT if comment else USAGE)
     gate_names = ("--gate-revision", "--passed", "--total")
     gate_values = [values[name] for name in gate_names]
     supplied = [name for name, value in zip(gate_names, gate_values) if value is not None]
@@ -161,7 +246,19 @@ def parse_args(argv):
             f"the gate options --gate-revision, --passed and --total must be supplied "
             f"together (got only: {listed})")
     gate = tuple(gate_values) if supplied else (None, None, None)
-    return values["--repo"], values["--release"], values["--issue"], gate, as_json
+    if sub == "apply":
+        if not comment:
+            raise UsageError("unio track apply works only with --comment; the "
+                             "status-comment workflow is the only apply mode")
+        if values["--confirm"] is None or values["--receipt"] is None:
+            raise UsageError(USAGE_APPLY)
+    elif values["--confirm"] is not None or values["--receipt"] is not None:
+        bad = "--confirm" if values["--confirm"] is not None else "--receipt"
+        raise UsageError(f"'{bad}' is only valid with 'unio track apply --comment'")
+    return {"sub": sub, "comment": comment, "repo": values["--repo"],
+            "release": values["--release"], "issue": values["--issue"],
+            "gate": gate, "json": as_json,
+            "confirm": values["--confirm"], "receipt": values["--receipt"]}
 
 
 def validate_repo(repo):
@@ -228,7 +325,7 @@ def validate_gate(gate):
     return gate_sha, passed, total
 
 
-def _refuse_child(child, message):
+def _refuse_child(child, message, kind=TrackingError):
     """Terminate and reap the one gh child, then refuse with message."""
     if child.poll() is None:
         child.terminate()
@@ -237,7 +334,7 @@ def _refuse_child(child, message):
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
-    raise TrackingError(message)
+    raise kind(message)
 
 
 def gh_api(endpoint, timeout, accept):
@@ -260,6 +357,9 @@ def gh_api(endpoint, timeout, accept):
     except FileNotFoundError:
         raise TrackingError("GitHub CLI (gh) is not available; the tracking preview "
                             "requires gh for read-only GET requests") from None
+    except OSError:
+        raise TrackingError("GitHub CLI (gh) could not be started; the tracking "
+                            "preview requires gh for read-only GET requests") from None
     sel = selectors.DefaultSelector()
     try:
         sel.register(child.stdout, selectors.EVENT_READ)
@@ -271,7 +371,12 @@ def gh_api(endpoint, timeout, accept):
                 _refuse_child(child, "a gh api GET request exceeded the time limit; "
                                     "refusing to continue the preview "
                                     "(no partial response is used)")
-            chunk = child.stdout.read1(CHUNK_BYTES)
+            try:
+                chunk = child.stdout.read1(CHUNK_BYTES)
+            except OSError:
+                _refuse_child(child, "a gh api GET response could not be read; "
+                                    "refusing to continue the preview "
+                                    "(no partial response is used)")
             if not chunk:
                 break
             buf += chunk
@@ -314,7 +419,92 @@ def gh_json(endpoint, timeout):
     return doc
 
 
-def fetch_release(repo, tag, timeout):
+def gh_json_list(endpoint, timeout):
+    """One read-only GET parsed as one JSON list; malformed input refused.
+
+    Deeply nested responses exhaust the parser's recursion and are refused
+    like any other malformed JSON, never with a traceback.
+    """
+    raw = gh_api(endpoint, timeout, JSON_ACCEPT)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise TrackingError("a gh api GET response was not valid UTF-8 JSON; malformed "
+                            "responses are refused") from None
+    if not isinstance(doc, list):
+        raise TrackingError("a gh api GET response was not a JSON list; malformed "
+                            "responses are refused")
+    return doc
+
+
+def gh_api_input(endpoint, method, payload, timeout):
+    """One gh api POST or PATCH to github.com with a JSON stdin payload.
+
+    Used only by the confirmed comment apply, once, with no retries. The
+    same bounds and time limits as the GETs apply; stdin carries only the
+    small prepared payload. Because the request may have reached GitHub
+    whatever happens next, any anomaly - a missing gh, a timeout, an
+    oversized reply, a nonzero exit, malformed JSON - is an uncertain
+    outcome (UnknownOutcome), never a plain refusal.
+    """
+    argv = ["gh", "api", "--hostname", GH_HOSTNAME, "--method", method,
+            "-H", f"Accept: {JSON_ACCEPT}", "--input", "-", endpoint]
+    env = dict(os.environ)
+    env["GH_PROMPT_DISABLED"] = "1"
+    try:
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=env)
+    except FileNotFoundError:
+        raise UnknownOutcome(UNKNOWN_OUTCOME) from None
+    except OSError:
+        raise UnknownOutcome(UNKNOWN_OUTCOME) from None
+    sel = selectors.DefaultSelector()
+    try:
+        try:
+            child.stdin.write(payload)
+        except OSError:
+            pass  # the child may already be gone; the outcome is read below
+        finally:
+            try:
+                child.stdin.close()
+            except OSError:
+                pass
+        sel.register(child.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not sel.select(remaining):
+                _refuse_child(child, UNKNOWN_OUTCOME, UnknownOutcome)
+            try:
+                chunk = child.stdout.read1(CHUNK_BYTES)
+            except OSError:
+                _refuse_child(child, UNKNOWN_OUTCOME, UnknownOutcome)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > MAX_RESPONSE_BYTES:
+                _refuse_child(child, UNKNOWN_OUTCOME, UnknownOutcome)
+        try:
+            child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _refuse_child(child, UNKNOWN_OUTCOME, UnknownOutcome)
+        if child.returncode != 0:
+            raise UnknownOutcome(UNKNOWN_OUTCOME)
+        try:
+            doc = json.loads(bytes(buf).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise UnknownOutcome(UNKNOWN_OUTCOME) from None
+        if not isinstance(doc, dict):
+            raise UnknownOutcome(UNKNOWN_OUTCOME)
+        return doc
+    finally:
+        sel.close()
+        child.stdout.close()
+
+
+def fetch_release(repo, tag, timeout, comment=False):
     doc = gh_json(f"repos/{repo}/releases/tags/{tag}", timeout)
     draft = doc.get("draft")
     if draft is not True and draft is not False:
@@ -328,7 +518,18 @@ def fetch_release(repo, tag, timeout):
                             "the tracking preview only reports published releases")
     if doc.get("tag_name") != tag:
         raise TrackingError("the release response is malformed: it reports a different tag")
-    return {"tag": tag, "draft": False, "published": True}
+    facts = {"tag": tag, "draft": False, "published": True}
+    if comment:
+        # Comment mode only: the release identity is bound into the plan
+        # digest so a deleted and recreated release invalidates any prior
+        # confirmation. The plain preview is unchanged.
+        release_id = _positive_int(doc.get("id"))
+        if release_id is None:
+            raise TrackingError("the release response is malformed: no positive "
+                                "release id")
+        facts["id"] = release_id
+        facts["published_at"] = published
+    return facts
 
 
 def fetch_tag_commit(repo, tag, timeout):
@@ -350,8 +551,15 @@ def fetch_tag_commit(repo, tag, timeout):
     return sha
 
 
-def fetch_issue(repo, number, timeout):
-    doc = gh_json(f"repos/{repo}/issues/{number}", timeout)
+def _positive_int(value):
+    """A positive plain integer (booleans excluded); anything else is None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _issue_body(doc, number):
+    """The shared issue checks; returns the validated body text."""
     if doc.get("number") != number:
         raise TrackingError("the issue response is malformed: it reports a different issue")
     state = doc.get("state")
@@ -372,6 +580,105 @@ def fetch_issue(repo, number, timeout):
         raise TrackingError(f"the issue body exceeds the input bound ({MAX_BODY_CHARS} "
                             "characters); unbounded input is refused")
     return body
+
+
+def fetch_issue(repo, number, timeout):
+    doc = gh_json(f"repos/{repo}/issues/{number}", timeout)
+    return _issue_body(doc, number)
+
+
+def fetch_issue_comment(repo, number, timeout):
+    """The comment-mode issue facts: the same checks plus identity fields.
+
+    The canonical repository_url, the positive integer ids and the exact
+    issue number catch redirected or cross-repository responses.
+    """
+    doc = gh_json(f"repos/{repo}/issues/{number}", timeout)
+    body = _issue_body(doc, number)
+    if doc.get("repository_url") != API_BASE + repo:
+        raise TrackingError("the issue response does not carry the canonical repository "
+                            "url of the requested repository; redirected or mismatched "
+                            "responses are refused")
+    issue_id = _positive_int(doc.get("id"))
+    if issue_id is None:
+        raise TrackingError("the issue response is malformed: no positive issue id")
+    author = doc.get("user")
+    author_id = _positive_int(author.get("id")) if isinstance(author, dict) else None
+    if author_id is None:
+        raise TrackingError("the issue response is malformed: no positive author id")
+    updated = doc.get("updated_at")
+    if not isinstance(updated, str) or not updated:
+        raise TrackingError("the issue response is malformed: no updated_at timestamp")
+    count = doc.get("comments")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise TrackingError("the issue response is malformed: no comment count")
+    if count >= MAX_COMMENTS:
+        raise TrackingError(f"issue #{number} carries {count} comments; the status-comment "
+                            f"workflow reads one page of at most {MAX_COMMENTS} comments "
+                            "and refuses issues at or beyond that bound")
+    return {"id": issue_id, "author_id": author_id, "updated_at": updated,
+            "comments": count, "body": body}
+
+
+def fetch_user(timeout):
+    """The authenticated account id; the login is never kept or printed."""
+    doc = gh_json("user", timeout)
+    actor_id = _positive_int(doc.get("id"))
+    if actor_id is None:
+        raise TrackingError("the authenticated user response is malformed: no positive "
+                            "account id; the status-comment workflow is refused")
+    return actor_id
+
+
+def fetch_comment_list(repo, number, timeout):
+    """One page of issue comments with every entry validated; fail closed
+    on a page that cannot prove completeness. Each listed comment must
+    carry the canonical issue url of the target issue, a unique positive
+    id, an author id, a text body and an updated_at timestamp; a mismatch
+    or an ambiguity is refused before any write is considered."""
+    doc = gh_json_list(f"repos/{repo}/issues/{number}/comments?per_page=100", timeout)
+    if len(doc) >= MAX_COMMENTS:
+        raise TrackingError(f"the issue comments page holds {len(doc)} entries; one page "
+                            "cannot prove completeness and the status-comment workflow "
+                            "is refused")
+    expected_url = f"{API_BASE}{repo}/issues/{number}"
+    comments = []
+    seen = set()
+    for entry in doc:
+        if not isinstance(entry, dict):
+            raise TrackingError("the issue comments response is malformed: not a list "
+                                "of objects")
+        cid = _positive_int(entry.get("id"))
+        if cid is None:
+            raise TrackingError("the issue comments response is malformed: no positive "
+                                "comment id")
+        if cid in seen:
+            raise TrackingError("the issue comments response is malformed: a comment "
+                                "id appears more than once")
+        seen.add(cid)
+        if entry.get("issue_url") != expected_url:
+            raise TrackingError("a listed issue comment does not carry the canonical "
+                                "issue url of the target issue; mismatched comments "
+                                "are refused")
+        author = entry.get("user")
+        author_id = _positive_int(author.get("id")) if isinstance(author, dict) else None
+        if author_id is None:
+            raise TrackingError("the issue comments response is malformed: no positive "
+                                "author id")
+        body = entry.get("body")
+        if not isinstance(body, str):
+            raise TrackingError("the issue comments response is malformed: a comment "
+                                "body is missing or is not text")
+        if len(body) > MAX_BODY_CHARS:
+            raise TrackingError(f"a comment body exceeds the input bound ({MAX_BODY_CHARS} "
+                                "characters); unbounded input is refused")
+        updated = entry.get("updated_at")
+        if not isinstance(updated, str) or not updated:
+            raise TrackingError("the issue comments response is malformed: no comment "
+                                "updated_at timestamp")
+        comments.append({"id": cid, "author_id": author_id, "body": body,
+                         "updated_at": updated})
+    return comments
 
 
 def marker_line(release, revision, passed, total):
@@ -448,6 +755,430 @@ def suggested_comment(number, tag, sha, passed, total):
         marker_line(tag, sha, passed, total),
     ]
     return "\n".join(lines)
+
+
+def status_comment_body(repo, number, tag, sha, passed, total):
+    """The one deterministic managed status-comment body (issue #30).
+
+    Only validated inputs appear: repo, issue number, the release tag, the
+    exact tag commit and the explicitly operator-reported counts.
+    """
+    if passed is None:
+        checks = "unknown (no operator-reported counts)"
+    else:
+        checks = f"{passed}/{total} passed (operator-reported)"
+    return "\n".join([
+        STATUS_MARKER,
+        f"Unio status comment for issue #{number} in {repo}.",
+        f"Tracked release: {tag} (revision {sha}).",
+        f"Unio gate checks: {checks}.",
+    ])
+
+
+STATUS_ISSUE_LINE = re.compile(
+    r"Unio status comment for issue #([1-9][0-9]{0,9}) in (\S+)\.")
+STATUS_RELEASE_LINE = re.compile(
+    r"Tracked release: (\S+) \(revision ([0-9a-f]{40}|[0-9a-f]{64})\)\.")
+STATUS_CHECKS_LINE = re.compile(
+    r"Unio gate checks: unknown \(no operator-reported counts\)\."
+    r"|Unio gate checks: ([0-9]{1,7})/([0-9]{1,7}) passed \(operator-reported\)\.")
+
+
+def parse_status_body(body):
+    """The canonical fields of a managed comment body, or None.
+
+    Only the exact template parses; any other shape - added prose, a
+    missing field, a reordered line - is noncanonical and refused by the
+    caller. Unrelated comments never carry the marker signature.
+    """
+    lines = body.split("\n")
+    if len(lines) != 4 or lines[0] != STATUS_MARKER:
+        return None
+    head = STATUS_ISSUE_LINE.fullmatch(lines[1])
+    release = STATUS_RELEASE_LINE.fullmatch(lines[2])
+    checks = STATUS_CHECKS_LINE.fullmatch(lines[3])
+    if head is None or release is None or checks is None:
+        return None
+    number = int(head.group(1))
+    repo = head.group(2)
+    tag = release.group(1)
+    sha = release.group(2)
+    passed = total = None
+    if checks.group(1) is not None:
+        passed, total = int(checks.group(1)), int(checks.group(2))
+        if total < 1 or passed > total:
+            return None
+    try:
+        validate_repo(repo)
+        validate_tag(tag)
+        validate_sha(sha)
+    except TrackingError:
+        return None
+    return {"repo": repo, "number": number, "tag": tag, "sha": sha,
+            "passed": passed, "total": total}
+
+
+def resolve_managed_comment(comments, actor_id, repo, number, tag, sha,
+                            passed, total):
+    """Return (previous managed comment or None, action, proposed body).
+
+    Refuses duplicates, managed comments owned by another author and
+    malformed or noncanonical bodies (including added prose); unrelated
+    comments and contributor prose are never echoed or touched.
+    """
+    candidates = [c for c in comments if STATUS_SIGNATURE in c["body"]]
+    if len(candidates) > 1:
+        raise TrackingError(f"the issue carries {len(candidates)} Unio status-comment "
+                            "markers; duplicate markers are refused")
+    proposed = status_comment_body(repo, number, tag, sha, passed, total)
+    if not candidates:
+        return None, "add", proposed
+    prev = candidates[0]
+    if prev["author_id"] != actor_id:
+        raise TrackingError("the Unio status comment on this issue belongs to a "
+                            "different author; it is never touched")
+    fields = parse_status_body(prev["body"])
+    if fields is None or prev["body"] != status_comment_body(
+            fields["repo"], fields["number"], fields["tag"], fields["sha"],
+            fields["passed"], fields["total"]):
+        raise TrackingError(COMMENT_NONCANONICAL)
+    if fields["repo"] != repo or fields["number"] != number:
+        raise TrackingError("the Unio status comment on this issue names a different "
+                            "issue or repository; it is never touched or overwritten")
+    action = "none" if prev["body"] == proposed else "replace"
+    return prev, action, proposed
+
+
+def _utf8(text):
+    """UTF-8 bytes of one external text field; text that cannot be encoded
+    (for example a JSON string carrying an unpaired surrogate) is refused
+    without a traceback."""
+    try:
+        return text.encode("utf-8")
+    except UnicodeError:
+        raise TrackingError("a GitHub text field cannot be encoded as UTF-8; "
+                            "malformed input is refused") from None
+
+
+def plan_digest(repo, number, release, sha, passed, total, issue, actor_id,
+                prev, proposed):
+    """The plan sha256 binding every input and the exact proposed bytes.
+
+    The digest binds the target repository, the issue identity, the actor,
+    the issue's updated_at and body digest, the immutable release (its
+    positive id and published_at included, so a recreated release
+    invalidates any prior confirmation), the tag commit, the reported
+    counts, the previous managed comment's id, updated_at, body and
+    version (or its absence) and the exact proposed bytes.
+    """
+    h = hashlib.sha256()
+
+    def feed(line):
+        h.update(_utf8(line))
+        h.update(b"\n")
+
+    feed(f"unio status-comment plan v{SCHEMA_VERSION}")
+    feed(f"repo={repo}")
+    feed(f"issue={number}:{issue['id']}")
+    feed(f"actor={actor_id}")
+    feed(f"issue_updated_at={issue['updated_at']}")
+    h.update(_utf8(f"issue_body_sha256="
+                   f"{hashlib.sha256(_utf8(issue['body'])).hexdigest()}"))
+    h.update(b"\n")
+    feed(f"release={release['tag']}")
+    feed(f"release_id={release['id']}")
+    feed(f"release_published_at={release['published_at']}")
+    feed(f"tag_commit={sha}")
+    feed("counts=unknown" if passed is None else f"counts={passed}/{total}")
+    if prev is None:
+        feed("previous=absent")
+    else:
+        h.update(_utf8(f"previous=id:{prev['id']}:v1:"
+                       f"updated_at={prev['updated_at']}:"
+                       f"body_sha256="
+                       f"{hashlib.sha256(_utf8(prev['body'])).hexdigest()}"))
+        h.update(b"\n")
+    proposed_bytes = _utf8(proposed)
+    feed(f"proposed_bytes={len(proposed_bytes)}")
+    h.update(proposed_bytes)
+    h.update(b"\n")
+    return h.hexdigest()
+
+
+def comment_facts(repo, tag, number, gate, timeout):
+    """The validated comment-mode facts and the freshly computed plan."""
+    release = fetch_release(repo, tag, timeout, comment=True)
+    sha = fetch_tag_commit(repo, tag, timeout)
+    gate_sha, passed, total = gate
+    if gate_sha is not None and gate_sha != sha:
+        raise TrackingError(
+            f"mismatched gate revision: --gate-revision {gate_sha} does not equal the "
+            f"tag commit {sha} resolved from the published release '{tag}'")
+    issue = fetch_issue_comment(repo, number, timeout)
+    actor_id = fetch_user(timeout)
+    comments = fetch_comment_list(repo, number, timeout)
+    if issue["comments"] != len(comments):
+        raise TrackingError("the issue's comment count does not match the fetched comment "
+                            "page; the state changed while reading and the status-comment "
+                            "workflow is refused")
+    prev, action, proposed = resolve_managed_comment(
+        comments, actor_id, repo, number, tag, sha, passed, total)
+    plan = plan_digest(repo, number, release, sha, passed, total, issue, actor_id,
+                       prev, proposed)
+    return {"release": release, "sha": sha, "issue": issue, "actor_id": actor_id,
+            "prev": prev, "action": action, "proposed": proposed, "plan": plan}
+
+
+def validate_confirm(value):
+    if not isinstance(value, str) or not PLAN_HEX.fullmatch(value):
+        raise TrackingError("--confirm must be the full 64 lowercase hex plan digest "
+                            "printed by the matching preview")
+    return value
+
+
+def validate_receipt_path(value):
+    if not isinstance(value, str) or not value or len(value) > MAX_RECEIPT_PATH \
+            or "\x00" in value:
+        raise TrackingError("--receipt must be a non-empty local file path for a new file")
+    return value
+
+
+def receipt_open(path):
+    """Create the new receipt file exclusively and verify, before anything
+    is attempted, that it is an ordinary file with mode 0600."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise TrackingError("--receipt must be a new file; an existing path is never "
+                            "reused and nothing was attempted") from None
+    except OSError:
+        raise TrackingError("--receipt could not be created; nothing was "
+                            "attempted") from None
+    try:
+        os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise TrackingError("--receipt could not be made private; nothing was "
+                            "attempted") from None
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+        os.close(fd)
+        raise TrackingError("--receipt is not a private ordinary file (0600); nothing "
+                            "was attempted")
+    return fd
+
+
+def receipt_append(fd, record):
+    """Append one JSON line to the receipt and sync it to disk. A write
+    that makes no progress is a failure, never a silent loop."""
+    data = (json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("the receipt write made no progress")
+        view = view[written:]
+    os.fsync(fd)
+
+
+def write_status_comment(action, repo, number, prev_id, actor_id, body, timeout):
+    """At most one confirmed POST or PATCH; verify the reply first.
+
+    The JSON stdin carries only the body. No retries. Any anomaly and any
+    mismatch of the returned id, author, issue URL or exact body is an
+    uncertain outcome, never a success claim.
+    """
+    if action == "add":
+        method, endpoint = "POST", f"repos/{repo}/issues/{number}/comments"
+    else:
+        method, endpoint = "PATCH", f"repos/{repo}/issues/comments/{prev_id}"
+    payload = json.dumps({"body": body}, ensure_ascii=True).encode("utf-8")
+    doc = gh_api_input(endpoint, method, payload, timeout)
+    cid = _positive_int(doc.get("id"))
+    if cid is None or (action == "replace" and cid != prev_id):
+        raise UnknownOutcome(UNKNOWN_OUTCOME)
+    author = doc.get("user")
+    author_id = _positive_int(author.get("id")) if isinstance(author, dict) else None
+    if author_id != actor_id:
+        raise UnknownOutcome(UNKNOWN_OUTCOME)
+    if doc.get("issue_url") != f"{API_BASE}{repo}/issues/{number}":
+        raise UnknownOutcome(UNKNOWN_OUTCOME)
+    if doc.get("body") != body:
+        raise UnknownOutcome(UNKNOWN_OUTCOME)
+    return cid
+
+
+def comment_report(state, facts, repo, number, tag, gate):
+    """The JSON success report for the comment workflow; it includes the
+    repo, the issue number, the action, the plan digest, the exact
+    proposed body and the state, and no raw comment ids, account ids or
+    paths; the verified comment id lives only in the private receipt."""
+    _, passed, total = gate
+    action = facts["action"]
+    existing = {"add": "absent", "none": "current", "replace": "stale"}[action]
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "status-comment",
+        "state": state,
+        "repo": repo,
+        "issue": {"number": number, "state": "open", "is_pull_request": False},
+        "release": {"tag": tag, "published": True, "draft": False},
+        "revision": facts["sha"],
+        "gate": {
+            "status": gate_status(passed, total),
+            "passed": passed,
+            "total": total,
+            "source": gate_source_label(passed),
+        },
+        "destination": f"one managed status comment on issue #{number} in {repo}",
+        "managed_comment": {"state": existing, "action": action},
+        "action": action,
+        "plan_sha256": facts["plan"],
+        "proposed_body": facts["proposed"],
+    }
+    if state == "preview":
+        report["observation"] = True
+        report["note"] = ("this preview writes nothing; the apply is a separate "
+                           "explicit step that requires this confirmation digest "
+                           "and a new receipt file")
+    return report
+
+
+def render_comment_preview(report):
+    gate = report["gate"]
+    if gate["status"] == "unknown":
+        gate_text = "unknown (no counts supplied)"
+    else:
+        word = "all-passed" if gate["status"] == "all-passed" else "partial"
+        gate_text = f"{gate['passed']}/{gate['total']} passed ({word})"
+    actions = {"add": "add the managed status comment below",
+               "replace": "replace the managed status comment with the comment below",
+               "none": "none (the managed status comment is already current)"}
+    lines = [
+        "status comment preview (no writes; apply is a separate explicit step)",
+        f"repo                : {report['repo']}",
+        f"issue               : #{report['issue']['number']} (open; not a pull request)",
+        f"destination         : {report['destination']}",
+        f"release             : {report['release']['tag']} (published; not a draft)",
+        f"tag commit          : {report['revision']}",
+        f"existing comment    : {report['managed_comment']['state']}",
+        f"gate status         : {gate_text} (operator-supplied; not verified)",
+        f"action              : {actions[report['action']]}",
+        "proposed comment    :",
+    ]
+    for line in report["proposed_body"].splitlines():
+        lines.append(f"  {line}")
+    lines.append(f"confirmation digest : {report['plan_sha256']}")
+    lines.append("next step           : to apply, rerun with 'unio track apply --comment' "
+                 "and the same")
+    lines.append("                      inputs, adding --confirm <digest> and a new "
+                 "--receipt PATH;")
+    lines.append("                      nothing is written by this preview")
+    return "\n".join(lines)
+
+
+def render_comment_apply(report):
+    lines = [
+        "status comment apply",
+        f"repo          : {report['repo']}",
+        f"issue         : #{report['issue']['number']}",
+        f"destination   : {report['destination']}",
+        f"action        : {report['action']}",
+        f"state         : {report['state']}",
+    ]
+    lines.append(f"plan digest   : {report['plan_sha256']}")
+    return "\n".join(lines)
+
+
+def comment_preview(args):
+    repo = validate_repo(args["repo"])
+    tag = validate_tag(args["release"])
+    number = validate_issue_number(args["issue"])
+    gate = validate_gate(args["gate"])
+    timeout = gh_timeout()
+    facts = comment_facts(repo, tag, number, gate, timeout)
+    report = comment_report("preview", facts, repo, number, tag, gate)
+    if args["json"]:
+        print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
+    else:
+        print(render_comment_preview(report))
+    return 0
+
+
+def comment_apply(args):
+    repo = validate_repo(args["repo"])
+    tag = validate_tag(args["release"])
+    number = validate_issue_number(args["issue"])
+    gate = validate_gate(args["gate"])
+    confirm = validate_confirm(args["confirm"])
+    receipt_path = validate_receipt_path(args["receipt"])
+    timeout = gh_timeout()
+    facts = comment_facts(repo, tag, number, gate, timeout)
+    if facts["plan"] != confirm:
+        raise TrackingError("the confirmation digest does not match the freshly computed "
+                            "plan; the tracked state changed since the preview and "
+                            "nothing was written")
+    action = facts["action"]
+    plan = facts["plan"]
+    fd = receipt_open(receipt_path)
+    try:
+        try:
+            receipt_append(fd, {"state": "pending", "repo": repo, "issue": number,
+                                "action": action, "plan_sha256": plan})
+        except OSError:
+            raise TrackingError("the receipt could not be written; nothing was "
+                                "attempted") from None
+        if action == "none":
+            try:
+                receipt_append(fd, {"state": "unchanged", "repo": repo,
+                                    "issue": number, "action": action,
+                                    "plan_sha256": plan})
+            except OSError:
+                raise TrackingError("the receipt could not be written; nothing was "
+                                    "attempted remotely") from None
+            report = comment_report("unchanged", facts, repo, number, tag, gate)
+            if args["json"]:
+                print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
+            else:
+                print(render_comment_apply(report))
+            return 0
+        try:
+            comment_id = write_status_comment(action, repo, number,
+                                              facts["prev"]["id"] if facts["prev"]
+                                              else None,
+                                              facts["actor_id"],
+                                              facts["proposed"], timeout)
+        except UnknownOutcome:
+            try:
+                receipt_append(fd, {"state": "unknown", "repo": repo, "issue": number,
+                                    "action": action, "plan_sha256": plan,
+                                    "reason": "Unknown: the remote outcome could not "
+                                              "be verified; manual recheck required; "
+                                              "never replay this apply"})
+            except OSError:
+                pass
+            print(f"unio track apply: {UNKNOWN_OUTCOME}", file=sys.stderr)
+            return 1
+        try:
+            receipt_append(fd, {"state": "applied", "repo": repo, "issue": number,
+                                "action": action, "plan_sha256": plan,
+                                "comment_id": comment_id})
+        except OSError:
+            print("unio track apply: Unknown: the comment was written but the receipt "
+                  "could not be synced; recheck the issue's comments manually and "
+                  "never replay this apply", file=sys.stderr)
+            return 1
+        report = comment_report("applied", facts, repo, number, tag, gate)
+        if args["json"]:
+            print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
+        else:
+            print(render_comment_apply(report))
+        return 0
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def build_report(repo, number, release, sha, body_marker, gate, comment, action, checked):
@@ -539,11 +1270,19 @@ def render_text(report):
 
 
 def preview(argv):
-    repo_raw, tag_raw, issue_raw, gate_raw, as_json = parse_args(argv)
-    repo = validate_repo(repo_raw)
-    tag = validate_tag(tag_raw)
-    number = validate_issue_number(issue_raw)
-    gate = validate_gate(gate_raw)
+    args = parse_args(argv)
+    if not args["comment"]:
+        return preview_plain(args)
+    if args["sub"] == "preview":
+        return comment_preview(args)
+    return comment_apply(args)
+
+
+def preview_plain(args):
+    repo = validate_repo(args["repo"])
+    tag = validate_tag(args["release"])
+    number = validate_issue_number(args["issue"])
+    gate = validate_gate(args["gate"])
     timeout = gh_timeout()
 
     release = fetch_release(repo, tag, timeout)
@@ -586,7 +1325,7 @@ def preview(argv):
 
     report = build_report(repo, number, release, sha, body_marker, gate, comment,
                           action, checked)
-    if as_json:
+    if args["json"]:
         print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
     else:
         print(render_text(report))
@@ -595,13 +1334,14 @@ def preview(argv):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    label = argv[0] if argv and argv[0] in ("preview", "apply") else "preview"
     try:
         return preview(argv)
     except UsageError as exc:
-        print(f"unio track preview: {exc}", file=sys.stderr)
+        print(f"unio track {label}: {exc}", file=sys.stderr)
         return 2
     except TrackingError as exc:
-        print(f"unio track preview: {exc}", file=sys.stderr)
+        print(f"unio track {label}: {exc}", file=sys.stderr)
         return 1
 
 

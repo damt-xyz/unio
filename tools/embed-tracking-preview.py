@@ -5,7 +5,8 @@
 
 Embeds tools/tracking-preview.py into unio-install.sh as a TRACKING PREVIEW
 block: a tracking_preview_source heredoc, a thin runner, and the compact
-`unio track preview` dispatch. Also adds the case arm and the help line.
+`unio track preview`/`unio track apply` dispatch. Also adds the case arm
+and the help lines.
 
 Run without arguments to refresh; --check verifies byte identity.
 """
@@ -26,13 +27,21 @@ if not source.endswith('\n') or '\r' in source or DELIM in source.splitlines():
 
 USAGE = ('usage: unio track preview --repo OWNER/REPO --release TAG --issue NUMBER '
          '[--gate-revision FULL_SHA --passed N --total N] [--json]')
+USAGE_COMMENT = ('   or:  unio track preview --comment --repo OWNER/REPO --release TAG '
+                 '--issue NUMBER '
+                 '[--gate-revision FULL_SHA --passed N --total N] [--json]')
+USAGE_APPLY = ('   or:  unio track apply --comment --repo OWNER/REPO --release TAG '
+               '--issue NUMBER '
+               '[--gate-revision FULL_SHA --passed N --total N] '
+               '--confirm SHA256 --receipt PATH [--json]')
 block = (
     "tracking_preview_source() {\n"
     "  cat <<'" + DELIM + "'\n"
     + source + DELIM + "\n}\n"
     "\n"
-    "# Read-only GitHub issue status preview (first slice of issue #30). Its gh\n"
-    "# calls are GET-only to github.com; it posts, edits, merges or closes nothing.\n"
+    "# Read-only GitHub issue status preview plus the optional, explicitly\n"
+    "# confirmed status-comment workflow (issue #30). Preview GETs are\n"
+    "# read-only; apply performs at most one confirmed POST or PATCH.\n"
     "tracking_preview() {\n"
     "  python3 -B -c 'import sys\n"
     "preview_ns = {\"__name__\": \"unio_tracking_preview\"}\n"
@@ -45,8 +54,13 @@ block = (
     "  if [ \"${1:-}\" = preview ]; then\n"
     "    shift\n"
     "    tracking_preview preview \"$@\"\n"
+    "  elif [ \"${1:-}\" = apply ]; then\n"
+    "    shift\n"
+    "    tracking_preview apply \"$@\"\n"
     "  else\n"
     "    echo \"" + USAGE + "\" >&2\n"
+    "    echo \"" + USAGE_COMMENT + "\" >&2\n"
+    "    echo \"" + USAGE_APPLY + "\" >&2\n"
     "    [ $# -eq 0 ] || echo \"unknown track subcommand '${1}'\" >&2\n"
     "    return 2\n"
     "  fi\n"
@@ -81,6 +95,39 @@ if help_line not in updated:
     else:
         assert help_anchor in updated, 'help anchor missing'
         updated = updated.replace(help_anchor, help_anchor + help_line, 1)
+
+help_extra = ('track preview --comment    optional status-comment preview: the same\n'
+              '                                     read-only facts plus the managed comment\n'
+              '                                     check; no writes, apply is a separate\n'
+              '                                     explicit step\n'
+              'track apply --comment      explicit status-comment apply: requires the\n'
+              '                                     preview confirmation digest and a new\n'
+              '                                     receipt file; at most one confirmed\n'
+              '                                     write, never replayed\n')
+
+
+def strip_comment_help(text):
+    'Remove the comment-workflow help entries from the block that directly '\
+    'follows the unique track preview help line, consuming only those known '\
+    'entries and their own continuation lines.'
+    lines = text.split('\n')
+    head = help_line.splitlines()
+    starts = ('track preview --comment', 'track apply --comment')
+    for i in range(len(lines) - len(head) + 1):
+        if lines[i:i + len(head)] != head:
+            continue
+        j = i + len(head)
+        while j < len(lines) and lines[j].startswith(starts):
+            j += 1
+            while j < len(lines) and lines[j].startswith(' '):
+                j += 1
+        return '\n'.join(lines[:i + len(head)] + lines[j:])
+    return text
+
+
+updated = strip_comment_help(updated)
+assert updated.count(help_line) == 1, 'track help line missing'
+updated = updated.replace(help_line, help_line + help_extra, 1)
 
 if sys.argv[1:] == ['--check']:
     if old != updated:
