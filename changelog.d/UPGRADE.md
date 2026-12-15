@@ -13,4 +13,7 @@
   lock while they run, so an upgrade or rollback can never replace the CLI
   under active work. While an upgrade is actually in progress those
   commands refuse before starting anything; read-only commands are never
-  touched.
+  touched. Every command the lock does not apply to — `unio save usage`,
+  `unio save create` and the other non-continue save subcommands included —
+  passes the guard with explicit success, so no normal command is ever
+  killed silently by the guard itself.

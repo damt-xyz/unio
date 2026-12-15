@@ -26,7 +26,8 @@ build, so a hand-edited or half-merged installer is always detectable:
   upgrade or rollback can never replace a working install while work runs;
   a command that cannot take the lock refuses before anything starts;
   read-only commands never touch the lock and the STOP file is not
-  consulted;
+  consulted; every pass-through path returns explicit success, so set -e
+  can never turn the guard itself into a silent kill of a normal command;
 - EMBEDDED UPGRADE AWARENESS — the one `unio_upgrade_notice` call inside
   cli_updates_awareness (after its UNIO_CLI_UPDATES_OFF short-circuit, so
   the notice never changes the CLI-updates behavior itself);
@@ -171,16 +172,22 @@ unio_work_lock() { # take fd 8 SHARED, nonblocking, on the maintenance lock
 }
 
 unio_work_guard() { # $@ = CLI argv; lock before real work is dispatched
+  # Every pass-through path returns explicit success: a bare
+  # [ ... ] && unio_work_lock chain returns 1 when the condition is false
+  # and set -e turns that into a silent kill of every normal command.
   case "${1:-}" in
     run|_continue-run|review|review-set|race|sabotage|dispatch|smoke)
-      unio_work_lock;;
+      unio_work_lock; return 0;;
     save)
-      [ "${2:-}" = continue ] && unio_work_lock;;
+      [ "${2:-}" = continue ] || return 0
+      unio_work_lock; return 0;;
     lead-session)
       case "${2:-}" in
-        start|run|recover) unio_work_lock;;
+        start|run|recover) unio_work_lock; return 0;;
+        *) return 0;;
       esac;;
   esac
+  return 0
 }
 
 unio_work_guard "$@"

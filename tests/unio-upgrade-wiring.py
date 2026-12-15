@@ -14,8 +14,14 @@ maintenance lock: real-work commands hold a nonblocking SHARED flock on
 $CONF_DIR/.unio-maintenance.lock (an external EXCLUSIVE holder is refused
 at once and no provider starts, a concurrent reader never blocks work, and
 the lock stays held for a background run's whole lifetime), unsafe lock
-paths refuse, and read-only commands never touch the lock. No network, no
-global destination, no real upgrade, no rollback, no release.
+paths refuse, and read-only commands never touch the lock. Every holder a
+test starts — lock holder, foreground run, detached background session —
+is reaped as a whole process group and the lock is proven free afterwards,
+so no child is left behind. The save guard is regression-tested with and
+without contention: `unio save usage --json` and every other non-continue
+save subcommand pass through with explicit success (never a silent set -e
+kill) while `save continue` alone takes the lock. No network, no global
+destination, no real upgrade, no rollback, no release.
 """
 import os
 import pty
@@ -452,6 +458,27 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
         def work_call(*args, timeout=120):
             return run([str(unio), *args], env=work_env, cwd=str(repo), timeout=timeout)
 
+        def kill_group(pgid):
+            """SIGKILL a whole process group; a group that already ended
+            is not an error (children inherit the locked fd, so a parent-
+            only kill would leave the lock held and a child behind)."""
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        def stop_work(proc):
+            """Reap a work process's whole group and drain its output."""
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError):
+                pgid = proc.pid
+            kill_group(pgid)
+            try:
+                return proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                return '', ''
+
         def holding(mode, seconds=60):
             """A background process holding the lock in `mode`; returns it."""
             holder = subprocess.Popen(['flock', mode, str(lock), 'sleep', str(seconds)],
@@ -513,6 +540,20 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
         assert done.returncode == 0 and version in done.stdout, done.stderr
         assert not lock.exists(), 'read-only commands must not touch the lock'
 
+        # Save guard regression (UPGRADE-SAVE-GUARD): every non-continue
+        # save subcommand is an explicit pass-through success — the guard
+        # must never kill a normal save command under set -e. `usage` is
+        # the reported casualty; `create` is another non-continue action.
+        for argv, wanted in ((['save', 'usage', '--json'], '"active_saves"'),
+                             (['save', 'usage'], 'Save usage:'),
+                             (['save', 'create', 'mock-worker', 'mock-worker'],
+                              'saved ')):
+            done = work_call(*argv, timeout=60)
+            assert done.returncode == 0, (argv, done.stdout, done.stderr)
+            assert wanted in done.stdout, (argv, done.stdout)
+        assert not lock.exists(), \
+            'non-continue save commands must not touch the lock'
+
         # Unsafe lock paths (symlink, nonregular) refuse before any work.
         lock.symlink_to(base / 'missing lock target')
         refused = work_call('run', 'mock-worker', 'mock-worker')
@@ -548,6 +589,16 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
                 assert CONTENTION in refused.stderr, (argv, refused.stderr)
             assert time.monotonic() - started < 25, 'refusal must be nonblocking'
             assert not calls.exists(), 'no provider may start on contention'
+            # Non-continue save subcommands pass through with explicit
+            # success even under contention: they never take the lock, so
+            # an in-flight upgrade cannot block them and cannot be blocked
+            # by them (only `save continue` starts real work).
+            for argv, wanted in ((['save', 'usage', '--json'], '"active_saves"'),
+                                 (['save', 'create', 'mock-again', 'mock-again'],
+                                  'saved ')):
+                fine = work_call(*argv, timeout=60)
+                assert fine.returncode == 0, (argv, fine.stdout, fine.stderr)
+                assert wanted in fine.stdout, (argv, fine.stdout)
             fine = work_call('version')
             assert fine.returncode == 0 and version in fine.stdout, fine.stderr
         finally:
@@ -556,19 +607,19 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
         # Another SHARED reader active: the guard takes SHARED too and the
         # work runs; while it runs an EXCLUSIVE taker is refused.
         reader = holding('-s')
+        active = None
         try:
+            # Own session: the run (and its provider child, which inherits
+            # the locked fd) can always be reaped as one process group.
             active = subprocess.Popen([str(unio), 'run', 'mock-worker', 'mock-worker'],
-                                     env=work_env, cwd=str(repo), stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True)
+                                      env=work_env, cwd=str(repo),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, start_new_session=True)
             started = time.monotonic()
             while time.monotonic() - started < 60 and not calls.exists():
                 time.sleep(0.05)
             if not calls.exists():
-                try:
-                    out, err = active.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    active.kill()
-                    out, err = active.communicate()
+                out, err = stop_work(active)
                 raise AssertionError('provider never started: %r %r' % (out, err))
             blocked = run(['flock', '-e', '-n', str(lock), 'true'])
             assert blocked.returncode != 0, 'exclusive must be refused while work runs'
@@ -578,6 +629,10 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
             assert active.returncode == 23, (active.returncode, out, err)
             assert calls.read_text().count('called') == 1, calls.read_text()
         finally:
+            # No child left behind: a run still alive at an assertion
+            # failure dies with its whole group, lock fd included.
+            if active is not None and active.poll() is None:
+                stop_work(active)
             release(reader)
 
         # run -b: the detached child keeps the inherited locked fd for its
@@ -585,21 +640,30 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
         started_bg = work_call('run', '-b', 'mock-again', 'mock-again', timeout=90)
         assert started_bg.returncode == 0, started_bg.stdout + started_bg.stderr
         assert 'started in background' in started_bg.stdout, started_bg.stdout
-        started = time.monotonic()
-        while time.monotonic() - started < 60 \
-                and calls.read_text().count('called') < 2:
-            time.sleep(0.1)
-        assert calls.read_text().count('called') == 2, \
-            'the background provider never started: %s' % calls.read_text()
-        blocked = run(['flock', '-e', '-n', str(lock), 'true'])
-        assert blocked.returncode != 0, 'background work must hold the shared lock'
-        started = time.monotonic()
-        while time.monotonic() - started < 90:
-            if run(['flock', '-e', '-n', str(lock), 'true']).returncode == 0:
-                break
-            time.sleep(0.5)
-        else:
-            raise AssertionError('the lock never freed after the background run')
+        # The acknowledgement names the detached session leader: even a
+        # failed assertion reaps the whole background session (the provider
+        # inherits its group and the locked fd), never only the parent.
+        session = re.search(r'started in background \(session (\d+)\)',
+                            started_bg.stdout)
+        assert session, started_bg.stdout
+        try:
+            started = time.monotonic()
+            while time.monotonic() - started < 60 \
+                    and calls.read_text().count('called') < 2:
+                time.sleep(0.1)
+            assert calls.read_text().count('called') == 2, \
+                'the background provider never started: %s' % calls.read_text()
+            blocked = run(['flock', '-e', '-n', str(lock), 'true'])
+            assert blocked.returncode != 0, 'background work must hold the shared lock'
+            started = time.monotonic()
+            while time.monotonic() - started < 90:
+                if run(['flock', '-e', '-n', str(lock), 'true']).returncode == 0:
+                    break
+                time.sleep(0.5)
+            else:
+                raise AssertionError('the lock never freed after the background run')
+        finally:
+            kill_group(int(session.group(1)))
 
     print('upgrade wiring: all checks passed')
 
