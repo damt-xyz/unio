@@ -55492,6 +55492,12 @@ cmd_doctor() { # preflight: catch what would otherwise waste a run or quota
 # ------------------------------------------------------- update clis (payload)
 cli_updates_awareness() { # $1 = human entry label; read-only facts, never installs
   [ "${UNIO_CLI_UPDATES_OFF:-0}" = "1" ] && return 0
+# BEGIN EMBEDDED UPGRADE AWARENESS
+  # Upgrade availability notice: the internal `notice` arm, interactive tty
+  # only (see unio_upgrade_notice); scripts and noninteractive runs stay
+  # silent, and the CLI-updates awareness below is untouched.
+  unio_upgrade_notice || true
+# END EMBEDDED UPGRADE AWARENESS
   command -v python3 >/dev/null 2>&1 || return 0
   local helper="$CONF_DIR/lib/cli-updates.py"
   if [ ! -f "$helper" ]; then
@@ -59349,6 +59355,1776 @@ cmd_track() {
   fi
 }
 # END EMBEDDED TRACKING PREVIEW
+# BEGIN EMBEDDED TRACK WORK
+track_board_source() {
+  cat <<'UNIO_TRACK_BOARD_PY'
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
+"""The delegated project-board module for `unio track work board` (issue #30).
+
+This module is an engine, not a script. It is executed with exec() into a
+fresh namespace that already holds the exact source of
+tools/tracking-preview.py (exec'd first with __name__ not "__main__"), and
+every bound call goes through that module's helpers - gh_api_input,
+validate_repo, _utf8, TrackingError, UnknownOutcome, SCHEMA_VERSION,
+MIN_TIMEOUT and MAX_TIMEOUT - with nothing copied from it. There is no
+main guard, no live call and no network access here: the caller (the work
+engine) hands the repository, the issue number, the project number and the
+gh time limit in, and the tests replace the gh layer with in-memory stubs.
+
+board_plan(repo, issue_number, project_number, timeout) returns exactly
+(facts, apply) with the facts keys action ("add" when the issue is not on
+the project yet, "none" when a live item already exists), proposed (the
+public fields shown in the plan) and binding (a private JSON-ready dict
+for the caller's plan digest; it is never printed and never sent
+anywhere). It resolves the repository owner and the target issue in one
+read-only GraphQL query POSTed through gh api graphql with a bound JSON
+body: the repository's owner is resolved as ... on Organization / ... on
+User with projectV2(number:) in the same request, and because GitHub's
+ProjectV2Owner type exposes only id, projectV2 and projectsV2, the
+project's own owner login is selected inside projectV2 as
+owner{... on Organization{login} ... on User{login}}. The issue carries
+projectItems(includeArchived:true, first:100){nodes{id isArchived
+project{id}} pageInfo{hasNextPage}}. The owner of the repository must
+equal the owner of the returned project, the returned project number must
+equal the requested one, and the issue must be open with the same number.
+Anything malformed, ambiguous or partial is refused: GraphQL errors (an
+INSUFFICIENT_SCOPES error reply is refused with a clear owner-facing
+manual-refresh message; no scope is ever refreshed here and no raw error
+text is echoed - though real gh exits nonzero whenever the reply carries
+errors, an INSUFFICIENT_SCOPES reply included, so a live read usually
+arrives as the uncertain outcome below and the reply itself stays
+hidden), a
+missing or unreadable project (refusing rather than guessing), a page
+that cannot prove completeness (hasNextPage), malformed nodes, an
+archived match (archived items are never re-added) and multiple live
+matches. The issue's status is never edited and no comment, board or
+item is ever created or deleted here.
+
+apply is the only mutation and is called by the engine only on an
+authorized add after its confirmed pending line. It issues exactly one
+addProjectV2ItemById mutation with the same bound-JSON gh api graphql
+POST, selecting item{id project{id} content{__typename ... on Issue{id}}}
+because GitHub's AddProjectV2ItemByIdPayload exposes only clientMutationId
+and item, with the project and the content under the returned
+ProjectV2Item. It verifies the item's project id and the item's content's
+Issue id, returns True on verified success and raises UnknownOutcome for
+any transport anomaly, error reply, mismatched identifier or reply in
+the previously wrong payload-level shape, never a success claim; a
+failed read before it is a plain refusal because a GraphQL query changes
+nothing. A read whose transport fails is refused with the static
+transport message and without echo of any upstream error text: it
+advises checking that the account can read the repository, the issue and
+the project as one possible reason, assumes no particular cause,
+requests no permission just to preview and never retries.
+
+This module is embedded into the standalone installer by
+tools/embed-track-work.py together with the work engine.
+"""
+import hashlib
+import json
+import re
+
+BOARD_MAX_TITLE_CHARS = 256
+BOARD_MAX_PROJECT_ITEMS = 100
+BOARD_NODE_ID = re.compile(r"[A-Za-z0-9+/=_-]{4,512}")
+BOARD_UNKNOWN = ("Unknown: the project board write outcome could not be "
+                 "verified; recheck the project's items manually and never "
+                 "replay this apply")
+BOARD_MALFORMED = ("the GitHub GraphQL response is malformed; the board "
+                   "action is refused")
+BOARD_ERRORS = ("the GitHub GraphQL query was refused with errors; check that "
+                "the account can read the repository, the issue and the "
+                "project; the board action is refused")
+BOARD_MISSING_PROJECT = ("the GitHub project cannot be read with this "
+                         "account; check that the project number exists "
+                         "under the repository owner's account and that the "
+                         "account holds the project scope (the operator "
+                         "refreshes it manually with 'gh auth refresh -s "
+                         "project'; it is never refreshed here); the board "
+                         "action is refused")
+BOARD_TRANSPORT = ("the GitHub GraphQL query could not be completed; the "
+                   "board action is refused and nothing was attempted; "
+                   "checking that this account can read the repository, "
+                   "the issue and the project is one possible reason (no "
+                   "particular cause is assumed, no permission is "
+                   "requested just to preview, and the query is never "
+                   "retried here)")
+BOARD_INSUFFICIENT_SCOPES = (
+    "the GitHub account's token does not hold the scopes GitHub requires "
+    "to read the project (GitHub reports INSUFFICIENT_SCOPES); the "
+    "operator refreshes the token manually with "
+    "'gh auth refresh -h github.com -s project' and reruns (the scope is "
+    "never refreshed or widened here and nothing was attempted); the "
+    "board action is refused")
+BOARD_QUERY = (
+    "query($owner:String!,$name:String!,$issueNumber:Int!,"
+    "$projectNumber:Int!){repository(owner:$owner,name:$name){id "
+    "issue(number:$issueNumber){id number state "
+    "projectItems(includeArchived:true,first:100)"
+    "{nodes{id isArchived project{id}} pageInfo{hasNextPage}}} "
+    "owner{__typename login ... on Organization{"
+    "projectV2(number:$projectNumber)"
+    "{id number title owner{... on Organization{login} "
+    "... on User{login}}}} ... on User{"
+    "projectV2(number:$projectNumber)"
+    "{id number title owner{... on Organization{login} "
+    "... on User{login}}}}}}}"
+)
+BOARD_MUTATION = (
+    "mutation($input:AddProjectV2ItemByIdInput!)"
+    "{addProjectV2ItemById(input:$input)"
+    "{item{id project{id} content{__typename ... on Issue{id}}}}}"
+)
+
+
+def _board_positive(name, value):
+    """One positive plain whole number; booleans and text are refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise TrackingError(f"the {name} must be one positive whole number")
+    return value
+
+
+def _board_timeout(value):
+    """The gh time limit, bounded like the helper module's own limit."""
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not MIN_TIMEOUT <= value <= MAX_TIMEOUT:
+        raise TrackingError(
+            f"the gh time limit must be a whole number of seconds "
+            f"({MIN_TIMEOUT}-{MAX_TIMEOUT})")
+    return value
+
+
+def _board_node_id(value):
+    """One plausible GitHub GraphQL node id; anything else is malformed
+    and refused without being echoed."""
+    if not isinstance(value, str) or not BOARD_NODE_ID.fullmatch(value):
+        raise TrackingError(BOARD_MALFORMED)
+    return value
+
+
+def _board_query_data(doc):
+    """The validated data object of one read-only GraphQL reply; errors,
+    partial and malformed responses are refused without echo. A reply
+    whose errors carry GitHub's INSUFFICIENT_SCOPES type is refused with
+    the operator-facing scope message; the raw error text, which may
+    quote auth material, is never echoed."""
+    if not isinstance(doc, dict):
+        raise TrackingError(BOARD_ERRORS)
+    errors = doc.get("errors")
+    if errors:
+        for error in errors:
+            if isinstance(error, dict) and (
+                    error.get("type") == "INSUFFICIENT_SCOPES"
+                    or "INSUFFICIENT_SCOPES" in str(error.get("message"))):
+                raise TrackingError(BOARD_INSUFFICIENT_SCOPES)
+        raise TrackingError(BOARD_ERRORS)
+    data = doc.get("data")
+    if not isinstance(data, dict):
+        raise TrackingError(BOARD_MALFORMED)
+    return data
+
+
+def _board_mutation_data(doc):
+    """The validated data object of the one mutation reply; any anomaly is
+    an uncertain outcome, never a success claim."""
+    if not isinstance(doc, dict) or doc.get("errors") \
+            or not isinstance(doc.get("data"), dict):
+        raise UnknownOutcome(BOARD_UNKNOWN)
+    return doc["data"]
+
+
+def board_plan(repo, issue_number, project_number, timeout):
+    """One read-only board plan; returns exactly (facts, apply).
+
+    facts carries only the keys action (add/none), proposed (public) and
+    binding (private, digest-only). apply performs the one authorized
+    mutation when the engine calls it on an add.
+    """
+    repo = validate_repo(repo)
+    issue_number = _board_positive("issue number", issue_number)
+    project_number = _board_positive("project number", project_number)
+    timeout = _board_timeout(timeout)
+    owner, _, name = repo.partition("/")
+    query_payload = _utf8(json.dumps(
+        {"query": BOARD_QUERY,
+         "variables": {"owner": owner, "name": name,
+                       "issueNumber": issue_number,
+                       "projectNumber": project_number}},
+        ensure_ascii=True))
+    try:
+        doc = gh_api_input("graphql", "POST", query_payload, timeout)
+    except UnknownOutcome:
+        # A GraphQL query changes nothing, so a failed read is a plain
+        # refusal, never an unknown outcome.
+        raise TrackingError(BOARD_TRANSPORT) from None
+    data = _board_query_data(doc)
+
+    repository = data.get("repository")
+    if not isinstance(repository, dict):
+        raise TrackingError(f"the repository {repo} could not be resolved; "
+                            "the board action is refused")
+    repository_id = _board_node_id(repository.get("id"))
+
+    issue = repository.get("issue")
+    if not isinstance(issue, dict):
+        raise TrackingError(f"issue #{issue_number} was not found in {repo}; "
+                            "the board action is refused")
+    if issue.get("number") != issue_number:
+        raise TrackingError(BOARD_MALFORMED + ": it reports a different "
+                            "issue number")
+    if issue.get("state") != "OPEN":
+        raise TrackingError(f"issue #{issue_number} is not open; only open "
+                            "issues are added to a project and the board "
+                            "action is refused")
+    issue_id = _board_node_id(issue.get("id"))
+
+    items = issue.get("projectItems")
+    nodes = items.get("nodes") if isinstance(items, dict) else None
+    page = items.get("pageInfo") if isinstance(items, dict) else None
+    if not isinstance(nodes, list) or not isinstance(page, dict) \
+            or len(nodes) > BOARD_MAX_PROJECT_ITEMS:
+        raise TrackingError(BOARD_MALFORMED)
+    if page.get("hasNextPage") is not False:
+        raise TrackingError(f"issue #{issue_number} carries more project "
+                            "items than one page can prove; incomplete "
+                            "pages are refused")
+    membership = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            raise TrackingError(BOARD_MALFORMED)
+        archived = node.get("isArchived")
+        project_ref = node.get("project")
+        if not isinstance(archived, bool) or not isinstance(project_ref, dict):
+            raise TrackingError(BOARD_MALFORMED)
+        membership.append({"id": _board_node_id(node.get("id")),
+                           "is_archived": archived,
+                           "project_id": _board_node_id(project_ref.get("id"))})
+
+    owner_doc = repository.get("owner")
+    if not isinstance(owner_doc, dict) \
+            or owner_doc.get("__typename") not in ("Organization", "User"):
+        raise TrackingError(BOARD_MALFORMED)
+    if owner_doc.get("login") != owner:
+        raise TrackingError("the repository owner resolved by GitHub does "
+                            "not match the tracked repository owner; the "
+                            "board action is refused")
+
+    project = owner_doc.get("projectV2")
+    if project is None:
+        raise TrackingError(BOARD_MISSING_PROJECT)
+    if not isinstance(project, dict):
+        raise TrackingError(BOARD_MALFORMED)
+    if project.get("number") != project_number:
+        raise TrackingError(BOARD_MALFORMED + ": it reports a different "
+                            "project number")
+    project_id = _board_node_id(project.get("id"))
+    project_owner = project.get("owner")
+    project_owner_login = project_owner.get("login") \
+        if isinstance(project_owner, dict) else None
+    if project_owner_login != owner:
+        raise TrackingError(f"the GitHub project is not owned by the {owner} "
+                            "account that owns {repo}; the board action is "
+                            "refused")
+    title = project.get("title")
+    if not isinstance(title, str) \
+            or not 1 <= len(title) <= BOARD_MAX_TITLE_CHARS:
+        raise TrackingError(BOARD_MALFORMED)
+
+    matches = [m for m in membership if m["project_id"] == project_id]
+    archived_matches = [m for m in matches if m["is_archived"]]
+    live_matches = [m for m in matches if not m["is_archived"]]
+    if archived_matches:
+        raise TrackingError(f"issue #{issue_number} carries an archived item "
+                            f"on project #{project_number}; archived items "
+                            "are never re-added and the board action is "
+                            "refused")
+    if len(live_matches) > 1:
+        raise TrackingError(f"issue #{issue_number} carries multiple items "
+                            f"on project #{project_number}; ambiguous state "
+                            "is refused")
+    action = "none" if live_matches else "add"
+
+    mutation_payload = _utf8(json.dumps(
+        {"query": BOARD_MUTATION,
+         "variables": {"input": {"projectId": project_id,
+                                  "contentId": issue_id}}},
+        ensure_ascii=True))
+    proposed = {
+        "issue": issue_number,
+        "issue_state": "open",
+        "project": project_number,
+        "project_owner": owner,
+        "project_title": title,
+    }
+    binding = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "board",
+        "repo": repo,
+        "repository_id": repository_id,
+        "issue": {"number": issue_number, "id": issue_id},
+        "project": {"number": project_number, "id": project_id,
+                     "owner": owner},
+        "membership": membership,
+        "action": action,
+        "mutation_bytes": len(mutation_payload),
+        "mutation_sha256": hashlib.sha256(mutation_payload).hexdigest(),
+    }
+    facts = {"action": action, "proposed": proposed, "binding": binding}
+
+    def board_apply():
+        """The one authorized mutation; True on verified success, else an
+        uncertain outcome. No retry ever happens."""
+        if action != "add":
+            raise TrackingError("the issue already sits on the project; no "
+                                "board write is authorized and nothing was "
+                                "attempted")
+        try:
+            reply = gh_api_input("graphql", "POST", mutation_payload, timeout)
+        except UnknownOutcome:
+            raise
+        added = _board_mutation_data(reply).get("addProjectV2ItemById")
+        item = added.get("item") if isinstance(added, dict) else None
+        if not isinstance(item, dict):
+            # AddProjectV2ItemByIdPayload carries only clientMutationId
+            # and item; the project and the content sit under item and a
+            # reply in any other shape (the previously wrong payload-level
+            # selection included) cannot be verified, so it is Unknown.
+            raise UnknownOutcome(BOARD_UNKNOWN)
+        returned_project = item.get("project")
+        content = item.get("content")
+        if not isinstance(returned_project, dict) \
+                or not isinstance(content, dict):
+            raise UnknownOutcome(BOARD_UNKNOWN)
+        try:
+            _board_node_id(item.get("id"))
+            if returned_project.get("id") != project_id:
+                raise TrackingError("project mismatch")
+            if content.get("__typename") != "Issue" \
+                    or content.get("id") != issue_id:
+                raise TrackingError("content mismatch")
+        except TrackingError:
+            raise UnknownOutcome(BOARD_UNKNOWN) from None
+        return True
+
+    return facts, board_apply
+UNIO_TRACK_BOARD_PY
+}
+
+track_work_source() {
+  cat <<'UNIO_TRACK_WORK_PY'
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
+"""Bounded project work engine for `unio track work` (issue #30).
+
+This module is an engine, not a script. The installer executes its exact
+source with exec() in a fresh namespace that already holds the exact
+source of tools/tracking-preview.py, exec'd first with __name__ not
+"__main__". Every bound call and every failure goes through that
+module's helpers - gh_timeout, gh_json, gh_json_list, gh_api_input,
+fetch_user, fetch_issue_comment, fetch_comment_list,
+write_status_comment, receipt_open, receipt_append, validate_repo,
+validate_confirm, validate_receipt_path, TrackingError, UsageError,
+UnknownOutcome, API_BASE and SCHEMA_VERSION - and nothing from that
+module is copied. There is no main guard and no live call here.
+
+work_main(argv, root, board_plan) implements the installed syntax
+`unio track work preview ACTION [OPTIONS] [--json]` and
+`unio track work apply ACTION [OPTIONS] --confirm HEX --receipt NEWFILE
+[--json]`: argv excludes `unio track work`, root is the project
+directory as a string ("" when the caller has none) and board_plan is
+the injectable project-board planner owned by the board worker.
+
+The tracked repository is never accepted on the command line and is
+never guessed: it comes only from the project's coord/tracking.json,
+read strictly - a regular non-symlink file under a non-symlink coord
+directory, bounded size, the exact schema
+{"schema_version":1,"mode":...,"repo":OWNER/REPO or null}, with
+duplicate JSON keys, unknown keys and any other shape refused. A
+missing project, a missing configuration or mode "off" refuses every
+work action: this engine has no other provider or remote. The mode
+gates the actions: "lightweight" allows status; "standard" also issue,
+draft, label and milestone; "full" also blocker, review, handoff,
+decision and board. No other operations exist, nothing is closed,
+merged, deleted or published, and no raw log, prompt, account login,
+private path or authentication material is ever printed or written.
+
+Every action is previewed before it can be applied. The preview makes
+one read-only pass (one single page per list, full or incomplete pages
+refused), shows the exact plan - repository, type, destination, the
+public proposed fields and the confirmation digest - and writes
+nothing. The sha256 plan digest binds the actor's numeric identity,
+the exact tracking setting (mode, repository and the configuration
+file bytes), the target's freshness (issue identity and updated_at,
+the previous managed comment, the current label set, the milestone
+state, the exact head and base commit ids of a draft, the board
+binding) and the exact proposed bytes; the digest itself is never sent
+anywhere. Apply refetches the same facts, refuses a stale digest with
+zero writes, records the pending line in a new exclusive 0600 receipt
+file, performs at most one confirmed write, verifies the reply
+(canonical repository, identity and the expected fields; no arbitrary
+response echo) and syncs applied, unchanged (action none) or
+unknown. An uncertain outcome - transport failure, nonzero gh exit,
+malformed or mismatched reply - is always unknown: it prints Unknown,
+demands a manual recheck and is never retried or replayed.
+
+Managed comments (status, blocker, review, handoff, decision) hold one
+shape per operation: an exact owned marker line carrying a sha256 of
+the generated summary, one heading line and the single-line operator
+summary. Unrelated comments are ignored; duplicates, comments owned
+by another author, noncanonical bodies and human edits (the embedded
+digest no longer matches the summary) are refused, never overwritten.
+
+Board is delegated: board_plan(repo, issue_number, project_number,
+timeout) returns (facts, apply) with exactly the keys action
+(add/none), proposed (public) and binding (private, digest-only); the
+scope, owner-account and no-create/no-delete rules live there. The
+engine calls apply() only on an authorized add after the confirmed
+pending line and treats anything but verified True as unknown.
+
+Known documented race, unavoidable: the label write sends the exact
+current label set plus the new label, so a label added by someone else
+between the read and the write is overwritten and the reply check
+cannot distinguish it; the digest binds the current labels and the
+issue's updated_at, but a concurrent label change does not always
+bump updated_at. No cross-machine update is claimed atomic.
+"""
+import json
+import os
+import re
+import stat
+import sys
+
+from urllib.parse import quote
+
+WORK_USAGE = ("usage: unio track work preview ACTION [OPTIONS] [--json]; "
+              "unio track work apply ACTION [OPTIONS] --confirm SHA256 "
+              "--receipt PATH [--json]")
+WORK_MAX_ARGV = 32
+WORK_MAX_CONFIG_BYTES = 4096
+WORK_MAX_SUMMARY_CHARS = 200
+WORK_MAX_TITLE_CHARS = 128
+WORK_MAX_LABEL_CHARS = 100
+WORK_PAGE = 100
+WORK_MODES = ("off", "lightweight", "standard", "full")
+WORK_MODE_ORDER = {"off": 0, "lightweight": 1, "standard": 2, "full": 3}
+WORK_MARKER_PREFIX = "<!-- unio:"
+WORK_COMMENT_OPS = ("status", "blocker", "review", "handoff", "decision")
+WORK_OPS = {
+    "status": ("lightweight", "comment"),
+    "blocker": ("full", "comment"),
+    "review": ("full", "comment"),
+    "handoff": ("full", "comment"),
+    "decision": ("full", "comment"),
+    "issue": ("standard", "issue"),
+    "draft": ("standard", "draft"),
+    "label": ("standard", "label"),
+    "milestone": ("standard", "milestone"),
+    "board": ("full", "board"),
+}
+WORK_OP_OPTIONS = {
+    "status": ("--issue", "--text"),
+    "blocker": ("--issue", "--text"),
+    "review": ("--issue", "--text"),
+    "handoff": ("--issue", "--text"),
+    "decision": ("--issue", "--text"),
+    "issue": ("--key", "--title"),
+    "draft": ("--issue", "--head", "--base", "--title"),
+    "label": ("--issue", "--label"),
+    "milestone": ("--issue", "--milestone"),
+    "board": ("--issue", "--project"),
+}
+WORK_TYPE_LABELS = {
+    "status": "work status comment",
+    "blocker": "work blocker comment",
+    "review": "work review comment",
+    "handoff": "work handoff comment",
+    "decision": "work decision comment",
+    "issue": "tracked work issue",
+    "draft": "draft pull request",
+    "label": "label assignment",
+    "milestone": "milestone assignment",
+    "board": "project board entry",
+}
+WORK_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+WORK_REF = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+WORK_CLOSE_DIRECTIVE = re.compile(
+    r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b[^A-Za-z0-9]*"
+    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?[^A-Za-z0-9]*"
+    r"(?:#[0-9]+|issues?)", re.IGNORECASE)
+WORK_COMMENT_MARKER = re.compile(
+    r"^<!-- unio:work-(status|blocker|review|handoff|decision) v1 "
+    r"digest=([0-9a-f]{64}) -->$")
+WORK_COMMENT_HEAD = re.compile(
+    r"^Unio work (status|blocker|review|handoff|decision) update for "
+    r"issue #([1-9][0-9]{0,9}) in (\S+)\.$")
+WORK_ISSUE_MARKER = re.compile(
+    r"^<!-- unio:work-issue v1 key=([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?) -->$")
+WORK_PULL_MARKER = re.compile(r"^<!-- unio:work-draft v1 issue=([1-9][0-9]{0,9}) -->$")
+WORK_ACTION_SENTENCES = {
+    "create": "create the tracked record shown below",
+    "add": "add the tracked record shown below",
+    "update": "update the tracked record shown below",
+    "none": "none (the tracked record is already present)",
+}
+WORK_UNKNOWN = ("Unknown: the work write outcome could not be verified; "
+                "recheck the target manually and never replay this apply")
+WORK_NO_CONFIG = ("the project's work tracking configuration "
+                  "(coord/tracking.json) is missing or unreadable; "
+                  "the work actions are refused")
+
+
+def work_parse_args(argv):
+    """Strict command parsing; no abbreviations, no unknown options."""
+    if len(argv) > WORK_MAX_ARGV:
+        raise UsageError(f"too many arguments (bound: {WORK_MAX_ARGV})")
+    if len(argv) < 2 or argv[0] not in ("preview", "apply"):
+        raise UsageError(WORK_USAGE)
+    sub = argv[0]
+    op = argv[1]
+    if op not in WORK_OPS:
+        known = ", ".join(WORK_OPS)
+        raise UsageError(f"unknown work action '{op}'; known actions: {known}")
+    allowed = WORK_OP_OPTIONS[op]
+    values = {name: None for name in allowed}
+    as_json = False
+    seen_json = False
+    confirm = None
+    seen_confirm = False
+    receipt = None
+    seen_receipt = False
+    i = 2
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--json":
+            if seen_json:
+                raise UsageError("duplicate option '--json'")
+            seen_json = as_json = True
+            i += 1
+            continue
+        if arg == "--repo":
+            raise UsageError("the tracked repository is never accepted as an "
+                             "argument; it comes from the project's "
+                             "coord/tracking.json")
+        if arg == "--confirm":
+            if sub != "apply":
+                raise UsageError("'--confirm' is only valid with "
+                                 "'unio track work apply'")
+            if seen_confirm:
+                raise UsageError("duplicate option '--confirm'")
+            if i + 1 >= len(argv):
+                raise UsageError("missing value for '--confirm'")
+            seen_confirm = True
+            confirm = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--receipt":
+            if sub != "apply":
+                raise UsageError("'--receipt' is only valid with "
+                                 "'unio track work apply'")
+            if seen_receipt:
+                raise UsageError("duplicate option '--receipt'")
+            if i + 1 >= len(argv):
+                raise UsageError("missing value for '--receipt'")
+            seen_receipt = True
+            receipt = argv[i + 1]
+            i += 2
+            continue
+        if arg in values:
+            if values[arg] is not None:
+                raise UsageError(f"duplicate option '{arg}'")
+            if i + 1 >= len(argv):
+                raise UsageError(f"missing value for '{arg}'")
+            values[arg] = argv[i + 1]
+            i += 2
+            continue
+        raise UsageError(f"unknown argument '{arg}'")
+    missing = [name for name in allowed if values[name] is None]
+    if missing:
+        listed = ", ".join(missing)
+        raise UsageError(f"missing required option(s) for '{op}': {listed}")
+    if sub == "preview" and (confirm is not None or receipt is not None):
+        bad = "--confirm" if confirm is not None else "--receipt"
+        raise UsageError(f"'{bad}' is only valid with 'unio track work apply'")
+    if sub == "apply" and (confirm is None or receipt is None):
+        raise UsageError("unio track work apply requires --confirm SHA256 "
+                         "and --receipt PATH")
+    return {"sub": sub, "op": op, "values": values, "json": as_json,
+            "confirm": confirm, "receipt": receipt}
+
+
+def work_positive(name, value):
+    if not isinstance(value, str) or not ISSUE_NUMBER.fullmatch(value):
+        raise TrackingError(f"--{name} must be one positive number "
+                            "(no '#', no sign, no leading zero)")
+    return int(value)
+
+
+def work_summary(name, value, limit):
+    """One explicit single-line operator summary; nothing else is accepted."""
+    if not isinstance(value, str) or not value:
+        raise TrackingError(f"--{name} must be a non-empty single-line "
+                            "operator summary")
+    if len(value) > limit:
+        raise TrackingError(f"--{name} must be at most {limit} characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise TrackingError(f"--{name} must not contain control characters "
+                            "or line breaks")
+    if value != value.strip():
+        raise TrackingError(f"--{name} must not start or end with whitespace")
+    if "@" in value:
+        raise TrackingError(f"--{name} must not contain @ mentions")
+    if "://" in value:
+        raise TrackingError(f"--{name} must not contain links (a link can "
+                            "point at secrets)")
+    if WORK_CLOSE_DIRECTIVE.search(value):
+        raise TrackingError(f"--{name} must not contain GitHub close, fix or "
+                            "resolve directives")
+    if WORK_MARKER_PREFIX in value:
+        raise TrackingError(f"--{name} must not contain Unio marker text")
+    return value
+
+
+def work_slug(value):
+    if not isinstance(value, str) or not WORK_SLUG.fullmatch(value):
+        raise TrackingError("--key must be a slug of 1-64 lowercase letters, "
+                            "digits or hyphens, starting and ending with a "
+                            "letter or digit")
+    return value
+
+
+def work_ref(name, value):
+    if not isinstance(value, str) or not WORK_REF.fullmatch(value):
+        raise TrackingError(f"--{name} must be one git branch name (letters, "
+                            "digits, '.', '_', '-' and '/')")
+    if (value.startswith(("-", ".", "/")) or value.endswith(("/", ".", ".lock"))
+            or ".." in value or "@{" in value or "//" in value):
+        raise TrackingError(f"--{name} is not a safe git branch name")
+    for part in value.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            raise TrackingError(f"--{name} is not a safe git branch name")
+    return value
+
+
+def work_label_name(value):
+    if not isinstance(value, str) or not value:
+        raise TrackingError("--label must be a non-empty label name")
+    if len(value) > WORK_MAX_LABEL_CHARS:
+        raise TrackingError(f"--label must be at most {WORK_MAX_LABEL_CHARS} "
+                            "characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise TrackingError("--label must not contain control characters")
+    if value != value.strip():
+        raise TrackingError("--label must not start or end with whitespace")
+    if value in (".", "..") or "/" in value or "\\" in value:
+        raise TrackingError("--label must not be '.', '..' or a path-like "
+                            "name")
+    return value
+
+
+def work_receipt_path(value):
+    value = validate_receipt_path(value)
+    if value.startswith("-"):
+        raise TrackingError("--receipt must not be an option-like path")
+    if any(ord(ch) < 32 for ch in value):
+        raise TrackingError("--receipt must not contain control characters")
+    return value
+
+
+def _work_no_duplicates(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError("duplicate key")
+        seen[key] = value
+    return seen
+
+
+def work_setting(root):
+    """The strict project tracking setting: (mode, repo, file digest).
+
+    The repository is never guessed and never accepted as an argument;
+    it exists only here. Symlinks, non-regular files, oversized files,
+    duplicate JSON keys and any schema deviation are refused.
+    """
+    if not isinstance(root, str) or not root:
+        raise TrackingError("no project directory is available; the work "
+                            "actions require a project with "
+                            "coord/tracking.json")
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        raise TrackingError("the project directory is unavailable; the work "
+                            "actions are refused") from None
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise TrackingError("the project path is not a directory; the work "
+                            "actions are refused")
+    coord_dir = os.path.join(root, "coord")
+    try:
+        coord_st = os.lstat(coord_dir)
+    except OSError:
+        raise TrackingError(WORK_NO_CONFIG) from None
+    if stat.S_ISLNK(coord_st.st_mode) or not stat.S_ISDIR(coord_st.st_mode):
+        raise TrackingError("the project's coord directory is not a regular "
+                            "directory; the work actions are refused")
+    path = os.path.join(coord_dir, "tracking.json")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise TrackingError(WORK_NO_CONFIG) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TrackingError("the project's work tracking configuration is "
+                                "not a regular file; the work actions are "
+                                "refused")
+        try:
+            raw = os.read(fd, WORK_MAX_CONFIG_BYTES + 1)
+        except OSError:
+            raise TrackingError("the project's work tracking configuration "
+                                "could not be read; the work actions are "
+                                "refused") from None
+    finally:
+        os.close(fd)
+    if len(raw) > WORK_MAX_CONFIG_BYTES:
+        raise TrackingError("the project's work tracking configuration "
+                            "exceeds the size bound; the work actions are "
+                            "refused")
+    try:
+        doc = json.loads(raw.decode("utf-8"),
+                         object_pairs_hook=_work_no_duplicates)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise TrackingError("the project's work tracking configuration is "
+                            "malformed; the work actions are refused") from None
+    if not isinstance(doc, dict) \
+            or set(doc) != {"schema_version", "mode", "repo"}:
+        raise TrackingError("the project's work tracking configuration must "
+                            "carry exactly the keys schema_version, mode and "
+                            "repo")
+    version = doc["schema_version"]
+    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+        raise TrackingError("the project's work tracking configuration must "
+                            "carry schema_version 1")
+    mode = doc["mode"]
+    if mode not in WORK_MODES:
+        raise TrackingError("the project's work tracking mode is invalid; "
+                            "the work actions are refused")
+    if mode == "off":
+        if doc["repo"] is not None:
+            raise TrackingError("mode off requires a null repo in the work "
+                                "tracking configuration")
+        raise TrackingError("the project's work tracking is off; the work "
+                            "actions are refused without a provider or "
+                            "remote")
+    if not isinstance(doc["repo"], str):
+        raise TrackingError("the project's work tracking configuration does "
+                            "not name a repository; the work actions are "
+                            "refused")
+    repo = validate_repo(doc["repo"])
+    return {"mode": mode, "repo": repo,
+            "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def work_plan_digest(op, setting, actor_id, freshness, proposed):
+    """The plan sha256 binding actor, exact setting, freshness and bytes.
+
+    The digest is computed locally and never sent anywhere.
+    """
+    h = hashlib.sha256()
+
+    def feed(line):
+        h.update(_utf8(line))
+        h.update(b"\n")
+
+    feed(f"unio track work plan v{SCHEMA_VERSION}")
+    feed(f"operation={op}")
+    feed(f"repo={setting['repo']}")
+    feed(f"setting_mode={setting['mode']}")
+    feed(f"setting_sha256={setting['sha256']}")
+    feed(f"actor={actor_id}")
+    for line in freshness:
+        feed(line)
+    proposed_bytes = _utf8(json.dumps(proposed, ensure_ascii=True,
+                                      sort_keys=True))
+    feed(f"proposed_bytes={len(proposed_bytes)}")
+    h.update(proposed_bytes)
+    h.update(b"\n")
+    return h.hexdigest()
+
+
+def work_comment_digest(op, repo, number, text):
+    return hashlib.sha256(
+        _utf8(f"{op}\n{repo}\n{number}\n{text}")).hexdigest()
+
+
+def work_comment_body(op, repo, number, text):
+    """The one canonical body shape per comment operation."""
+    return "\n".join([
+        f"<!-- unio:work-{op} v1 "
+        f"digest={work_comment_digest(op, repo, number, text)} -->",
+        f"Unio work {op} update for issue #{number} in {repo}.",
+        text,
+    ])
+
+
+def work_resolve_comment(op, comments, actor_id, repo, number, text):
+    """(previous managed comment or None, action); unrelated comments are
+    ignored, duplicates, foreign authors, noncanonical bodies and human
+    edits are refused and never overwritten."""
+    signature = f"{WORK_MARKER_PREFIX}work-{op}"
+    candidates = [c for c in comments if signature in c["body"]]
+    if len(candidates) > 1:
+        raise TrackingError(f"the issue carries {len(candidates)} Unio work "
+                            f"{op} comment markers; duplicate markers are "
+                            "refused")
+    if not candidates:
+        return None, "add"
+    prev = candidates[0]
+    if prev["author_id"] != actor_id:
+        raise TrackingError(f"the Unio work {op} comment on this issue "
+                            "belongs to a different author; it is never "
+                            "touched")
+    edited = (f"the Unio work {op} comment on this issue is malformed or was "
+              "edited by a human; it is never touched")
+    lines = prev["body"].split("\n")
+    if len(lines) != 3:
+        raise TrackingError(edited)
+    marker = WORK_COMMENT_MARKER.fullmatch(lines[0])
+    head = WORK_COMMENT_HEAD.fullmatch(lines[1])
+    if marker is None or head is None or marker.group(1) != op \
+            or head.group(1) != op:
+        raise TrackingError(edited)
+    prev_repo = head.group(3)
+    prev_number = int(head.group(2))
+    prev_text = lines[2]
+    if marker.group(2) != work_comment_digest(op, prev_repo, prev_number,
+                                              prev_text):
+        raise TrackingError(edited)
+    if prev["body"] != work_comment_body(op, prev_repo, prev_number,
+                                         prev_text):
+        raise TrackingError(edited)
+    if prev_repo != repo or prev_number != number:
+        raise TrackingError(f"the Unio work {op} comment on this issue names "
+                            "a different issue or repository; it is never "
+                            "touched")
+    action = "none" if prev_text == text else "update"
+    return prev, action
+
+
+def work_comment_facts(op, setting, number, text, timeout):
+    repo = setting["repo"]
+    issue = fetch_issue_comment(repo, number, timeout)
+    actor_id = fetch_user(timeout)
+    comments = fetch_comment_list(repo, number, timeout)
+    if issue["comments"] != len(comments):
+        raise TrackingError("the issue's comment count does not match the "
+                            "fetched comment page; the tracked state changed "
+                            "while reading and the action is refused")
+    prev, action = work_resolve_comment(op, comments, actor_id, repo,
+                                        number, text)
+    body = work_comment_body(op, repo, number, text)
+    freshness = [
+        f"issue={number}:{issue['id']}",
+        f"issue_updated_at={issue['updated_at']}",
+        f"comments_count={len(comments)}",
+    ]
+    if prev is None:
+        freshness.append("previous=absent")
+    else:
+        prev_digest = hashlib.sha256(_utf8(prev["body"])).hexdigest()
+        freshness.append(f"previous=id:{prev['id']}:"
+                         f"updated_at={prev['updated_at']}:"
+                         f"body_sha256={prev_digest}")
+    proposed = {"summary": text, "body": body}
+    plan = work_plan_digest(op, setting, actor_id, freshness, proposed)
+    return {"operation": op, "repo": repo, "type": WORK_TYPE_LABELS[op],
+            "issue_number": number, "action": action, "proposed": proposed,
+            "destination": (f"one maintained work {op} comment on issue "
+                            f"#{number} in {repo}"),
+            "plan": plan,
+            "write": {"kind": "comment", "number": number,
+                      "prev_id": prev["id"] if prev else None,
+                      "actor_id": actor_id, "body": body}}
+
+
+def work_fetch_repo(repo, timeout):
+    """The canonical full_name check before any creation."""
+    doc = gh_json(f"repos/{repo}", timeout)
+    if doc.get("full_name") != repo:
+        raise TrackingError("the repository response does not carry the "
+                            "canonical full name of the tracked repository; "
+                            "mismatched responses are refused")
+    return repo
+
+
+def work_issue_body(key):
+    return "\n".join([
+        f"<!-- unio:work-issue v1 key={key} -->",
+        f"Tracked work issue for key {key} (Unio track work).",
+    ])
+
+
+def work_scan_issues(repo, key, title, actor_id, timeout):
+    """One single page; full pages and ambiguous, closed or changed records
+    are refused. An existing keyed issue only matches when its canonical
+    body, repository, author and exact title all equal the request;
+    anything else is an explicit refusal, never an overwrite or a silent
+    unchanged. Returns (match or None, all entry ids)."""
+    endpoint = f"repos/{repo}/issues?state=all&per_page=100"
+    doc = gh_json_list(endpoint, timeout)
+    if len(doc) >= WORK_PAGE:
+        raise TrackingError(f"the repository issue page holds {len(doc)} "
+                            "entries; one page cannot prove completeness and "
+                            "the action is refused")
+    signature = f"{WORK_MARKER_PREFIX}work-issue"
+    matches = []
+    ids = []
+    for entry in doc:
+        if not isinstance(entry, dict):
+            raise TrackingError("the issue page response is malformed: not a "
+                                "list of objects")
+        num = _positive_int(entry.get("number"))
+        iid = _positive_int(entry.get("id"))
+        state = entry.get("state")
+        if num is None or iid is None or state not in ("open", "closed"):
+            raise TrackingError("the issue page response is malformed: an "
+                                "entry is missing its identity")
+        ids.append(iid)
+        body = entry.get("body")
+        if body is None:
+            body = ""
+        if not isinstance(body, str):
+            raise TrackingError("the issue page response is malformed: a "
+                                "body is not text")
+        marker_lines = [line for line in body.splitlines()
+                        if signature in line]
+        if len(marker_lines) > 1:
+            raise TrackingError("an issue carries more than one Unio "
+                                "work-issue marker line; ambiguous markers "
+                                "are refused")
+        if not marker_lines:
+            continue
+        fields = WORK_ISSUE_MARKER.fullmatch(marker_lines[0])
+        if fields is None:
+            raise TrackingError("an issue carries a noncanonical Unio "
+                                "work-issue marker; ambiguous markers are "
+                                "refused")
+        if "pull_request" in entry:
+            raise TrackingError("a pull request carries the Unio work-issue "
+                                "marker; ambiguous records are refused")
+        if fields.group(1) != key:
+            continue
+        if state == "closed":
+            raise TrackingError("the tracked work issue for this key is "
+                                "closed; closed records are refused")
+        if body != work_issue_body(key):
+            raise TrackingError("the tracked work issue for this key no "
+                                "longer carries the exact canonical Unio "
+                                "body; edited records are never touched")
+        author = entry.get("user")
+        entry_author = _positive_int(author.get("id")) \
+            if isinstance(author, dict) else None
+        if entry_author != actor_id:
+            raise TrackingError("the tracked work issue for this key "
+                                "belongs to a different author; it is never "
+                                "touched")
+        if entry.get("repository_url") != API_BASE + repo:
+            raise TrackingError("the tracked work issue for this key does "
+                                "not carry the canonical repository url of "
+                                "the tracked repository; mismatched "
+                                "responses are refused")
+        existing_title = entry.get("title")
+        if not isinstance(existing_title, str):
+            raise TrackingError("the issue page response is malformed: no "
+                                "issue title")
+        if existing_title != title:
+            raise TrackingError("the tracked work issue for this key "
+                                "carries a different title; it is never "
+                                "touched or overwritten")
+        updated = entry.get("updated_at")
+        if not isinstance(updated, str) or not updated:
+            raise TrackingError("the issue page response is malformed: no "
+                                "updated_at timestamp")
+        matches.append({"number": num, "id": iid, "updated_at": updated,
+                        "title": existing_title})
+    if len(matches) > 1:
+        raise TrackingError(f"the repository carries {len(matches)} tracked "
+                            "work issues for this key; ambiguous records are "
+                            "refused")
+    return (matches[0] if matches else None), ids
+
+
+def work_issue_facts(op, setting, key, title, timeout):
+    repo = setting["repo"]
+    full_name = work_fetch_repo(repo, timeout)
+    actor_id = fetch_user(timeout)
+    found, ids = work_scan_issues(repo, key, title, actor_id, timeout)
+    body = work_issue_body(key)
+    freshness = [
+        f"repo_full_name={full_name}",
+        f"issue_key={key}",
+        f"issue_page_count={len(ids)}",
+        f"issue_page_ids_sha256="
+        f"{hashlib.sha256(_utf8(','.join(str(i) for i in ids))).hexdigest()}",
+    ]
+    if found is None:
+        action = "create"
+        freshness.append("tracked_issue=absent")
+    else:
+        action = "none"
+        freshness.append(f"tracked_issue=issue:{found['number']}:"
+                         f"{found['id']}:updated_at={found['updated_at']}")
+    proposed = {"key": key, "title": title, "body": body}
+    plan = work_plan_digest(op, setting, actor_id, freshness, proposed)
+    return {"operation": op, "repo": repo, "type": WORK_TYPE_LABELS[op],
+            "issue_number": None, "action": action, "proposed": proposed,
+            "destination": f"one tracked work issue with key {key} in {repo}",
+            "plan": plan,
+            "write": {"kind": "issue", "actor_id": actor_id}}
+
+
+def work_resolve_commit(repo, ref, timeout):
+    endpoint = f"repos/{repo}/commits/{quote(ref, safe='')}"
+    doc = gh_json(endpoint, timeout)
+    sha = doc.get("sha")
+    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
+        raise TrackingError(f"the branch '{ref}' could not be resolved to an "
+                            f"exact commit id in {repo}")
+    return sha
+
+
+def work_draft_body(number):
+    """'Refs' never closes an issue; the marker carries the tracked issue."""
+    return "\n".join([
+        f"<!-- unio:work-draft v1 issue={number} -->",
+        f"Refs #{number}",
+    ])
+
+
+def work_scan_pulls(repo, head, base, number, title, actor_id, timeout):
+    """One single page of open pull requests; collisions with other authors,
+    forks, other bases or unrelated issues are refused, and an existing
+    tracked draft only matches when its canonical body, title, head, base
+    and same-repository base all equal the request - never a silent
+    unchanged on a different title or body."""
+    endpoint = f"repos/{repo}/pulls?state=open&per_page=100"
+    doc = gh_json_list(endpoint, timeout)
+    if len(doc) >= WORK_PAGE:
+        raise TrackingError(f"the open pull request page holds {len(doc)} "
+                            "entries; one page cannot prove completeness and "
+                            "the action is refused")
+    ids = []
+    matches = []
+    for entry in doc:
+        if not isinstance(entry, dict):
+            raise TrackingError("the pull request page response is malformed: "
+                                "not a list of objects")
+        num = _positive_int(entry.get("number"))
+        iid = _positive_int(entry.get("id"))
+        state = entry.get("state")
+        draft = entry.get("draft")
+        author = entry.get("user")
+        author_id = _positive_int(author.get("id")) if isinstance(author, dict) \
+            else None
+        head_doc = entry.get("head")
+        base_doc = entry.get("base")
+        if (num is None or iid is None or state != "open"
+                or not isinstance(draft, bool) or author_id is None
+                or not isinstance(head_doc, dict) or not isinstance(base_doc, dict)
+                or not isinstance(head_doc.get("ref"), str)
+                or not isinstance(base_doc.get("ref"), str)):
+            raise TrackingError("the pull request page response is malformed: "
+                                "an entry is missing its identity")
+        for side in (head_doc, base_doc):
+            side_repo = side.get("repo")
+            if not isinstance(side_repo, dict) \
+                    or not isinstance(side_repo.get("full_name"), str):
+                raise TrackingError("the pull request page response is "
+                                    "malformed: a side repository is missing")
+        body = entry.get("body")
+        if body is None:
+            body = ""
+        if not isinstance(body, str):
+            raise TrackingError("the pull request page response is malformed: "
+                                "a body is not text")
+        if not isinstance(entry.get("updated_at"), str):
+            raise TrackingError("the pull request page response is malformed: "
+                                "no updated_at timestamp")
+        ids.append(iid)
+        if head_doc["ref"] != head:
+            continue
+        if head_doc["repo"]["full_name"] != repo:
+            raise TrackingError("an open pull request from another repository "
+                                "already uses the head branch; forks are "
+                                "refused")
+        if author_id != actor_id:
+            raise TrackingError("an open pull request by a different author "
+                                "already uses the head branch; collisions "
+                                "are refused")
+        marker_lines = [line for line in body.splitlines()
+                        if f"{WORK_MARKER_PREFIX}work-draft" in line]
+        if len(marker_lines) != 1:
+            raise TrackingError("an open pull request already uses the head "
+                                "branch without exactly one Unio work-draft "
+                                "marker; collisions are refused")
+        fields = WORK_PULL_MARKER.fullmatch(marker_lines[0])
+        if fields is None or int(fields.group(1)) != number:
+            raise TrackingError("an open pull request already uses the head "
+                                "branch for a different tracked issue; "
+                                "collisions are refused")
+        if body != work_draft_body(number):
+            raise TrackingError("the tracked draft pull request for this "
+                                "head branch no longer carries the exact "
+                                "canonical Unio body; edited records are "
+                                "never touched")
+        existing_title = entry.get("title")
+        if not isinstance(existing_title, str) or existing_title != title:
+            raise TrackingError("the tracked draft pull request for this "
+                                "head branch carries a different title; it "
+                                "is never touched or overwritten")
+        if base_doc["repo"]["full_name"] != repo:
+            raise TrackingError("the tracked draft pull request for this "
+                                "head branch carries a different base "
+                                "repository; cross-repository bases are "
+                                "refused")
+        if base_doc["ref"] != base:
+            raise TrackingError("an open pull request already uses the head "
+                                "branch with a different base; collisions "
+                                "are refused")
+        if not draft:
+            raise TrackingError("the tracked pull request for this head "
+                                "branch is not a draft anymore; changed "
+                                "records are refused")
+        matches.append({"number": num, "id": iid,
+                        "updated_at": entry["updated_at"]})
+    if len(matches) > 1:
+        raise TrackingError("the repository carries more than one tracked "
+                            "draft pull request for this head; ambiguous "
+                            "records are refused")
+    return (matches[0] if matches else None), ids
+
+
+def work_draft_facts(op, setting, number, head, base, title, timeout):
+    repo = setting["repo"]
+    issue = fetch_issue_comment(repo, number, timeout)
+    actor_id = fetch_user(timeout)
+    head_sha = work_resolve_commit(repo, head, timeout)
+    base_sha = work_resolve_commit(repo, base, timeout)
+    existing, ids = work_scan_pulls(repo, head, base, number, title,
+                                    actor_id, timeout)
+    body = work_draft_body(number)
+    freshness = [
+        f"issue={number}:{issue['id']}",
+        f"issue_updated_at={issue['updated_at']}",
+        f"head_commit={head_sha}",
+        f"base_commit={base_sha}",
+        f"open_pulls_page_count={len(ids)}",
+        f"open_pulls_ids_sha256="
+        f"{hashlib.sha256(_utf8(','.join(str(i) for i in ids))).hexdigest()}",
+    ]
+    if existing is None:
+        action = "create"
+        freshness.append("tracked_pull=absent")
+    else:
+        action = "none"
+        freshness.append(f"tracked_pull=pull:{existing['number']}:"
+                         f"{existing['id']}:"
+                         f"updated_at={existing['updated_at']}")
+    proposed = {"title": title, "head": head, "base": base, "body": body,
+                "draft": True}
+    plan = work_plan_digest(op, setting, actor_id, freshness, proposed)
+    return {"operation": op, "repo": repo, "type": WORK_TYPE_LABELS[op],
+            "issue_number": number, "action": action, "proposed": proposed,
+            "destination": (f"one draft pull request from {head} into "
+                            f"{base} in {repo} (refs issue #{number})"),
+            "plan": plan,
+            "write": {"kind": "draft", "actor_id": actor_id}}
+
+
+def work_issue_doc(doc, repo, number):
+    """Validate one issue response; identity, freshness, labels, milestone."""
+    if doc.get("number") != number:
+        raise TrackingError("the issue response is malformed: it reports a "
+                            "different issue")
+    state = doc.get("state")
+    if state == "closed":
+        raise TrackingError(f"issue #{number} is closed; the work actions "
+                            "only manage open issues")
+    if state != "open":
+        raise TrackingError("the issue response is malformed: the issue state "
+                            "is unknown")
+    if "pull_request" in doc:
+        raise TrackingError(f"issue #{number} is a pull request; the work "
+                            "actions only manage issues")
+    if doc.get("repository_url") != API_BASE + repo:
+        raise TrackingError("the issue response does not carry the canonical "
+                            "repository url of the tracked repository; "
+                            "redirected or mismatched responses are refused")
+    issue_id = _positive_int(doc.get("id"))
+    updated = doc.get("updated_at")
+    if issue_id is None or not isinstance(updated, str) or not updated:
+        raise TrackingError("the issue response is malformed: the issue "
+                            "identity is missing")
+    raw_labels = doc.get("labels")
+    if not isinstance(raw_labels, list) or len(raw_labels) >= WORK_PAGE:
+        raise TrackingError("the issue response is malformed: the labels are "
+                            "missing or out of bound")
+    labels = []
+    for item in raw_labels:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) \
+                or not item["name"]:
+            raise TrackingError("the issue response is malformed: a label is "
+                                "malformed")
+        labels.append(item["name"])
+    if len({name.lower() for name in labels}) != len(labels):
+        raise TrackingError("the issue carries duplicate labels; ambiguous "
+                            "label state is refused")
+    milestone = doc.get("milestone")
+    if milestone is not None:
+        if (not isinstance(milestone, dict)
+                or _positive_int(milestone.get("number")) is None
+                or not isinstance(milestone.get("title"), str)
+                or milestone.get("state") not in ("open", "closed")):
+            raise TrackingError("the issue response is malformed: the "
+                                "milestone is malformed")
+        milestone = {"number": milestone["number"],
+                     "title": milestone["title"],
+                     "state": milestone["state"]}
+    return {"id": issue_id, "updated_at": updated, "labels": labels,
+            "milestone": milestone}
+
+
+def work_fetch_issue_doc(repo, number, timeout):
+    return work_issue_doc(gh_json(f"repos/{repo}/issues/{number}", timeout),
+                          repo, number)
+
+
+def work_fetch_label(repo, name, timeout):
+    endpoint = f"repos/{repo}/labels/{quote(name, safe='')}"
+    try:
+        doc = gh_json(endpoint, timeout)
+    except TrackingError:
+        raise TrackingError(f"the label could not be verified as an existing "
+                            f"label in {repo}; only existing labels are "
+                            "added and it is unknown whether this label "
+                            "exists") from None
+    if not isinstance(doc.get("name"), str) or doc["name"] != name:
+        raise TrackingError("the label response does not carry the exact "
+                            "requested label name; mismatched responses are "
+                            "refused")
+    return doc["name"]
+
+
+def work_label_facts(op, setting, number, name, timeout):
+    repo = setting["repo"]
+    issue = work_fetch_issue_doc(repo, number, timeout)
+    actor_id = fetch_user(timeout)
+    canonical = work_fetch_label(repo, name, timeout)
+    present = any(label.lower() == canonical.lower()
+                  for label in issue["labels"])
+    action = "none" if present else "add"
+    labels = list(issue["labels"]) + ([] if present else [canonical])
+    freshness = [
+        f"issue={number}:{issue['id']}",
+        f"issue_updated_at={issue['updated_at']}",
+        f"issue_labels={','.join(issue['labels'])}",
+        f"label={canonical}",
+    ]
+    proposed = {"label": canonical, "labels": labels}
+    plan = work_plan_digest(op, setting, actor_id, freshness, proposed)
+    return {"operation": op, "repo": repo, "type": WORK_TYPE_LABELS[op],
+            "issue_number": number, "action": action, "proposed": proposed,
+            "destination": f"the label set of issue #{number} in {repo}",
+            "plan": plan,
+            "write": {"kind": "label", "number": number, "labels": labels,
+                      "previous": list(issue["labels"])}}
+
+
+def work_fetch_milestone(repo, number, timeout):
+    doc = gh_json(f"repos/{repo}/milestones/{number}", timeout)
+    if doc.get("number") != number:
+        raise TrackingError("the milestone response is malformed: it reports "
+                            "a different milestone")
+    state = doc.get("state")
+    if state == "closed":
+        raise TrackingError(f"milestone #{number} is closed; only open "
+                            "milestones are assigned")
+    if state != "open":
+        raise TrackingError("the milestone response is malformed: the "
+                            "milestone state is unknown")
+    title = doc.get("title")
+    if not isinstance(title, str) or not title:
+        raise TrackingError("the milestone response is malformed: the title "
+                            "is missing")
+    return {"number": number, "title": title, "state": state}
+
+
+def work_milestone_facts(op, setting, number, milestone_number, timeout):
+    repo = setting["repo"]
+    issue = work_fetch_issue_doc(repo, number, timeout)
+    actor_id = fetch_user(timeout)
+    milestone = work_fetch_milestone(repo, milestone_number, timeout)
+    current = issue["milestone"]
+    if current is not None and current["number"] == milestone_number:
+        action = "none"
+    elif current is None:
+        action = "add"
+    else:
+        action = "update"
+    freshness = [
+        f"issue={number}:{issue['id']}",
+        f"issue_updated_at={issue['updated_at']}",
+        f"issue_milestone={'none' if current is None else current['number']}",
+        f"milestone={milestone['number']}:{milestone['title']}:"
+        f"{milestone['state']}",
+    ]
+    proposed = {"milestone": milestone_number,
+               "milestone_title": milestone["title"]}
+    plan = work_plan_digest(op, setting, actor_id, freshness, proposed)
+    return {"operation": op, "repo": repo, "type": WORK_TYPE_LABELS[op],
+            "issue_number": number, "action": action, "proposed": proposed,
+            "destination": f"the milestone of issue #{number} in {repo}",
+            "plan": plan,
+            "write": {"kind": "milestone", "number": number,
+                      "milestone": milestone_number}}
+
+
+def work_board_facts(op, setting, number, project, timeout, board_plan):
+    repo = setting["repo"]
+    issue = fetch_issue_comment(repo, number, timeout)
+    actor_id = fetch_user(timeout)
+    if not callable(board_plan):
+        raise TrackingError("the project board workflow is unavailable in "
+                            "this build; the board action is refused")
+    facts, apply_callable = board_plan(repo, number, project, timeout)
+    if not isinstance(facts, dict) \
+            or set(facts) != {"action", "proposed", "binding"}:
+        raise TrackingError("the project board plan is malformed; the board "
+                            "action is refused")
+    if facts["action"] not in ("add", "none"):
+        raise TrackingError("the project board plan is malformed: the action "
+                            "is invalid")
+    if not isinstance(facts["proposed"], dict) \
+            or not isinstance(facts["binding"], dict):
+        raise TrackingError("the project board plan is malformed: the fields "
+                            "are invalid")
+    try:
+        binding_json = json.dumps(facts["binding"], ensure_ascii=True,
+                                  sort_keys=True)
+    except (TypeError, ValueError):
+        raise TrackingError("the project board plan carries a malformed "
+                            "binding; the board action is refused") from None
+    freshness = [
+        f"issue={number}:{issue['id']}",
+        f"issue_updated_at={issue['updated_at']}",
+        f"project={project}",
+        f"board_binding={binding_json}",
+    ]
+    proposed = dict(facts["proposed"])
+    plan = work_plan_digest(op, setting, actor_id, freshness, proposed)
+    owner = repo.partition("/")[0]
+    return {"operation": op, "repo": repo, "type": WORK_TYPE_LABELS[op],
+            "issue_number": number, "action": facts["action"],
+            "proposed": proposed,
+            "destination": (f"issue #{number} in GitHub project #{project} "
+                            f"under the {owner} account (same owner as "
+                            f"{repo})"),
+            "plan": plan, "project": project,
+            "write": {"kind": "board", "apply": apply_callable}}
+
+
+def work_facts(args, setting, timeout, board_plan):
+    """The freshly computed plan for one action; values first, then the mode
+    gate, then the read-only pass."""
+    op = args["op"]
+    values = args["values"]
+    if op in WORK_COMMENT_OPS:
+        number = work_positive("issue", values["--issue"])
+        text = work_summary("text", values["--text"], WORK_MAX_SUMMARY_CHARS)
+    elif op == "issue":
+        key = work_slug(values["--key"])
+        title = work_summary("title", values["--title"], WORK_MAX_TITLE_CHARS)
+    elif op == "draft":
+        number = work_positive("issue", values["--issue"])
+        head = work_ref("head", values["--head"])
+        base = work_ref("base", values["--base"])
+        title = work_summary("title", values["--title"], WORK_MAX_TITLE_CHARS)
+    elif op == "label":
+        number = work_positive("issue", values["--issue"])
+        name = work_label_name(values["--label"])
+    elif op == "milestone":
+        number = work_positive("issue", values["--issue"])
+        milestone_number = work_positive("milestone", values["--milestone"])
+    else:
+        number = work_positive("issue", values["--issue"])
+        project = work_positive("project", values["--project"])
+    required = WORK_OPS[op][0]
+    if WORK_MODE_ORDER[setting["mode"]] < WORK_MODE_ORDER[required]:
+        raise TrackingError(f"the '{op}' work action requires tracking mode "
+                            f"'{required}' or higher; the project is set to "
+                            f"'{setting['mode']}'")
+    if op in WORK_COMMENT_OPS:
+        return work_comment_facts(op, setting, number, text, timeout)
+    if op == "issue":
+        return work_issue_facts(op, setting, key, title, timeout)
+    if op == "draft":
+        return work_draft_facts(op, setting, number, head, base, title,
+                                timeout)
+    if op == "label":
+        return work_label_facts(op, setting, number, name, timeout)
+    if op == "milestone":
+        return work_milestone_facts(op, setting, number, milestone_number,
+                                    timeout)
+    return work_board_facts(op, setting, number, project, timeout, board_plan)
+
+
+def work_write(facts, timeout):
+    """At most one confirmed write; the reply is verified and nothing is
+    echoed. Returns receipt-only identifiers. Any uncertain outcome raises
+    UnknownOutcome."""
+    w = facts["write"]
+    repo = facts["repo"]
+    kind = w["kind"]
+    if kind == "comment":
+        remote = "add" if facts["action"] == "add" else "replace"
+        comment_id = write_status_comment(remote, repo, w["number"],
+                                          w["prev_id"], w["actor_id"],
+                                          w["body"], timeout)
+        return {"comment_id": comment_id}
+    if kind == "issue":
+        payload = {"title": facts["proposed"]["title"],
+                   "body": facts["proposed"]["body"]}
+        doc = gh_api_input(f"repos/{repo}/issues", "POST",
+                           _utf8(json.dumps(payload, ensure_ascii=True)),
+                           timeout)
+        number = _positive_int(doc.get("number"))
+        issue_id = _positive_int(doc.get("id"))
+        author = doc.get("user")
+        author_id = _positive_int(author.get("id")) \
+            if isinstance(author, dict) else None
+        if (number is None or issue_id is None or doc.get("state") != "open"
+                or "pull_request" in doc
+                or doc.get("repository_url") != API_BASE + repo
+                or doc.get("title") != payload["title"]
+                or doc.get("body") != payload["body"]
+                or author_id != w["actor_id"]):
+            raise UnknownOutcome(WORK_UNKNOWN)
+        return {"issue_id": issue_id, "issue_number": number}
+    if kind == "draft":
+        proposed = facts["proposed"]
+        payload = {"title": proposed["title"], "head": proposed["head"],
+                   "base": proposed["base"], "body": proposed["body"],
+                   "draft": True}
+        doc = gh_api_input(f"repos/{repo}/pulls", "POST",
+                           _utf8(json.dumps(payload, ensure_ascii=True)),
+                           timeout)
+        number = _positive_int(doc.get("number"))
+        pull_id = _positive_int(doc.get("id"))
+        author = doc.get("user")
+        author_id = _positive_int(author.get("id")) \
+            if isinstance(author, dict) else None
+        head_doc = doc.get("head")
+        base_doc = doc.get("base")
+        if (number is None or pull_id is None or doc.get("state") != "open"
+                or doc.get("draft") is not True
+                or doc.get("title") != payload["title"]
+                or doc.get("body") != payload["body"]
+                or not isinstance(head_doc, dict) or not isinstance(base_doc, dict)
+                or head_doc.get("ref") != payload["head"]
+                or base_doc.get("ref") != payload["base"]
+                or author_id != w["actor_id"]):
+            raise UnknownOutcome(WORK_UNKNOWN)
+        for side, expected in ((head_doc, repo), (base_doc, repo)):
+            side_repo = side.get("repo")
+            if not isinstance(side_repo, dict) \
+                    or side_repo.get("full_name") != expected:
+                raise UnknownOutcome(WORK_UNKNOWN)
+        return {"pull_number": number, "pull_id": pull_id}
+    if kind == "label":
+        payload = {"labels": w["labels"]}
+        doc = gh_api_input(f"repos/{repo}/issues/{w['number']}", "PATCH",
+                           _utf8(json.dumps(payload, ensure_ascii=True)),
+                           timeout)
+        try:
+            validated = work_issue_doc(doc, repo, w["number"])
+        except TrackingError:
+            raise UnknownOutcome(WORK_UNKNOWN) from None
+        if sorted(validated["labels"]) != sorted(w["labels"]):
+            raise UnknownOutcome(WORK_UNKNOWN)
+        return {}
+    if kind == "milestone":
+        payload = {"milestone": w["milestone"]}
+        doc = gh_api_input(f"repos/{repo}/issues/{w['number']}", "PATCH",
+                           _utf8(json.dumps(payload, ensure_ascii=True)),
+                           timeout)
+        try:
+            validated = work_issue_doc(doc, repo, w["number"])
+        except TrackingError:
+            raise UnknownOutcome(WORK_UNKNOWN) from None
+        milestone = validated["milestone"]
+        if (milestone is None or milestone["number"] != w["milestone"]
+                or milestone["state"] != "open"):
+            raise UnknownOutcome(WORK_UNKNOWN)
+        return {}
+    if kind == "board":
+        try:
+            ok = w["apply"]()
+        except Exception:
+            raise UnknownOutcome(WORK_UNKNOWN) from None
+        if ok is not True:
+            raise UnknownOutcome(WORK_UNKNOWN)
+        return {}
+    raise TrackingError("the work engine does not implement this write")
+
+
+def work_receipt_record(facts):
+    record = {"repo": facts["repo"], "operation": facts["operation"],
+              "action": facts["action"], "plan_sha256": facts["plan"]}
+    if facts.get("issue_number") is not None:
+        record["issue"] = facts["issue_number"]
+    if facts.get("project") is not None:
+        record["project"] = facts["project"]
+    if facts["operation"] == "issue":
+        record["key"] = facts["proposed"]["key"]
+    return record
+
+
+def work_report(state, facts, result=None):
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "track-work",
+        "state": state,
+        "repo": facts["repo"],
+        "operation": facts["operation"],
+        "type": facts["type"],
+        "action": facts["action"],
+        "destination": facts["destination"],
+        "proposed": facts["proposed"],
+        "plan_sha256": facts["plan"],
+    }
+    if facts.get("issue_number") is not None:
+        report["issue"] = facts["issue_number"]
+    if state == "preview":
+        report["observation"] = True
+        report["note"] = ("this preview writes nothing; apply is a separate "
+                           "explicit step that requires this confirmation "
+                           "digest and a new receipt file")
+    if result:
+        if "issue_number" in result:
+            report["created_issue"] = result["issue_number"]
+        if "pull_number" in result:
+            report["created_pull"] = result["pull_number"]
+    return report
+
+
+def work_render_fields(proposed):
+    lines = []
+    for key in sorted(proposed):
+        value = proposed[key]
+        if isinstance(value, str):
+            text = value
+        else:
+            text = json.dumps(value, ensure_ascii=True, sort_keys=True)
+        for offset, part in enumerate(text.split("\n")):
+            if offset == 0:
+                lines.append(f"  {key}: {part}")
+            else:
+                lines.append(f"{' ' * (len(key) + 4)}{part}")
+    return lines
+
+
+def work_render_preview(report):
+    lines = [
+        "work preview (no writes; apply is a separate explicit step)",
+        f"repository         : {report['repo']}",
+        f"type               : {report['type']}",
+        f"destination        : {report['destination']}",
+        f"action             : {WORK_ACTION_SENTENCES[report['action']]}",
+        "proposed           :",
+    ]
+    lines.extend(work_render_fields(report["proposed"]))
+    lines.append(f"confirmation digest: {report['plan_sha256']}")
+    lines.append("next step          : rerun as 'unio track work apply' with "
+                 "the same")
+    lines.append("                     options plus --confirm <digest> and a "
+                 "new")
+    lines.append("                     --receipt PATH; nothing is written by "
+                 "this preview")
+    return "\n".join(lines)
+
+
+def work_render_apply(report):
+    lines = [
+        "work apply",
+        f"repository         : {report['repo']}",
+        f"type               : {report['type']}",
+        f"destination        : {report['destination']}",
+        f"action             : {report['action']}",
+        f"state              : {report['state']}",
+        f"plan digest        : {report['plan_sha256']}",
+    ]
+    if "created_issue" in report:
+        lines.append(f"created issue      : #{report['created_issue']}")
+    if "created_pull" in report:
+        lines.append(f"created draft pr   : #{report['created_pull']}")
+    return "\n".join(lines)
+
+
+def work_print(report, as_json, renderer):
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
+    else:
+        print(renderer(report))
+
+
+def work_preview(args, setting, board_plan):
+    timeout = gh_timeout()
+    facts = work_facts(args, setting, timeout, board_plan)
+    work_print(work_report("preview", facts), args["json"],
+               work_render_preview)
+    return 0
+
+
+def work_receipt_unknown(fd, record):
+    """Best-effort terminal unknown line; the sync itself may fail and is
+    never allowed to mask the unknown report."""
+    try:
+        receipt_append(fd, dict(record, state="unknown", reason=WORK_UNKNOWN))
+    except Exception:
+        pass
+
+
+def work_apply(args, setting, board_plan):
+    confirm = validate_confirm(args["confirm"])
+    receipt_path = work_receipt_path(args["receipt"])
+    timeout = gh_timeout()
+    facts = work_facts(args, setting, timeout, board_plan)
+    if facts["plan"] != confirm:
+        raise TrackingError("the confirmation digest does not match the "
+                            "freshly computed plan; the tracked state changed "
+                            "since the preview - rerun the preview; nothing "
+                            "was written")
+    plan = facts["plan"]
+    fd = receipt_open(receipt_path)
+    try:
+        base_record = work_receipt_record(facts)
+        try:
+            receipt_append(fd, dict(base_record, state="pending"))
+        except OSError:
+            raise TrackingError("the receipt could not be written; nothing "
+                                "was attempted") from None
+        if facts["action"] == "none":
+            try:
+                receipt_append(fd, dict(base_record, state="unchanged"))
+            except OSError:
+                raise TrackingError("the receipt could not be written; "
+                                    "nothing was attempted remotely") from None
+            work_print(work_report("unchanged", facts), args["json"],
+                       work_render_apply)
+            return 0
+        # Past this point a write is attempted: any exception at all - a
+        # transport failure, an OSError, a malformed or mismatched reply,
+        # even a bug - is an unknown outcome with a manual recheck, never
+        # a refusal and never a "nothing was written" claim.
+        try:
+            result = work_write(facts, timeout)
+        except Exception:
+            work_receipt_unknown(fd, base_record)
+            print(f"unio track work: {WORK_UNKNOWN}", file=sys.stderr)
+            return 1
+        try:
+            receipt_append(fd, dict(base_record, state="applied", **result))
+        except Exception:
+            work_receipt_unknown(fd, base_record)
+            print("unio track work: Unknown: the write happened but the "
+                  "receipt could not be synced; recheck the target manually "
+                  "and never replay this apply", file=sys.stderr)
+            return 1
+        try:
+            work_print(work_report("applied", facts, result), args["json"],
+                       work_render_apply)
+        except Exception:
+            print("unio track work: Unknown: the write happened but the "
+                  "outcome report could not be printed; recheck the target "
+                  "manually and never replay this apply", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        # Cleanup never masks a primary failure, whatever it raised.
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def work_main(argv, root, board_plan):
+    """The engine entry point; every error is caught and reported short and
+    safe with a nonzero exit."""
+    argv = list(argv)
+    label = argv[1] if len(argv) > 1 and argv[1] in WORK_OPS else "work"
+    sub = None
+    try:
+        args = work_parse_args(argv)
+        sub = args["sub"]
+        setting = work_setting(root)
+        if args["sub"] == "preview":
+            return work_preview(args, setting, board_plan)
+        return work_apply(args, setting, board_plan)
+    except UsageError as exc:
+        print(f"unio track work {label}: {exc}", file=sys.stderr)
+        return 2
+    except TrackingError as exc:
+        print(f"unio track work {label}: {exc}", file=sys.stderr)
+        return 1
+    except Exception:
+        # On apply this handler cannot prove whether the failure struck
+        # before or after the write, so it reports an unknown outcome
+        # with a manual recheck instead of a "nothing was written"
+        # claim; a parse failure (sub is None) or a preview never wrote.
+        if sub == "apply":
+            print("unio track work: an unexpected internal error "
+                  "occurred; the write outcome is unknown; recheck the "
+                  "target manually and never replay this apply",
+                  file=sys.stderr)
+        else:
+            print("unio track work: refused: an unexpected internal error "
+                  "occurred; nothing was written", file=sys.stderr)
+        return 1
+UNIO_TRACK_WORK_PY
+}
+
+# Bounded project work on the GitHub project set by the project's
+# coord/tracking.json (issue #30). The runner executes the embedded
+# tracking preview source first, then the board module, then the work
+# engine, in one fresh namespace; each source travels as one distinct
+# quoted argv entry and the project root comes from find_root.
+track_work() {
+  local root=''
+  root=$(find_root) || root=''
+  python3 -B -c 'import sys
+args = sys.argv[1:]
+sources, root, argv = args[:3], args[3], args[4:]
+ns = {"__name__": "unio_track_work"}
+for name, source in zip(("<unio tracking preview>", "<unio track board>",
+                         "<unio track work>"), sources):
+    exec(compile(source, name, "exec"), ns)
+sys.exit(ns["work_main"](argv, root, ns["board_plan"]))' \
+    "$(tracking_preview_source)" "$(track_board_source)" \
+    "$(track_work_source)" "$root" "$@"
+}
+
+# Installed standalone 'unio track work ...' entry: the exact 'track'
+# and 'work' words are intercepted here, before the top-level
+# dispatch, without changing cmd_track or its main-case arm.
+if [ "${1:-}" = track ] && [ "${2:-}" = work ]; then
+  shift 2
+  track_work "$@"
+  exit $?
+fi
+# END EMBEDDED TRACK WORK
 
 remote_guard() {
   local engine
@@ -59449,6 +61225,11 @@ setup / health
   unio doctor                   preflight a project: base branch, agent
                                      binaries, python3, worktree health, stale
                                      state, disk — catch what would waste a run
+  unio upgrade [--check]
+                                     self-update the unio CLI: explicit,
+                                     never automatic; --check is read-only
+  unio rollback
+                                     restore the previously installed release
   unio update clis [--check] [--json] [agents...]
                                      report installed/latest/age/install method
                                      of the recognized AI CLIs, and their
@@ -59666,6 +61447,13 @@ track mode                 show or set the project tracking mode
                                      comments; each work action runs only on
                                      its matching explicit confirmation, never
                                      in the background
+track work                 bounded GitHub project work for the project set
+                                     in coord/tracking.json; actions: status,
+                                     board; preview shows the exact plan, e.g.
+                                     'unio track work preview status --issue N --text ...';
+                                     apply needs the printed digest plus
+                                     --confirm HEX --receipt FILE and is
+                                     never replayed
 
 work saving (private local snapshots under coord/saves, unverified)
   unio save create <w> <task>   save w's actual committed, staged, unstaged,
@@ -59870,6 +61658,136 @@ HELP
   cli_updates_awareness help || true
 }
 
+# BEGIN EMBEDDED UPGRADE WIRING
+# Self-update wiring (generated by tools/embed-upgrade.py). These arms only
+# exec the installed helper with the actual running paths; nothing here ever
+# upgrades automatically. `unio upgrade` is an explicit operator action and
+# `unio upgrade --check` is read-only.
+unio_upgrade_run() { # $@ = helper arguments (upgrade|rollback [--check])
+  command -v python3 >/dev/null 2>&1 || { echo "unio upgrade: Python 3 required" >&2; return 2; }
+  local helper="$CONF_DIR/lib/unio_upgrade.py"
+  if [ ! -f "$helper" ]; then
+    echo "unio upgrade: helper missing at $helper — reinstall Unio (same complete release)" >&2
+    return 2
+  fi
+  local self completion root
+  self=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
+  completion="${UNIO_COMPLETION_FILE:-${UNIO_COMPLETION_DIR:-$HOME/.local/share/bash-completion/completions}/unio}"
+  root=$(find_root 2>/dev/null) || root=""
+  exec python3 -I -S -B "$helper" --conf "$CONF_DIR" --bin "$self" \
+    --completion "$completion" --current "$UNIO_VERSION" --root "$root" "$@"
+}
+
+unio_upgrade_usage() { # public help in bash: never the updater's private flags
+  cat <<'UNIO_UPGRADE_HELP'
+usage: unio upgrade [--check]
+
+Update this unio installation to the newest release. Upgrading is an
+explicit operator action: unio never upgrades itself automatically.
+--check only reports what an upgrade would do; it changes nothing.
+UNIO_UPGRADE_HELP
+}
+
+unio_rollback_usage() { # public help in bash: never the updater's private flags
+  cat <<'UNIO_ROLLBACK_HELP'
+usage: unio rollback
+
+Restore the release that was installed before the last `unio upgrade`.
+Rolling back is an explicit operator action: unio never rolls back
+automatically.
+UNIO_ROLLBACK_HELP
+}
+
+cmd_upgrade() { # `unio upgrade [--check]`: explicit self-update, never automatic
+  local check='' arg
+  for arg in "$@"; do
+    case "$arg" in
+      --check) check=--check;;
+      --help|-h) unio_upgrade_usage; return;;
+      *) echo "usage: unio upgrade [--check] (unio upgrade --help)" >&2; return 2;;
+    esac
+  done
+  unio_upgrade_run upgrade $check
+}
+
+cmd_rollback() { # `unio rollback`: restore the previously installed release
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --help|-h) unio_rollback_usage; return;;
+      *) echo "usage: unio rollback (unio rollback --help)" >&2; return 2;;
+    esac
+  done
+  unio_upgrade_run rollback
+}
+
+unio_upgrade_notice() { # internal `notice` arm: interactive tty only, never in scripts
+  [ -t 0 ] && [ -t 1 ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local helper="$CONF_DIR/lib/unio_upgrade.py"
+  [ -f "$helper" ] || return 0
+  local self completion root
+  self=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
+  completion="${UNIO_COMPLETION_FILE:-${UNIO_COMPLETION_DIR:-$HOME/.local/share/bash-completion/completions}/unio}"
+  root=$(find_root 2>/dev/null) || root=""
+  # The helper prints the available-version notice only on stderr: pass
+  # stderr through exactly while it is a tty; anywhere else keep it
+  # silenced, retaining every helper switch.
+  if [ -t 2 ]; then
+    python3 -I -S -B "$helper" --conf "$CONF_DIR" --bin "$self" \
+      --completion "$completion" --current "$UNIO_VERSION" --root "$root" notice || true
+  else
+    python3 -I -S -B "$helper" --conf "$CONF_DIR" --bin "$self" \
+      --completion "$completion" --current "$UNIO_VERSION" --root "$root" notice 2>/dev/null || true
+  fi
+}
+# END EMBEDDED UPGRADE WIRING
+# BEGIN EMBEDDED UPGRADE WORK LOCK
+# Real work holds a nonblocking SHARED flock on $CONF_DIR/.unio-maintenance.lock
+# — the exact file the upgrade transaction locks EXCLUSIVE (generated by
+# tools/embed-upgrade.py). fd 8 stays open in this shell for the command's
+# whole lifetime and is inherited by every child, background workers
+# included, so `unio upgrade`/`unio rollback` can never replace a working
+# install while work runs; a command that cannot take the lock refuses
+# before anything starts. Read-only commands never reach this path, the
+# STOP file is not consulted, and a re-invoked child (`run -b`, `race`)
+# keeps the inherited locked fd instead of taking a second lock.
+unio_work_lock() { # take fd 8 SHARED, nonblocking, on the maintenance lock
+  local lock="$CONF_DIR/.unio-maintenance.lock"
+  if [ -L /proc/self/fd/8 ] && [ "$(readlink -- /proc/self/fd/8 2>/dev/null)" = "$lock" ]; then
+    return 0
+  fi
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+    die "refusing unsafe maintenance lock path: $lock"
+  fi
+  [ -d "$CONF_DIR" ] || die "missing configuration directory: $CONF_DIR"
+  exec 8>>"$lock"
+  if ! flock -s -n 8; then
+    die "an upgrade or rollback is in progress; no work was started — try again shortly"
+  fi
+}
+
+unio_work_guard() { # $@ = CLI argv; lock before real work is dispatched
+  # Every pass-through path returns explicit success: a bare
+  # [ ... ] && unio_work_lock chain returns 1 when the condition is false
+  # and set -e turns that into a silent kill of every normal command.
+  case "${1:-}" in
+    run|_continue-run|review|review-set|race|sabotage|dispatch|smoke)
+      unio_work_lock; return 0;;
+    save)
+      [ "${2:-}" = continue ] || return 0
+      unio_work_lock; return 0;;
+    lead-session)
+      case "${2:-}" in
+        start|run|recover) unio_work_lock; return 0;;
+        *) return 0;;
+      esac;;
+  esac
+  return 0
+}
+
+unio_work_guard "$@"
+# END EMBEDDED UPGRADE WORK LOCK
 case "${1:-help}" in
   init)     shift; cmd_init "$@";;
   run)      shift; cmd_run "$@";;
@@ -59909,6 +61827,10 @@ case "${1:-help}" in
   score)    shift; cmd_score "$@";;
   doctor)   shift; cmd_doctor "$@";;
   update)   shift; cmd_update "$@";;
+# BEGIN EMBEDDED UPGRADE DISPATCH
+  upgrade)  shift; cmd_upgrade "$@";;
+  rollback) shift; cmd_rollback "$@";;
+# END EMBEDDED UPGRADE DISPATCH
   new)      shift; cmd_new "$@";;
   version|-V|--version) cmd_version;;
   license)  cmd_license;;
@@ -63225,6 +65147,1693 @@ if __name__ == '__main__':
     sys.exit(main())
 UNIO_CLI_UPDATES_PY
 # END EMBEDDED CLI UPDATES
+# BEGIN EMBEDDED UPGRADE
+# Check every generated destination before replacing any upgrade file.
+for upgrade_dir in "$CONF_DIR/lib"; do
+  if [ -L "$upgrade_dir" ] || { [ -e "$upgrade_dir" ] && [ ! -d "$upgrade_dir" ]; }; then
+    echo "unio: refusing unsafe upgrade directory: $upgrade_dir" >&2
+    exit 1
+  fi
+done
+for upgrade_name in unio_upgrade.py unio_upgrade_files.py; do
+  upgrade_file="$CONF_DIR/lib/$upgrade_name"
+  if [ -L "$upgrade_file" ] || { [ -e "$upgrade_file" ] && { [ ! -f "$upgrade_file" ] || [ "$(stat -c '%h' -- "$upgrade_file")" != 1 ]; }; }; then
+    echo "unio: refusing unsafe upgrade file: $upgrade_file" >&2
+    exit 1
+  fi
+done
+mkdir -p "$CONF_DIR/lib"
+cat > "$CONF_DIR/lib/unio_upgrade.py" <<'UNIO_UPGRADE_PY'
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; additional terms: NOTICE.
+"""Unio self-upgrade CLI: latest-release check, bounded fetch, notice cache.
+
+Installed as $CONF_DIR/lib/unio_upgrade.py and invoked by the frozen wiring:
+
+  python3 -I -S -B "$CONF_DIR/lib/unio_upgrade.py" --conf "$CONF_DIR"
+      --bin "$running_executable" --completion "$completion_file"
+      --current "$UNIO_VERSION" --root "$optional_project_root" COMMAND [--check]
+
+Commands: `upgrade` (optionally `--check`), `rollback`, `notice` (internal,
+called by interactive help/doctor/resume only) and `notice-refresh` (internal
+detached refresher). No automatic upgrade ever runs from here.
+
+This module owns check/fetch/cache/notice only. The actual install/rollback
+transaction lives in the sibling unio_upgrade_files.py, imported by exact
+path in isolated mode (never by package or subprocess). The wiring holds
+flock SHARED on $CONF_DIR/.unio-maintenance.lock during native work; the
+files module takes the nonblocking EXCLUSIVE lease plus the busy check. The
+installer handed to the files module is already downloaded here, checksum
+verified and staged to a temp path valid until that call returns.
+
+Network contract (fixed, no bypass):
+- Latest stable metadata comes only from the fixed official GitHub API URL
+  https://api.github.com/repos/damt-xyz/unio/releases/latest over HTTPS.
+- The release tag must be a canonical exact vX.Y.Z, published non-draft and
+  non-prerelease; anything else is refused.
+- Only the exact unio-install.sh and SHA256SUMS assets are fetched, from the
+  fixed official release-download path for that exact tag; redirect hops are
+  constrained to official GitHub hosts. Arbitrary download URLs from the
+  metadata (browser_download_url) are never used.
+- Response sizes and request timeouts are bounded. The SHA256SUMS file must
+  carry exactly one well-formed unio-install.sh entry (malformed, duplicate
+  or missing entries are refused), the installer digest must match it
+  strictly, and GitHub asset sha256 metadata is cross-checked when present.
+- No auth, alternate mirrors, endpoint env overrides or shell interpolation.
+
+`upgrade --check` never installs and never downloads installer assets; it
+reports current->latest honestly, refuses any downgrade and discloses a
+newer local version. `rollback` is fully offline.
+
+Notice: one short available-version line on stderr when a cached newer
+version exists; a daily, lock-held, detached silent refresh also caches
+failures so a broken network is not re-hit repeatedly. Env switches:
+UNIO_CLI_UPDATES_OFF=1 / UNIO_UPGRADE_OFF=1 disable the notice awareness;
+UNIO_CLI_UPDATES_OFFLINE=1 / UNIO_UPGRADE_OFFLINE=1 forbid every network
+operation including explicit check/install. UNIO_UPGRADE_TIMEOUT bounds each
+request (default 15 s, 60 max); UNIO_UPGRADE_MAX_AGE bounds notice cache
+freshness (default 86400 s = daily). Error output is always a short safe
+operator message: no raw remote content, no paths, no stack traces.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+API_LATEST_URL = 'https://api.github.com/repos/damt-xyz/unio/releases/latest'
+RELEASE_DOWNLOAD_BASE = 'https://github.com/damt-xyz/unio/releases/download'
+INSTALLER_NAME = 'unio-install.sh'
+SUMS_NAME = 'SHA256SUMS'
+# Official GitHub endpoints only: API host, release page host and the two
+# asset CDN hosts a release download may redirect through.
+ALLOWED_HOSTS = frozenset(('api.github.com', 'github.com',
+                           'objects.githubusercontent.com',
+                           'release-assets.githubusercontent.com'))
+METADATA_MAX_BYTES = 262144
+SUMS_MAX_BYTES = 65536
+INSTALLER_MAX_BYTES = 67108864  # 64 MiB: far above any real installer
+CACHE_MAX_BYTES = 65536
+CLOCK_SKEW_TOLERANCE = 300.0
+UA = 'unio-upgrade/1 (+https://github.com/damt-xyz/unio)'
+TAG_RE = re.compile(r'v(\d+)\.(\d+)\.(\d+)$')
+VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)$')
+DIGEST_RE = re.compile(r'[0-9a-f]{64}$')
+SUMS_LINE_RE = re.compile(r'([0-9a-f]{64})[ ]+(\*?)(\S+)$')
+NOTICE_SCHEMA_VERSION = 1
+NOTICE_KIND = 'unio-upgrade-notice'
+FILES_MODULE_NAME = 'unio_upgrade_files.py'
+# Test injection point: exact path of the transaction module.
+FILES_PATH_OVERRIDE = None
+
+
+class UsageError(Exception):
+    """Bad invocation; the message is safe to show."""
+
+
+class FetchError(Exception):
+    """Bounded network/metadata failure; the message is safe to show."""
+
+
+class Refusal(Exception):
+    """Deliberate refusal; the message is safe to show."""
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso():
+    return now().replace(microsecond=0).isoformat()
+
+
+def parse_iso(text):
+    try:
+        stamp = datetime.fromisoformat(text)
+        if stamp.tzinfo is None:
+            return None
+        return stamp
+    except (TypeError, ValueError):
+        return None
+
+
+def age_seconds(text):
+    stamp = parse_iso(text) if isinstance(text, str) else None
+    if stamp is None:
+        return None
+    delta = (now() - stamp).total_seconds()
+    if delta < -CLOCK_SKEW_TOLERANCE:
+        return None
+    return max(0.0, delta)
+
+
+def env_int(name, default, low, high):
+    raw = os.environ.get(name, '')
+    if not raw:
+        return default
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
+def notice_off():
+    return os.environ.get('UNIO_CLI_UPDATES_OFF', '0') == '1' \
+        or os.environ.get('UNIO_UPGRADE_OFF', '0') == '1'
+
+
+def network_offline():
+    return os.environ.get('UNIO_CLI_UPDATES_OFFLINE', '0') == '1' \
+        or os.environ.get('UNIO_UPGRADE_OFFLINE', '0') == '1'
+
+
+def request_timeout():
+    return env_int('UNIO_UPGRADE_TIMEOUT', 15, 1, 60)
+
+
+def max_age_seconds():
+    return env_int('UNIO_UPGRADE_MAX_AGE', 86400, 60, 604800)
+
+
+def version_key(text):
+    return tuple(int(part) for part in text.split('.'))
+
+
+def validate_version(text, what='version'):
+    if not isinstance(text, str) or VERSION_RE.fullmatch(text) is None:
+        raise UsageError('invalid %s %r: expected X.Y.Z' % (what, text))
+    return text
+
+
+def url_allowed(url):
+    """Official HTTPS GitHub endpoints only, at every hop including
+    redirects: https scheme, no userinfo, host in the fixed allowlist."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme != 'https' or parts.username or parts.password:
+        return False
+    host = parts.hostname
+    return bool(host) and host.lower() in ALLOWED_HOSTS
+
+
+class _RedirectGuard(HTTPRedirectHandler):
+    """Refuses any redirect hop outside the official GitHub hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not url_allowed(newurl):
+            raise FetchError('redirect to an unapproved host refused')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = build_opener(_RedirectGuard())
+
+
+def fetch(url, limit, timeout):
+    """Bounded HTTPS fetch of a pre-validated official URL. Returns bytes;
+    raises FetchError with a short safe message on any failure. Offline
+    switches are enforced here too, so no caller can bypass them."""
+    if network_offline():
+        raise FetchError('offline mode: the network is disabled by the environment')
+    if not url_allowed(url):
+        raise FetchError('refused: request URL is not an official GitHub endpoint')
+    request = Request(url, headers={'User-Agent': UA})
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            data = response.read(limit + 1)
+    except FetchError:
+        raise
+    except (URLError, OSError, ValueError):
+        raise FetchError('download failed (network error)')
+    if len(data) > limit:
+        raise FetchError('download failed (response larger than the allowed bound)')
+    return data
+
+
+def fetch_json(url, timeout):
+    data = fetch(url, METADATA_MAX_BYTES, timeout)
+    try:
+        document = json.loads(data.decode('utf-8'))
+    except (ValueError, UnicodeError):
+        raise FetchError('release metadata rejected: not readable JSON')
+    if not isinstance(document, dict):
+        raise FetchError('release metadata rejected: unexpected format')
+    return document
+
+
+def release_facts(document):
+    """Strict latest-stable validation: canonical exact vX.Y.Z tag, published
+    non-draft non-prerelease. Returns (tag, plain_version)."""
+    tag = document.get('tag_name')
+    if not isinstance(tag, str):
+        raise FetchError('release metadata rejected: missing tag')
+    match = TAG_RE.fullmatch(tag)
+    if match is None:
+        raise FetchError('release metadata rejected: tag is not a stable vX.Y.Z')
+    if document.get('draft') is not False or document.get('prerelease') is not False:
+        raise FetchError('release metadata rejected: release is draft or prerelease')
+    assets = document.get('assets')
+    if assets is not None and not isinstance(assets, list):
+        raise FetchError('release metadata rejected: malformed asset list')
+    return tag, '%s.%s.%s' % match.groups()
+
+
+def download_url(tag, name):
+    return '%s/%s/%s' % (RELEASE_DOWNLOAD_BASE, tag, name)
+
+
+def asset_digest(document, name):
+    """GitHub sha256 asset metadata when present; None when absent. Any
+    present-but-malformed digest is a refusal, never a skip."""
+    for asset in document.get('assets') or []:
+        if not isinstance(asset, dict) or asset.get('name') != name:
+            continue
+        raw = asset.get('digest')
+        if raw is None:
+            return None
+        value = raw[7:] if isinstance(raw, str) and raw.startswith('sha256:') else raw
+        if isinstance(value, str) and DIGEST_RE.fullmatch(value):
+            return value
+        raise FetchError('release metadata rejected: malformed digest for %s' % name)
+    return None
+
+
+def parse_sums(data):
+    """Strict SHA256SUMS parse for the installer entry: exactly one
+    well-formed unio-install.sh line; malformed lines, duplicates or a
+    missing entry are refusals. Other assets' lines are ignored."""
+    try:
+        text = data.decode('utf-8')
+    except UnicodeError:
+        raise FetchError('checksum file rejected: unreadable')
+    entries = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = SUMS_LINE_RE.fullmatch(line.strip())
+        if match is None:
+            raise FetchError('checksum file rejected: malformed entry')
+        if match.group(3) == INSTALLER_NAME:
+            entries.append(match.group(1))
+    if not entries:
+        raise FetchError('checksum file rejected: no unio-install.sh entry')
+    if len(entries) > 1:
+        raise FetchError('checksum file rejected: duplicate unio-install.sh entries')
+    return entries[0]
+
+
+def files_module_path():
+    if FILES_PATH_OVERRIDE is not None:
+        return Path(FILES_PATH_OVERRIDE)
+    return Path(__file__).resolve().with_name(FILES_MODULE_NAME)
+
+
+def load_files_module():
+    """Import the sibling transaction module by exact path (isolated mode:
+    no package, no subprocess). Never touches the network."""
+    path = files_module_path()
+    try:
+        if not path.is_file():
+            raise Refusal('installation module missing: cannot proceed')
+        spec = importlib.util.spec_from_file_location('unio_upgrade_files', path)
+        if spec is None or spec.loader is None:
+            raise Refusal('installation module unavailable: cannot proceed')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Refusal:
+        raise
+    except Exception:
+        raise Refusal('installation module unreadable: cannot proceed')
+    return module
+
+
+def stage_installer(conf, data):
+    """Stage the verified installer bytes to a temp path that stays valid
+    across the files-module call; the caller removes it afterwards."""
+    try:
+        handle, name = tempfile.mkstemp(prefix='unio-upgrade-installer-',
+                                        dir=str(conf))
+    except OSError:
+        handle, name = tempfile.mkstemp(prefix='unio-upgrade-installer-')
+    with os.fdopen(handle, 'wb') as handle_out:
+        handle_out.write(data)
+    return Path(name)
+
+
+def notice_dir(conf):
+    return Path(conf) / 'upgrade'
+
+
+def notice_cache_path(conf):
+    return notice_dir(conf) / 'notice.json'
+
+
+def _reject_duplicate_keys(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError('duplicate key')
+        seen.add(key)
+    return dict(pairs)
+
+
+def load_notice_cache(conf):
+    """Bounded, no-follow, nonblocking read of the notice cache; any
+    malformed or oversized document is quiet Unknown, never an error."""
+    path = notice_cache_path(conf)
+    try:
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        meta = os.fstat(handle)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > CACHE_MAX_BYTES:
+            return None
+        data = b''
+        while len(data) <= CACHE_MAX_BYTES:
+            block = os.read(handle, min(65536, CACHE_MAX_BYTES + 1 - len(data)))
+            if not block:
+                break
+            data += block
+    except OSError:
+        return None
+    finally:
+        os.close(handle)
+    if len(data) > CACHE_MAX_BYTES:
+        return None
+    try:
+        document = json.loads(data.decode('utf-8'),
+                             object_pairs_hook=_reject_duplicate_keys)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(document, dict) \
+            or document.get('schema_version') != NOTICE_SCHEMA_VERSION \
+            or document.get('kind') != NOTICE_KIND:
+        return None
+    version = document.get('latest_version')
+    status = document.get('status')
+    checked = document.get('checked_at')
+    if version is not None and (not isinstance(version, str)
+                                or VERSION_RE.fullmatch(version) is None):
+        return None
+    if not isinstance(status, str) or len(status) > 64 \
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in status):
+        return None
+    if not isinstance(checked, str) or parse_iso(checked) is None:
+        return None
+    return {'latest_version': version, 'status': status, 'checked_at': checked}
+
+
+def save_notice_cache(conf, version, status):
+    """Atomic cache replace through a private temp file in the notice dir.
+    Failures are cached too, so repeat requests are avoided."""
+    directory = notice_dir(conf)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(prefix='.notice-', dir=str(directory))
+    except OSError:
+        return False
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            out.write(json.dumps({'schema_version': NOTICE_SCHEMA_VERSION,
+                                  'kind': NOTICE_KIND, 'latest_version': version,
+                                  'status': status, 'checked_at': iso()},
+                                 indent=2, sort_keys=True) + '\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, notice_cache_path(conf))
+        return True
+    except OSError:
+        return False
+    finally:
+        if os.path.exists(name):
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+
+
+def cached_latest(conf):
+    """Fresh cached latest version, or None. Only a fresh, well-formed,
+    status-ok entry counts."""
+    entry = load_notice_cache(conf)
+    if not entry or entry['status'] != 'ok' or not entry['latest_version']:
+        return None
+    age = age_seconds(entry['checked_at'])
+    if age is None or age > max_age_seconds():
+        return None
+    return entry['latest_version']
+
+
+def _interactive_entry():
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (ValueError, OSError):
+        return False
+
+
+def spawn_refresh(conf):
+    """Short detached silent refresh of the notice cache (never a worker
+    invocation); failures are quiet by design."""
+    try:
+        subprocess.Popen([sys.executable, '-I', '-S', '-B',
+                          os.path.abspath(__file__), '--conf', str(conf),
+                          'notice-refresh'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def require_args(args, command):
+    if not args.conf:
+        raise UsageError('missing --conf')
+    if not args.current:
+        raise UsageError('missing --current')
+    validate_version(args.current, 'current version')
+    if command in ('upgrade', 'rollback') and not args.bin:
+        raise UsageError('missing --bin')
+
+
+def completion_path(args):
+    if args.completion:
+        return Path(args.completion)
+    home = os.environ.get('HOME')
+    if not home:
+        raise UsageError('completion path unknown (no HOME)')
+    return Path(home) / '.local/share/bash-completion/completions/unio'
+
+
+def root_path(args):
+    return Path(args.root) if args.root else None
+
+
+def report_check(current, latest, note=None):
+    """Honest --check verdict: update available, up to date, or a disclosed
+    newer local version (never a downgrade)."""
+    if version_key(latest) > version_key(current):
+        verdict = 'update available: %s -> %s' % (current, latest)
+    elif latest == current:
+        verdict = 'up to date (%s)' % current
+    else:
+        verdict = ('local %s is newer than the latest release %s — '
+                   'no downgrade' % (current, latest))
+    suffix = ' (offline: %s)' % note if note else ''
+    print('unio upgrade --check: %s — check only, nothing was installed%s'
+          % (verdict, suffix))
+    return 0
+
+
+def do_upgrade(args):
+    require_args(args, 'upgrade')
+    conf = Path(args.conf)
+    current = args.current
+    if network_offline():
+        latest = cached_latest(conf)
+        if args.check and latest is not None:
+            return report_check(current, latest, note='used the cached result')
+        where = 'unio upgrade --check' if args.check else 'unio upgrade'
+        print('%s: offline mode — the network is disabled by the environment; '
+              'nothing was downloaded or installed' % where, file=sys.stderr)
+        return 1
+    timeout = request_timeout()
+    document = fetch_json(API_LATEST_URL, timeout)
+    tag, target = release_facts(document)
+    if args.check:
+        return report_check(current, target)
+    if target == current:
+        print('unio upgrade: already up to date (%s) — nothing to install' % current)
+        return 0
+    if version_key(target) < version_key(current):
+        print('unio upgrade: refusing downgrade: latest release %s is older '
+              'than current %s' % (target, current), file=sys.stderr)
+        return 1
+    sums = fetch(download_url(tag, SUMS_NAME), SUMS_MAX_BYTES, timeout)
+    installer = fetch(download_url(tag, INSTALLER_NAME), INSTALLER_MAX_BYTES, timeout)
+    expected = parse_sums(sums)
+    actual = hashlib.sha256(installer).hexdigest()
+    if actual != expected:
+        raise FetchError('installer checksum mismatch — refusing to install')
+    for name, digest in ((SUMS_NAME, hashlib.sha256(sums).hexdigest()),
+                        (INSTALLER_NAME, actual)):
+        metadata = asset_digest(document, name)
+        if metadata is not None and metadata != digest:
+            raise FetchError('release digest metadata mismatch for %s — '
+                             'refusing to install' % name)
+    staged = stage_installer(conf, installer)
+    try:
+        files = load_files_module()
+        try:
+            result = files.upgrade(staged, conf=conf, binary=Path(args.bin),
+                                   completion=completion_path(args), current=current,
+                                   target=target, root=root_path(args))
+        except RuntimeError as failure:
+            raise Refusal(str(failure))
+        except (UsageError, Refusal, FetchError):
+            raise
+        except Exception:
+            raise Refusal('installation failed')
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink()
+    print('unio upgrade: %s -> %s complete' % (current, result))
+    print('rollback available: run `unio rollback` to return to %s' % current)
+    return 0
+
+
+def do_rollback(args):
+    """Fully offline: no network call exists on this path."""
+    require_args(args, 'rollback')
+    files = load_files_module()
+    try:
+        result = files.rollback(conf=Path(args.conf), binary=Path(args.bin),
+                                completion=completion_path(args),
+                                current=args.current, root=root_path(args))
+    except RuntimeError as failure:
+        raise Refusal(str(failure))
+    except (UsageError, Refusal, FetchError):
+        raise
+    except Exception:
+        raise Refusal('rollback failed')
+    print('unio rollback complete: now %s' % result)
+    return 0
+
+
+def do_notice(args):
+    """One short available-version line on stderr when a cached newer version
+    exists; a detached silent refresh is spawned only for a stale cache at a
+    genuinely interactive entry. Never blocks, never fetches inline."""
+    require_args(args, 'notice')
+    if notice_off():
+        return 0
+    conf = Path(args.conf)
+    entry = load_notice_cache(conf)
+    version = entry['latest_version'] if entry else None
+    if version and version_key(version) > version_key(args.current):
+        print('unio %s available (current %s) — run `unio upgrade` to update'
+              % (version, args.current), file=sys.stderr)
+    age = age_seconds(entry['checked_at']) if entry else None
+    if (age is None or age > max_age_seconds()) and not network_offline() \
+            and _interactive_entry():
+        spawn_refresh(conf)
+    return 0
+
+
+def do_notice_refresh(args):
+    """Internal detached refresher: lock-held, silent, bounded by SIGALRM,
+    caches success and failure alike (a fresh cache suppresses the fetch)."""
+    if notice_off() or network_offline():
+        return 0
+    if not args.conf:
+        return 0
+    conf = Path(args.conf)
+    try:
+        notice_dir(conf).mkdir(parents=True, exist_ok=True)
+        directory_fd = os.open(notice_dir(conf),
+                               os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                               | os.O_DIRECTORY)
+    except OSError:
+        return 0
+    lock_fd = None
+    try:
+        lock_fd = os.open('notice.lock',
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                          0o600, dir_fd=directory_fd)
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            os.close(lock_fd)
+            lock_fd = None
+            return 0
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0  # another refresh is already running
+        entry = load_notice_cache(conf)
+        age = age_seconds(entry['checked_at']) if entry else None
+        if entry is not None and age is not None and age <= max_age_seconds():
+            return 0  # fresh cache (success or failure): no repeat request
+        timeout = request_timeout()
+        alarmed = False
+        try:
+            signal.signal(signal.SIGALRM, _alarm)
+            signal.alarm(2 * timeout + 10)
+            alarmed = True
+        except ValueError:
+            pass  # non-main thread: the per-request timeout still bounds us
+        try:
+            version, status = None, 'unavailable'
+            try:
+                document = fetch_json(API_LATEST_URL, timeout)
+                _, version = release_facts(document)
+                status = 'ok'
+            except FetchError:
+                pass  # the failure is cached below to avoid repeat requests
+            save_notice_cache(conf, version, status)
+        except _Deadline:
+            pass  # the bound held; the cache stays stale honestly
+        finally:
+            if alarmed:
+                with contextlib.suppress(ValueError, OSError):
+                    signal.alarm(0)
+        return 0
+    finally:
+        if lock_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        os.close(directory_fd)
+
+
+class _Deadline(BaseException):
+    """BaseException so no broad except in the refresh swallows the bound."""
+
+
+def _alarm(signum, frame):
+    raise _Deadline('deadline exceeded')
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog='unio-upgrade', allow_abbrev=False,
+        description='Unio self-upgrade: check, fetch and install the latest '
+                    'stable release, or roll back (stdlib only, offline help)')
+    parser.add_argument('--conf', metavar='DIR', help='Unio config directory')
+    parser.add_argument('--bin', metavar='FILE', help='running unio executable path')
+    parser.add_argument('--completion', metavar='FILE', default=None,
+                        help='bash completion file path')
+    parser.add_argument('--current', metavar='X.Y.Z', default=None,
+                        help='current installed unio version')
+    parser.add_argument('--root', metavar='PATH', default='',
+                        help='project root when inside a Unio project')
+    commands = parser.add_subparsers(dest='command', required=True)
+    upgrade = commands.add_parser('upgrade', allow_abbrev=False,
+                                  description='check and install the latest stable '
+                                              'release (no automatic downgrade)')
+    upgrade.add_argument('--check', action='store_true',
+                         help='report only; never download installer assets '
+                              'and never install')
+    commands.add_parser('rollback', allow_abbrev=False,
+                        description='roll back to the previous install (fully offline)')
+    notice = commands.add_parser('notice', allow_abbrev=False,
+                                 description='one short available-version line from '
+                                             'the cache (internal, interactive entry)')
+    commands.add_parser('notice-refresh', allow_abbrev=False,
+                        description='internal silent cache refresher')
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == 'upgrade':
+            return do_upgrade(args)
+        if args.command == 'rollback':
+            return do_rollback(args)
+        if args.command == 'notice':
+            return do_notice(args)
+        if args.command == 'notice-refresh':
+            return do_notice_refresh(args)
+    except UsageError as failure:
+        print('unio upgrade: %s' % failure, file=sys.stderr)
+        return 2
+    except (Refusal, FetchError) as failure:
+        print('unio upgrade: %s' % failure, file=sys.stderr)
+        return 1
+    except Exception:
+        print('unio upgrade: operation failed', file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+UNIO_UPGRADE_PY
+cat > "$CONF_DIR/lib/unio_upgrade_files.py" <<'UNIO_UPGRADE_FILES_PY'
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
+"""Unio self-upgrade installation transaction and one-step rollback.
+
+Installed as $CONF_DIR/lib/unio_upgrade_files.py beside unio_upgrade.py
+(the CLI and fetch half, which imports this module by exact file path under
+python3 -I -S -B). Standard library only; nothing runs at import.
+
+upgrade(installer, *, conf, binary, completion, current, target, root=None)
+  The installer file is already downloaded and digest-checked upstream and
+  stays valid until this call returns. It is run once with bash into an
+  empty private temporary HOME/UNIO_BIN_DIR/UNIO_CONF_DIR/UNIO_COMPLETION_DIR
+  (a fresh environment; no inherited UNIO_* overrides). Nothing else is ever
+  executed on behalf of a user or agent. The staged command must report
+  exactly `target` via `unio version`, and `target` must be plain X.Y.Z and
+  strictly newer than `current`. While the exclusive lock is held the
+  installed command itself is re-probed and must still report `current`, so
+  a second stale invocation cannot clobber a newer installation or undo a
+  good backup. An explicit manifest of the generated lib,
+  legal, binary and completion files plus ONLY missing templates is then
+  installed with atomic per-file replacement, binary last, preserving each
+  existing destination mode. agents.conf, auth, existing templates, user
+  settings and projects are never touched, and no broad removals happen:
+  stale files from older releases stay. Paths with spaces and relocated
+  installs are supported.
+
+rollback(*, conf, binary, completion, current, root=None)
+  Restores the one prior successful upgrade from conf/.unio-rollback/.
+  It refuses when no backup exists, when the backup or any installed file
+  or its mode changed since the upgrade (exact sha256 and mode
+  comparison), when the installed release no longer equals the backup
+  target, or when the backup does not identify this exact installation
+  (conf/binary/completion paths pinned at upgrade time). Restored keys are
+  stable relative names; restore paths are always derived, never read from
+  the backup. Restores binary last, removes exactly the files the upgrade
+  created, undoes partial restores on errors, and reports uncertainty,
+  keeping the backup and snapshot material for manual recovery, if an
+  undo itself fails.
+
+Both entry points hold a nonblocking exclusive flock on
+conf/.unio-maintenance.lock across the whole operation (the Bash wiring
+holds that lock shared for native work commands and lead sessions), and
+while locked check the optional project root with real Unio conventions:
+every held coord/.locks/*.lock covers local workers, the managed lead
+session and review activity. A coord/STOP marker only blocks new project
+work, so it deliberately does not refuse this maintenance and is never
+modified; an occupied or ambiguous lock file does. A quiet project (no
+coord/) and outside-project use (root=None) proceed; sessions are never
+started or stopped. Symlinks, non-regular files, relative or traversing
+paths and unsafe destinations are refused. Every refusal raises
+RuntimeError with a short, safe operator message.
+
+Backup layout under conf/.unio-rollback/ (private, 0700):
+  manifest.json  {"schema_version", "from", "to", "created_at", "conf",
+                 "binary", "completion", "files": {key: record}}
+  files/<key>    pre-upgrade content of each replaced file
+Keys: "bin", "completion", "lib/<rel>", "legal/<rel>", "template/<rel>"
+(template keys restore under conf/templates/). Records carry existed,
+pre/post sha256 and file modes.
+
+Transaction ordering: the complete next backup (file blobs plus a
+prewritten manifest) is built and fsynced in private staging
+(conf/.unio-rollback.next-*) before anything is installed; files are
+then replaced one by one, each undone on error; the backup is published
+last by renaming it into the live slot, restoring the prior backup slot
+if that rename fails. Any failure before or during publication restores
+the pre-upgrade files, modes and the prior successful backup slot. When
+an automatic undo itself fails, no recovery material is discarded: the
+refusal reports the unknown state and the recovery directory holding the
+backup evidence. Crash atomicity across the whole transaction is not
+promised; leftovers of interrupted attempts (staging or retired
+directories) are never deleted by later runs, because paths are only
+cleaned up when the current operation provably created them on a safe
+outcome.
+"""
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+
+SCHEMA_VERSION = 1
+MAINTENANCE_LOCK = '.unio-maintenance.lock'
+BACKUP_DIR = '.unio-rollback'
+MANIFEST_NAME = 'manifest.json'
+BACKUP_FILES = 'files'
+NEXT_PREFIX = '.unio-rollback.next-'
+RETIRED_PREFIX = '.unio-rollback.retired-'
+VERSION_RE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+SHA256_RE = re.compile(r'[0-9a-f]{64}')
+NAME_RE = re.compile(r'[A-Za-z0-9_+.-]+')
+KEY_RE = re.compile(r'(?:lib|legal|template)/[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*')
+GROUP_RANK = {'lib': 0, 'legal': 1, 'template': 2, 'completion': 3, 'bin': 4}
+COPY_CHUNK = 1024 * 1024
+MAX_MANIFEST_FILES = 8192
+MAX_INSTALL_BYTES = 512 * 1024 * 1024
+MAX_LOCK_PROBES = 512
+MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+INSTALLER_TIMEOUT = 600
+PROBE_TIMEOUT = 60
+PROBE_LIMIT = 4096
+INSTALLER_OUTPUT_LIMIT = 65536
+
+
+def _refuse(message):
+    raise RuntimeError(message)
+
+
+class _RecoveryNeeded(RuntimeError):
+    """Refusal whose automatic undo is incomplete; material is preserved."""
+
+
+def _check_version(text, label):
+    if not isinstance(text, str) or VERSION_RE.fullmatch(text) is None:
+        _refuse(label + ' version must be plain X.Y.Z')
+
+
+def _version_key(text):
+    return tuple(int(part) for part in text.split('.'))
+
+
+def _lstat(path):
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def _real_dir(path):
+    info = _lstat(path)
+    return info is not None and stat.S_ISDIR(info.st_mode)
+
+
+def _real_file(path):
+    info = _lstat(path)
+    return info is not None and stat.S_ISREG(info.st_mode)
+
+
+def _require_abs(path, label):
+    if not os.path.isabs(str(path)):
+        _refuse(label + ' path must be absolute')
+    return os.path.abspath(str(path))
+
+
+def _root_or_none(root):
+    if root is None:
+        return None
+    text = str(root)
+    if text == '':
+        return None
+    return _require_abs(text, 'project root')
+
+
+class _MaintenanceLock:
+    """Nonblocking exclusive flock on conf/.unio-maintenance.lock."""
+
+    def __init__(self, conf):
+        self.conf = conf
+        self.path = os.path.join(conf, MAINTENANCE_LOCK)
+        self.fd = None
+
+    def __enter__(self):
+        if not _real_dir(self.conf):
+            _refuse('configuration directory not found or unsafe')
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600)
+        except OSError:
+            _refuse('maintenance lock unavailable')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            _refuse('another upgrade or maintenance operation is active')
+        except OSError:
+            os.close(fd)
+            _refuse('maintenance lock unavailable')
+        self.fd = fd
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+def _project_busy_reason(root):
+    """Real Unio busy conventions; None means not busy or no project.
+
+    A coord/STOP marker only blocks the start of new project work, so it is
+    deliberately not busy state here and is never modified."""
+    if root is None:
+        return None
+    if not _real_dir(root):
+        return 'project root not found or unsafe'
+    coord = os.path.join(root, 'coord')
+    info = _lstat(coord)
+    if info is None:
+        return None  # Quiet project: nothing is coordinated here.
+    if not stat.S_ISDIR(info.st_mode):
+        return 'unsafe project coord directory'
+    locks = os.path.join(coord, '.locks')
+    info = _lstat(locks)
+    if info is None:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return 'unsafe project locks directory'
+    try:
+        with os.scandir(locks) as entries:
+            names = [entry.name for entry in entries]
+    except OSError:
+        return 'project locks unreadable'
+    if len(names) > MAX_LOCK_PROBES:
+        return 'too many project lock files'
+    for name in sorted(names):
+        if not name.endswith('.lock'):
+            continue  # Coordinated data such as .owners or slot dirs.
+        path = os.path.join(locks, name)
+        info = _lstat(path)
+        if info is None:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            # An unusable lock file is ambiguous, never idle (engine
+            # lock_probe convention: nonregular locks count as held).
+            return 'unsafe project lock file: ' + name
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return 'project lock unreadable: ' + name
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 'project work is active (lock: ' + name + ')'
+            except OSError:
+                return 'project lock unreadable: ' + name
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return None
+
+
+def _refuse_if_busy(root):
+    reason = _project_busy_reason(root)
+    if reason is not None:
+        _refuse(reason)
+
+
+def _child_path():
+    return os.environ.get('PATH') or '/usr/bin:/bin'
+
+
+def _run_capped(argv, env, timeout, limit, label, cwd=None):
+    """Run a fixed argv with bounded time and output; no shell, no eval."""
+    with tempfile.TemporaryFile() as sink:
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                    stdout=sink, stderr=subprocess.STDOUT,
+                                    env=env, cwd=cwd)
+        except OSError:
+            _refuse('cannot run ' + label)
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            _refuse(label + ' timed out')
+        sink.seek(0)
+        data = sink.read(limit + 1)
+    if len(data) > limit:
+        _refuse(label + ' output too large')
+    return code, data
+
+
+def _run_installer(installer, stage):
+    if not _real_file(installer):
+        _refuse('installer is missing or not a regular file')
+    home = os.path.join(stage, 'home')
+    stage_bin = os.path.join(stage, 'bin')
+    stage_conf = os.path.join(stage, 'conf')
+    stage_comp = os.path.join(stage, 'completion')
+    for path in (home, stage_bin, stage_conf, stage_comp):
+        os.mkdir(path, 0o700)
+    env = {
+        'PATH': _child_path(),
+        'HOME': home,
+        'UNIO_BIN_DIR': stage_bin,
+        'UNIO_CONF_DIR': stage_conf,
+        'UNIO_COMPLETION_DIR': stage_comp,
+    }
+    code, _ = _run_capped(['bash', installer], env, INSTALLER_TIMEOUT,
+                          INSTALLER_OUTPUT_LIMIT, 'installer', cwd=stage)
+    if code != 0:
+        _refuse('installer exited with status ' + str(code))
+    return stage_conf, stage_bin, stage_comp, home
+
+
+def _parse_cli_version(out, label):
+    lines = out.splitlines()
+    first = lines[0] if lines else b''
+    match = re.match(rb'Unio ([0-9]+\.[0-9]+\.[0-9]+) \(', first)
+    if match is None:
+        _refuse(label + ' reported an unrecognized version')
+    return match.group(1).decode('ascii')
+
+
+def _staged_cli_version(stage_bin, stage_home, stage_conf):
+    exe = os.path.join(stage_bin, 'unio')
+    if not _real_file(exe):
+        _refuse('staged command is missing or not a regular file')
+    if not os.access(exe, os.X_OK):
+        _refuse('staged command is not executable')
+    env = {'PATH': _child_path(), 'HOME': stage_home,
+           'UNIO_CONF_DIR': stage_conf}
+    code, out = _run_capped([exe, 'version'], env, PROBE_TIMEOUT,
+                            PROBE_LIMIT, 'staged command')
+    if code != 0:
+        _refuse('staged command failed to report its version')
+    return _parse_cli_version(out, 'staged command')
+
+
+def _recheck_installed(binary, conf, expected):
+    """Under the maintenance lock: the live install must match expected.
+
+    A second, stale invocation of the upgrade wiring must refuse instead
+    of undoing or overwriting a newer good installation."""
+    if not _real_file(binary):
+        _refuse('installed command is missing or not a regular file')
+    if not os.access(binary, os.X_OK):
+        _refuse('installed command is not executable')
+    env = {'PATH': _child_path(), 'UNIO_CONF_DIR': conf}
+    home = os.environ.get('HOME')
+    if home:
+        env['HOME'] = home
+    code, out = _run_capped([binary, 'version'], env, PROBE_TIMEOUT,
+                            PROBE_LIMIT, 'installed command')
+    if code != 0:
+        _refuse('installed command failed to report its version')
+    installed = _parse_cli_version(out, 'installed command')
+    if installed != expected:
+        _refuse('installed release is ' + installed
+                + ', expected ' + expected)
+
+
+def _safe_rel_parts(rel, label):
+    parts = rel.split('/')
+    if not parts or any(part in ('', '.', '..') for part in parts):
+        _refuse('unsafe ' + label + ' path')
+    for part in parts:
+        if part.startswith('.') or NAME_RE.fullmatch(part) is None:
+            _refuse('unsafe ' + label + ' path')
+    return parts
+
+
+def _walk_staged(base, label):
+    """Bounded scan of regular staged files under one directory."""
+    if not _real_dir(base):
+        _refuse('staged ' + label + ' tree is missing or unsafe')
+    found = []
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames.sort()
+        for name in sorted(dirnames):
+            if not _real_dir(os.path.join(dirpath, name)):
+                _refuse('staged ' + label + ' directory is a symlink or special file')
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            info = _lstat(path)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                _refuse('staged ' + label + ' file is a symlink or special file')
+            rel = os.path.relpath(path, base)
+            parts = _safe_rel_parts(rel, 'staged ' + label)
+            total += info.st_size
+            found.append((rel, parts, path, info))
+    return found, total
+
+
+def _scan_stage(stage_conf, stage_bin, stage_comp, conf, binary, completion):
+    """Explicit manifest: lib, legal, binary, completion, missing templates."""
+    entries = []
+    total = 0
+    for group in ('lib', 'legal', 'template'):
+        dest_group = 'templates' if group == 'template' else group
+        found, size = _walk_staged(os.path.join(stage_conf, dest_group),
+                                   group)
+        total += size
+        for rel, parts, path, info in found:
+            key = group + '/' + rel
+            dest = os.path.join(conf, dest_group, *parts)
+            if group == 'template' and os.path.lexists(dest):
+                continue  # Never touch an existing template.
+            entries.append({
+                'key': key, 'group': group, 'src': path, 'dest': dest,
+                'base': conf, 'chain_parts': [dest_group] + parts[:-1],
+                'managed': True,
+                'staged_mode': info.st_mode & 0o7777,
+            })
+    for key, src, dest in (('completion', os.path.join(stage_comp, 'unio'),
+                            completion),
+                           ('bin', os.path.join(stage_bin, 'unio'), binary)):
+        if not _real_file(src):
+            _refuse('staged ' + key + ' file is missing or not a regular file')
+        info = _lstat(src)
+        total += info.st_size
+        entries.append({
+            'key': key, 'group': key, 'src': src, 'dest': dest,
+            'base': None, 'chain_parts': None, 'managed': False,
+            'staged_mode': info.st_mode & 0o7777,
+        })
+    if len(entries) > MAX_MANIFEST_FILES:
+        _refuse('staged install is unreasonably large')
+    if total > MAX_INSTALL_BYTES:
+        _refuse('staged install is unreasonably large')
+    return entries
+
+
+def _check_existing_chain(base, parts, label):
+    """Existing components must be real directories; missing ones are fine."""
+    path = base
+    for part in parts:
+        path = os.path.join(path, part)
+        info = _lstat(path)
+        if info is None:
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            _refuse('unsafe destination directory for ' + label)
+
+
+def _managed_mkdirs(base, parts, label):
+    """Create missing directories inside the managed conf tree, one by one."""
+    path = base
+    for part in parts:
+        path = os.path.join(path, part)
+        info = _lstat(path)
+        if info is None:
+            try:
+                os.mkdir(path, 0o755)
+            except OSError:
+                _refuse('cannot create destination directory for ' + label)
+        elif not stat.S_ISDIR(info.st_mode):
+            _refuse('unsafe destination directory for ' + label)
+
+
+def _ensure_parent_dir(parent, label):
+    """Create the destination parent; refuse unsafe existing components."""
+    missing = []
+    cur = parent
+    while True:
+        info = _lstat(cur)
+        if info is not None:
+            if not stat.S_ISDIR(info.st_mode):
+                _refuse('unsafe destination directory for ' + label)
+            break
+        missing.append(cur)
+        cur, tail = os.path.split(cur)
+        if not tail:
+            _refuse('unsafe destination directory for ' + label)
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, 0o755)
+        except OSError:
+            _refuse('cannot create destination directory for ' + label)
+
+
+def _fsync_dir(path):
+    """Best-effort directory fsync so rename entries survive a crash."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _fsync_tree(root):
+    """Best-effort fsync of every file and directory under root."""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            try:
+                fd = os.open(os.path.join(dirpath, name),
+                             os.O_RDONLY | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        _fsync_dir(dirpath)
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while True:
+            chunk = handle.read(COPY_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_or_refuse(path, label):
+    try:
+        return _sha256_file(path)
+    except OSError:
+        _refuse('cannot read ' + label)
+
+
+def _copy_and_hash(src, dst):
+    digest = hashlib.sha256()
+    with open(src, 'rb') as inp, open(dst, 'xb') as out:
+        while True:
+            chunk = inp.read(COPY_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+            out.write(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    return digest.hexdigest()
+
+
+def _validate_destinations(entries):
+    for entry in entries:
+        dest = entry['dest']
+        info = _lstat(dest)
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            _refuse('unsafe destination for ' + entry['key'])
+        if info is not None:
+            entry['existed'] = True
+            entry['pre_mode'] = info.st_mode & 0o7777
+            entry['mode'] = entry['pre_mode']
+        else:
+            entry['existed'] = False
+            entry['pre_mode'] = None
+            entry['mode'] = entry['staged_mode']
+        entry['post_sha256'] = _sha256_or_refuse(entry['src'],
+                                                   entry['key'])
+        if entry['managed']:
+            _check_existing_chain(entry['base'], entry['chain_parts'],
+                                  entry['key'])
+        else:
+            _ensure_parent_dir(os.path.dirname(dest), entry['key'])
+    entries.sort(key=lambda e: (GROUP_RANK[e['group']], e['key']))
+    return entries
+
+
+def _replace_file(src, dest, mode, label):
+    """Atomic per-file replacement via a temp file in the destination dir."""
+    parent = os.path.dirname(dest)
+    fd, tmp = tempfile.mkstemp(prefix='.unio-upgrade-tmp-', dir=parent)
+    try:
+        with os.fdopen(fd, 'wb') as out, open(src, 'rb') as inp:
+            shutil.copyfileobj(inp, out, COPY_CHUNK)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+        tmp = None
+    except OSError:
+        _refuse('cannot replace ' + label)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _replace_one(entry):
+    dest = entry['dest']
+    info = _lstat(dest)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        _refuse('unsafe destination for ' + entry['key'])
+    if entry['managed']:
+        _managed_mkdirs(entry['base'], entry['chain_parts'], entry['key'])
+    _replace_file(entry['src'], dest, entry['mode'], entry['key'])
+
+
+def _undo_install(done, backup_files_root):
+    """Restore pre-upgrade state for already-replaced entries; report gaps."""
+    failures = []
+    for entry in reversed(done):
+        try:
+            if entry['existed']:
+                blob = os.path.join(backup_files_root, entry['key'])
+                _replace_file(blob, entry['dest'], entry['pre_mode'],
+                              entry['key'])
+            else:
+                os.unlink(entry['dest'])
+        except (OSError, RuntimeError):
+            failures.append(entry['key'])
+    return failures
+
+
+def _install(entries, backup_files_root):
+    done = []
+    try:
+        for entry in entries:
+            _replace_one(entry)
+            done.append(entry)
+    except (OSError, RuntimeError) as exc:
+        failures = _undo_install(done, backup_files_root)
+        if failures:
+            raise _RecoveryNeeded(
+                'upgrade failed; undo incomplete for: '
+                + ', '.join(sorted(failures))
+                + '; installed release unknown; manual recovery from '
+                + os.path.dirname(backup_files_root)) from None
+        if isinstance(exc, RuntimeError):
+            raise
+        _refuse('upgrade failed during file installation; changes undone')
+
+
+def _prepare_backup(conf):
+    """Private staging for the next backup; the live backup is untouched.
+
+    No leftover is ever removed here: unknown paths in conf/ are never
+    deleted, only paths this operation itself creates on a safe outcome."""
+    backup = os.path.join(conf, BACKUP_DIR)
+    if os.path.lexists(backup) and not _real_dir(backup):
+        _refuse('unsafe rollback backup path')
+    try:
+        # Staged beside the live backup so a failed upgrade never touches it.
+        return tempfile.mkdtemp(prefix=NEXT_PREFIX, dir=conf)
+    except OSError:
+        _refuse('cannot create rollback backup staging')
+
+
+def _copy_pre_state(next_dir, entries):
+    files = {}
+    for entry in entries:
+        record = {'existed': entry['existed'],
+                  'post_sha256': entry['post_sha256'],
+                  'post_mode': entry['mode']}
+        if entry['existed']:
+            blob = os.path.join(next_dir, BACKUP_FILES, entry['key'])
+            os.makedirs(os.path.dirname(blob), exist_ok=True)
+            try:
+                record['pre_sha256'] = _copy_and_hash(entry['dest'], blob)
+            except OSError:
+                _refuse('cannot back up ' + entry['key'])
+            record['pre_mode'] = entry['pre_mode']
+        files[entry['key']] = record
+    return files
+
+
+def _write_manifest(next_dir, doc):
+    """Prewrite the manifest so publication can never fail after a swap."""
+    manifest = os.path.join(next_dir, MANIFEST_NAME)
+    payload = json.dumps(doc, sort_keys=True, indent=1).encode('utf-8')
+    fd, tmp = tempfile.mkstemp(prefix='.manifest-', dir=next_dir)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, manifest)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        _refuse('cannot write rollback backup manifest')
+    _fsync_dir(next_dir)
+
+
+def _publish_backup(conf, next_dir):
+    """Swap the fully built next backup into the live slot.
+
+    Returns the retired prior backup for removal by the caller on success.
+    On any failure the prior backup is restored to the live slot when
+    possible, or its preserved location is reported; nothing is deleted."""
+    backup = os.path.join(conf, BACKUP_DIR)
+    retired = None
+    if os.path.lexists(backup):
+        token = os.path.basename(next_dir)[len(NEXT_PREFIX):]
+        retired = os.path.join(conf, RETIRED_PREFIX + token)
+        if os.path.lexists(retired):
+            _refuse('cannot replace the rollback backup')
+        try:
+            os.rename(backup, retired)
+        except OSError:
+            _refuse('cannot replace the rollback backup')
+    try:
+        os.rename(next_dir, backup)
+    except OSError:
+        if retired is not None:
+            try:
+                os.rename(retired, backup)
+            except OSError:
+                _refuse('cannot replace the rollback backup'
+                        + '; prior backup preserved at ' + retired)
+        _refuse('cannot replace the rollback backup')
+    _fsync_dir(conf)
+    return retired
+
+
+def _dest_for_key(key, conf, binary, completion):
+    if key == 'bin':
+        return binary
+    if key == 'completion':
+        return completion
+    if key.startswith('lib/') or key.startswith('legal/'):
+        parts = _safe_rel_parts(key, 'backup')
+        return os.path.join(conf, *parts)
+    if key.startswith('template/'):
+        parts = _safe_rel_parts(key, 'backup')
+        return os.path.join(conf, 'templates', *parts[1:])
+    _refuse('unknown backup key')
+
+
+def _load_manifest(backup, conf, binary, completion):
+    manifest = os.path.join(backup, MANIFEST_NAME)
+    if not _real_file(manifest):
+        _refuse('no rollback backup available')
+    info = os.lstat(manifest)
+    if info.st_size > MANIFEST_MAX_BYTES:
+        _refuse('rollback backup manifest is corrupt')
+    try:
+        with open(manifest, 'rb') as handle:
+            doc = json.loads(handle.read(MANIFEST_MAX_BYTES + 1))
+    except (OSError, ValueError):
+        _refuse('rollback backup manifest is corrupt')
+    if not isinstance(doc, dict) or doc.get('schema_version') != SCHEMA_VERSION:
+        _refuse('rollback backup manifest is unsupported')
+    _check_version(doc.get('from'), 'backup source')
+    _check_version(doc.get('to'), 'backup target')
+    for label, value in (('conf', conf), ('binary', binary),
+                        ('completion', completion)):
+        if doc.get(label) != value:
+            _refuse('backup does not match this installation')
+    files = doc.get('files')
+    if not isinstance(files, dict) or not files or len(files) > MAX_MANIFEST_FILES:
+        _refuse('rollback backup manifest is corrupt')
+    if 'bin' not in files:
+        _refuse('rollback backup manifest is corrupt')
+
+    def _mode(value):
+        return isinstance(value, int) and 0 <= value <= 0o7777
+
+    for key, record in files.items():
+        if not isinstance(key, str) or (
+                KEY_RE.fullmatch(key) is None
+                and key not in ('bin', 'completion')):
+            _refuse('rollback backup manifest is corrupt')
+        if not isinstance(record, dict):
+            _refuse('rollback backup manifest is corrupt')
+        existed = record.get('existed')
+        if not isinstance(existed, bool):
+            _refuse('rollback backup manifest is corrupt')
+        if not isinstance(record.get('post_sha256'), str) \
+                or SHA256_RE.fullmatch(record['post_sha256']) is None:
+            _refuse('rollback backup manifest is corrupt')
+        if existed and (not isinstance(record.get('pre_sha256'), str)
+                        or SHA256_RE.fullmatch(record['pre_sha256']) is None):
+            _refuse('rollback backup manifest is corrupt')
+        if existed and not _mode(record.get('pre_mode')):
+            _refuse('rollback backup manifest is corrupt')
+        if not _mode(record.get('post_mode')):
+            _refuse('rollback backup manifest is corrupt')
+        _dest_for_key(key, conf, binary, completion)  # Rejects traversals.
+    return doc
+
+
+def upgrade(installer, *, conf, binary, completion, current, target,
+            root=None):
+    """Install the staged official release; return the new version string."""
+    installer = _require_abs(installer, 'installer')
+    if not _real_file(installer):
+        _refuse('installer is missing or not a regular file')
+    conf = _require_abs(conf, 'configuration')
+    binary = _require_abs(binary, 'binary')
+    completion = _require_abs(completion, 'completion')
+    _check_version(current, 'installed')
+    _check_version(target, 'target')
+    if _version_key(target) <= _version_key(current):
+        _refuse('target release is not newer than the installed release')
+    root = _root_or_none(root)
+    with _MaintenanceLock(conf):
+        _refuse_if_busy(root)
+        _recheck_installed(binary, conf, current)
+        stage = tempfile.mkdtemp(prefix='unio-upgrade-stage-')
+        try:
+            stage_conf, stage_bin, stage_comp, stage_home = _run_installer(
+                installer, stage)
+            staged = _staged_cli_version(stage_bin, stage_home, stage_conf)
+            if staged != target:
+                _refuse('staged release reports ' + staged
+                        + ', expected ' + target)
+            entries = _validate_destinations(
+                _scan_stage(stage_conf, stage_bin, stage_comp, conf,
+                            binary, completion))
+            next_dir = _prepare_backup(conf)
+            keep_next = False
+            try:
+                # The whole backup, manifest included, is built and durable
+                # before any file is installed, so no failure can leave a
+                # new release installed without a usable undo path.
+                files = _copy_pre_state(next_dir, entries)
+                doc = {
+                    'schema_version': SCHEMA_VERSION,
+                    'from': current,
+                    'to': target,
+                    'created_at': datetime.datetime.now(
+                        datetime.timezone.utc).isoformat(),
+                    'conf': conf,
+                    'binary': binary,
+                    'completion': completion,
+                    'files': files,
+                }
+                _write_manifest(next_dir, doc)
+                _fsync_tree(next_dir)
+                _install(entries, os.path.join(next_dir, BACKUP_FILES))
+                try:
+                    retired = _publish_backup(conf, next_dir)
+                except RuntimeError as exc:
+                    failures = _undo_install(
+                        entries, os.path.join(next_dir, BACKUP_FILES))
+                    if failures:
+                        raise _RecoveryNeeded(
+                            str(exc) + '; undo incomplete for: '
+                            + ', '.join(sorted(failures))
+                            + '; installed release unknown; manual '
+                            + 'recovery from ' + next_dir) from None
+                    raise
+                next_dir = None  # The new backup now occupies the live slot.
+                if retired is not None:
+                    shutil.rmtree(retired, ignore_errors=True)
+                return target
+            except _RecoveryNeeded:
+                keep_next = True
+                raise
+            finally:
+                if next_dir is not None and not keep_next:
+                    shutil.rmtree(next_dir, ignore_errors=True)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def _restore(backup, doc, conf, binary, completion):
+    files = doc['files']
+    ordered = sorted(files, key=lambda k: (
+        GROUP_RANK.get(k.split('/')[0] if '/' in k else k, 0), k))
+    undo_dir = tempfile.mkdtemp(prefix='unio-rollback-undo-')
+    preserved = False
+    snapshots = {}
+    try:
+        for key in ordered:
+            dest = _dest_for_key(key, conf, binary, completion)
+            snap = os.path.join(undo_dir, 'snap-%05d' % len(snapshots))
+            try:
+                _copy_and_hash(dest, snap)
+            except OSError:
+                _refuse('cannot snapshot ' + key)
+            snapshots[key] = (snap, files[key]['post_mode'])
+        done = []
+        try:
+            for key in ordered:
+                record = files[key]
+                dest = _dest_for_key(key, conf, binary, completion)
+                if record['existed']:
+                    blob = os.path.join(backup, BACKUP_FILES, key)
+                    parent = os.path.dirname(dest)
+                    if not _real_dir(parent):
+                        _refuse('unsafe destination for ' + key)
+                    _replace_file(blob, dest, record['pre_mode'], key)
+                else:
+                    try:
+                        os.unlink(dest)
+                    except OSError:
+                        _refuse('cannot remove ' + key)
+                done.append(key)
+        except (OSError, RuntimeError):
+            failures = []
+            for key in reversed(done):
+                snap, mode = snapshots[key]
+                dest = _dest_for_key(key, conf, binary, completion)
+                try:
+                    _replace_file(snap, dest, mode, key)
+                except (OSError, RuntimeError):
+                    failures.append(key)
+            if failures:
+                # Keep every piece of recovery material in place.
+                preserved = True
+                _refuse('rollback failed; undo incomplete for: '
+                        + ', '.join(sorted(failures))
+                        + '; installed release unknown; manual recovery from '
+                        + backup)
+            raise
+    finally:
+        if not preserved:
+            shutil.rmtree(undo_dir, ignore_errors=True)
+
+
+def rollback(*, conf, binary, completion, current, root=None):
+    """Restore the prior successful upgrade; return the restored version."""
+    conf = _require_abs(conf, 'configuration')
+    binary = _require_abs(binary, 'binary')
+    completion = _require_abs(completion, 'completion')
+    _check_version(current, 'installed')
+    root = _root_or_none(root)
+    with _MaintenanceLock(conf):
+        _refuse_if_busy(root)
+        # A stale invocation must not undo a good, newer backup.
+        _recheck_installed(binary, conf, current)
+        backup = os.path.join(conf, BACKUP_DIR)
+        if not _real_dir(backup):
+            _refuse('no rollback backup available')
+        doc = _load_manifest(backup, conf, binary, completion)
+        if current != doc['to']:
+            _refuse('installed release does not match the backup')
+        files = doc['files']
+        for key, record in files.items():
+            dest = _dest_for_key(key, conf, binary, completion)
+            info = _lstat(dest)
+            if info is None or not stat.S_ISREG(info.st_mode) \
+                    or (info.st_mode & 0o7777) != record['post_mode'] \
+                    or _sha256_or_refuse(dest, key) \
+                    != record['post_sha256']:
+                _refuse('installed files changed since the upgrade')
+            if record['existed']:
+                blob = os.path.join(backup, BACKUP_FILES, key)
+                if not _real_file(blob) \
+                        or _sha256_or_refuse(blob, key) \
+                        != record['pre_sha256']:
+                    _refuse('backup data changed for ' + key)
+        _restore(backup, doc, conf, binary, completion)
+        shutil.rmtree(backup, ignore_errors=True)
+        _fsync_dir(conf)
+        return doc['from']
+UNIO_UPGRADE_FILES_PY
+# END EMBEDDED UPGRADE
 # BEGIN EMBEDDED ROUTE PROFILES
 # Check every generated destination before replacing the route profile helper.
 for route_profiles_dir in "$CONF_DIR/lib"; do
@@ -67636,7 +71245,10 @@ cat > "$COMP_DIR/unio" <<'COMPLETION_EOF'
 _unio() {
   local cur cmd root d cmds
   cur="${COMP_WORDS[COMP_CWORD]}"
-  cmds="new init run verify result handoff save wip diff sync review reviews review-packet reviews-bind review-set race sabotage score doctor update tail kill report status mode tier lead account onboard policy agents integrations watch browser dashboard fleet plan cache experience dispatch schedule capacity readiness off on smoke selftest stop resume allow-retry close-run version license help supervisor"
+  cmds="new init run verify result handoff save wip diff sync review reviews review-packet reviews-bind review-set race sabotage score doctor update tail kill report status mode tier lead account onboard policy agents integrations watch browser dashboard fleet plan cache experience dispatch schedule capacity readiness off on smoke selftest stop resume allow-retry close-run version license help supervisor track"
+# BEGIN EMBEDDED UPGRADE COMPLETION CMDS
+  cmds="$cmds upgrade rollback"
+# END EMBEDDED UPGRADE COMPLETION CMDS
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ); return
   fi
@@ -67655,10 +71267,21 @@ _unio() {
     browser) COMPREPLY=( $(compgen -W "--project --port --observer-timeout --open-browser --enable-plan-drafts --enable-execution --enable-progress-output --progress-binding --progress-worker --enable-worker-files --files-worker --worker --reviewer --worker-company --reviewer-company --config-dir --task-template --help" -- "$cur") );;
     watch) COMPREPLY=( $(compgen -W "--once --json --interval" -- "$cur") );;
     dashboard) COMPREPLY=( $(compgen -W "ensure status stop --project --open-browser --json --help" -- "$cur") );;
+    track)
+      if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "mode preview apply work" -- "$cur") )
+      elif [ "$COMP_CWORD" -eq 3 ]; then
+        if [ "${COMP_WORDS[2]}" = mode ]; then COMPREPLY=( $(compgen -W "off lightweight standard full" -- "$cur") )
+        elif [ "${COMP_WORDS[2]}" = work ]; then COMPREPLY=( $(compgen -W "preview apply" -- "$cur") )
+        else COMPREPLY=( $(compgen -W "--repo --release --issue --gate-revision --passed --total --comment --confirm --receipt --json" -- "$cur") ); fi
+      elif [ "$COMP_CWORD" -eq 4 ] && [ "${COMP_WORDS[2]}" = work ]; then COMPREPLY=( $(compgen -W "status board" -- "$cur") ); fi;;
     readiness) COMPREPLY=( $(compgen -W "show refresh claude --agent --json --project" -- "$cur") );;
     supervisor)
       if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "pilot" -- "$cur") )
       elif [ "$COMP_CWORD" -eq 4 ]; then COMPREPLY=( $(compgen -W "fast-success fast-failure nested missing-exit-evidence" -- "$cur") ); fi;;
+# BEGIN EMBEDDED UPGRADE COMPLETION OPTIONS
+    upgrade) COMPREPLY=( $(compgen -W "--check --help" -- "$cur") );;
+    rollback) COMPREPLY=( $(compgen -W "--help" -- "$cur") );;
+# END EMBEDDED UPGRADE COMPLETION OPTIONS
     update)
       if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "clis" -- "$cur") )
       elif [ "${COMP_WORDS[2]}" = clis ]; then COMPREPLY=( $(compgen -W "--check --json antigravity vibe grok copilot opencode claude codex" -- "$cur") ); fi;;
