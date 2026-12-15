@@ -57471,6 +57471,36 @@ account ids, raw upstream output, previous prose, paths or credentials
 appear in any printed output or receipt, and no cross-machine update is
 ever claimed atomic.
 
+The project tracking mode (issue #30) is one small explicit configuration.
+`unio track mode [off|lightweight|standard|full] [--repo OWNER/REPO]
+[--json]` shows the normalized mode, the configured destination (or
+null), whether the project is configured at all, and the concrete
+workflow checklist and limitations of the current level; without a
+positional mode it only shows and writes nothing. The first non-off
+level requires an explicit --repo destination, changing between non-off
+levels reuses the configured destination (a different explicit one is
+refused), and an explicit off clears the destination. The only persisted
+state is the strict schema coord/tracking.json, exactly
+{"schema_version":1,"mode":"...","repo":null or "OWNER/REPO"}, written
+only by that explicit command and replaced atomically. A missing file
+means unconfigured: the local default is off, nothing is ever tracked
+automatically at any level, and the one-shot preview and apply above keep
+their original unconfigured behavior inside and outside any project.
+Once configured, off blocks every remote track operation and a non-off
+mode permits only its exact destination - enforced before any gh request.
+An unreadable, oversized, symlinked or malformed configuration (including
+duplicated keys) is refused and never silently treated as unconfigured.
+Lightweight links an existing issue and previews and confirms one
+maintained summary; standard additionally names planning issues, draft
+pull requests, labels and milestones; full additionally names the project
+board, blockers, review outcomes, handoffs and decision summaries.
+Operations beyond the maintained status comment are not automated at any
+level: they are shown as manual steps, no issue is ever closed
+automatically and no permission is ever granted. The shell wrapper
+resolves the project root itself with find_root and passes it internally
+('-' when no project surrounds the caller); this helper never guesses a
+root from the working directory and offers no root option.
+
 This module is embedded into the standalone installer by
 tools/embed-tracking-preview.py.
 """
@@ -57482,6 +57512,7 @@ import selectors
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 SCHEMA_VERSION = 1
@@ -57493,6 +57524,15 @@ USAGE_COMMENT = ("usage: unio track preview --comment --repo OWNER/REPO --releas
 USAGE_APPLY = ("usage: unio track apply --comment --repo OWNER/REPO --release TAG "
                "--issue NUMBER [--gate-revision FULL_SHA --passed N --total N] "
                "--confirm SHA256 --receipt PATH [--json]")
+USAGE_MODE = ("usage: unio track mode [off|lightweight|standard|full] "
+              "[--repo OWNER/REPO] [--json]")
+USAGE_INTERNAL = ("usage: unio track <preview|apply|mode> <project-root|-> [options]; "
+                  "the root is passed internally by the unio wrapper ('-' means "
+                  "no surrounding project) and is never chosen by an option")
+TRACK_MODES = ("off", "lightweight", "standard", "full")
+TRACKING_DIRNAME = "coord"
+TRACKING_FILENAME = "tracking.json"
+MAX_TRACKING_BYTES = 4096
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 600
 TIMEOUT_ENV = "UNIO_TRACK_TIMEOUT"
@@ -57570,14 +57610,13 @@ def gh_timeout():
     return value
 
 
-def parse_args(argv):
+def parse_args(sub, options):
     """Strict option parsing; every missing or invalid option is refused
     here, before any gh request. The plain preview path is unchanged."""
-    if len(argv) > MAX_ARGV:
+    if len(options) > MAX_ARGV:
         raise UsageError(f"too many arguments (bound: {MAX_ARGV})")
-    if not argv or argv[0] not in ("preview", "apply"):
+    if sub not in ("preview", "apply"):
         raise UsageError(USAGE)
-    sub = argv[0]
     values = {"--repo": None, "--release": None, "--issue": None,
               "--gate-revision": None, "--passed": None, "--total": None,
               "--confirm": None, "--receipt": None}
@@ -57585,9 +57624,9 @@ def parse_args(argv):
     seen_comment = False
     as_json = False
     seen_json = False
-    i = 1
-    while i < len(argv):
-        arg = argv[i]
+    i = 0
+    while i < len(options):
+        arg = options[i]
         if arg == "--comment":
             if seen_comment:
                 raise UsageError("duplicate option '--comment'")
@@ -57605,9 +57644,9 @@ def parse_args(argv):
         if arg in values:
             if values[arg] is not None:
                 raise UsageError(f"duplicate option '{arg}'")
-            if i + 1 >= len(argv):
+            if i + 1 >= len(options):
                 raise UsageError(f"missing value for '{arg}'")
-            values[arg] = argv[i + 1]
+            values[arg] = options[i + 1]
             i += 2
             continue
         raise UsageError(f"unknown argument '{arg}'")
@@ -57701,6 +57740,445 @@ def validate_gate(gate):
         raise TrackingError(f"--passed {passed} exceeds --total {total}; counts never "
                             "report more checks passing than exist")
     return gate_sha, passed, total
+
+
+# ---- project tracking mode (issue #30): one small explicit config ----
+
+
+def valid_repo_name(repo):
+    """True only for a well-formed OWNER/REPO destination."""
+    if not isinstance(repo, str) or "/" not in repo:
+        return False
+    owner, _, name = repo.partition("/")
+    for part in (owner, name):
+        if not REPO_PART.fullmatch(part) or part.endswith(".") \
+                or part.endswith(".git"):
+            return False
+    return True
+
+
+def tracking_config_path(root):
+    return os.path.join(root, TRACKING_DIRNAME, TRACKING_FILENAME)
+
+
+def read_tracking_config(root):
+    """Return (mode, repo) from coord/tracking.json, or None when the file
+    is absent (unconfigured). Every other anomaly - unreadable, oversized,
+    symlinked, duplicated or malformed - is a refusal; a broken
+    configuration never silently falls back to unconfigured."""
+    path = tracking_config_path(root)
+    coord = os.path.dirname(path)
+    try:
+        coord_st = os.lstat(coord)
+    except OSError:
+        raise TrackingError(
+            "the coordination directory is unavailable; the tracking "
+            "configuration could not be read") from None
+    if stat.S_ISLNK(coord_st.st_mode) or not stat.S_ISDIR(coord_st.st_mode):
+        raise TrackingError(
+            "the coordination directory is not an ordinary directory; the "
+            "tracking configuration is refused")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise TrackingError(
+            "the tracking configuration could not be examined; refusing "
+            "rather than treating it as unconfigured") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise TrackingError(
+            "the tracking configuration is a symlink; symlinks are refused")
+    if not stat.S_ISREG(st.st_mode):
+        raise TrackingError(
+            "the tracking configuration is not an ordinary file; refused")
+    if st.st_size > MAX_TRACKING_BYTES:
+        raise TrackingError(
+            f"the tracking configuration exceeds {MAX_TRACKING_BYTES} "
+            "bytes; refused as malformed")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise TrackingError(
+            "the tracking configuration could not be opened; refusing "
+            "rather than treating it as unconfigured") from None
+    chunks = []
+    try:
+        remaining = MAX_TRACKING_BYTES + 1
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise TrackingError(
+                    f"the tracking configuration exceeds {MAX_TRACKING_BYTES} "
+                    "bytes; refused as malformed")
+            chunks.append(chunk)
+    except OSError:
+        raise TrackingError(
+            "the tracking configuration could not be read; refusing "
+            "rather than treating it as unconfigured") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise TrackingError(
+            "the tracking configuration is not valid UTF-8; refused as "
+            "malformed") from None
+
+    def pairs(items):
+        doc = {}
+        for key, value in items:
+            if key in doc:
+                raise TrackingError(
+                    f"the tracking configuration duplicates the key '{key}'; "
+                    "refused as malformed")
+            doc[key] = value
+        return doc
+
+    def constant(name):
+        raise TrackingError(
+            f"the tracking configuration contains the invalid constant "
+            f"'{name}'; refused as malformed")
+
+    try:
+        doc = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    except TrackingError:
+        raise
+    except ValueError:
+        raise TrackingError(
+            "the tracking configuration is not valid JSON; refused as "
+            "malformed") from None
+    if not isinstance(doc, dict):
+        raise TrackingError("the tracking configuration must be one JSON object")
+    if set(doc) != {"schema_version", "mode", "repo"}:
+        raise TrackingError(
+            "the tracking configuration must contain exactly the keys "
+            "schema_version, mode and repo")
+    version = doc["schema_version"]
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or version != SCHEMA_VERSION:
+        raise TrackingError(
+            "the tracking configuration schema_version must be the integer 1")
+    mode = doc["mode"]
+    if not isinstance(mode, str) or mode not in TRACK_MODES:
+        raise TrackingError(
+            "the tracking configuration mode must be one of: "
+            + ", ".join(TRACK_MODES))
+    repo = doc["repo"]
+    if repo is not None and not valid_repo_name(repo):
+        raise TrackingError(
+            "the tracking configuration repo must be null or exactly OWNER/REPO")
+    if mode == "off" and repo is not None:
+        raise TrackingError(
+            "the tracking configuration mode 'off' must carry a null repo; "
+            "an explicit off clears the destination")
+    if mode != "off" and repo is None:
+        raise TrackingError(
+            "the tracking configuration carries the non-off mode "
+            f"'{mode}' without a destination repo; refused as malformed")
+    return mode, repo
+
+
+def write_tracking_config(root, mode, repo):
+    """Atomically replace coord/tracking.json with the strict schema; the
+    caller has already validated mode and repo. Nothing else is touched
+    and no symlink is followed or replaced."""
+    path = tracking_config_path(root)
+    coord = os.path.dirname(path)
+    try:
+        coord_st = os.lstat(coord)
+    except OSError:
+        raise TrackingError(
+            "the coordination directory is unavailable; the tracking mode "
+            "was not written") from None
+    if stat.S_ISLNK(coord_st.st_mode) or not stat.S_ISDIR(coord_st.st_mode):
+        raise TrackingError(
+            "the coordination directory is not an ordinary directory; the "
+            "tracking mode was not written")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise TrackingError(
+            "the existing tracking configuration could not be examined; "
+            "the tracking mode was not written") from None
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise TrackingError(
+                "the tracking configuration is a symlink; the tracking "
+                "mode was not written")
+        if not stat.S_ISREG(st.st_mode):
+            raise TrackingError(
+                "the tracking configuration is not an ordinary file; the "
+                "tracking mode was not written")
+    payload = (json.dumps({"schema_version": SCHEMA_VERSION, "mode": mode,
+                           "repo": repo}, ensure_ascii=True, sort_keys=True)
+               + "\n").encode("utf-8")
+    tmp_fd = None
+    tmp_path = None
+    try:
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=coord, prefix=".tracking.json.",
+                                            suffix=".tmp")
+        view = memoryview(payload)
+        while view:
+            written = os.write(tmp_fd, view)
+            if written <= 0:
+                raise OSError("the tracking configuration write made no progress")
+            view = view[written:]
+        os.fsync(tmp_fd)
+        os.fchmod(tmp_fd, 0o600)
+        os.close(tmp_fd)
+        tmp_fd = None
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError:
+        raise TrackingError(
+            "the tracking configuration could not be written; the tracking "
+            "mode was not changed") from None
+    finally:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    try:
+        dir_fd = os.open(coord, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def parse_mode_args(options):
+    """Strict parsing for 'unio track mode': at most one positional mode
+    word plus optional --repo and --json; everything else is refused."""
+    if len(options) > MAX_ARGV:
+        raise UsageError(f"too many arguments (bound: {MAX_ARGV})")
+    level = None
+    repo = None
+    seen_repo = False
+    as_json = False
+    seen_json = False
+    i = 0
+    while i < len(options):
+        arg = options[i]
+        if arg in TRACK_MODES:
+            if level is not None:
+                raise UsageError(
+                    f"the mode was given twice ('{level}' and '{arg}')")
+            level = arg
+            i += 1
+            continue
+        if arg == "--repo":
+            if seen_repo:
+                raise UsageError("duplicate option '--repo'")
+            if i + 1 >= len(options):
+                raise UsageError("missing value for '--repo'")
+            repo = options[i + 1]
+            seen_repo = True
+            i += 2
+            continue
+        if arg == "--json":
+            if seen_json:
+                raise UsageError("duplicate option '--json'")
+            seen_json = True
+            as_json = True
+            i += 1
+            continue
+        raise UsageError(f"unknown argument '{arg}'")
+    return {"level": level, "repo": repo, "json": as_json}
+
+
+def mode_guidance(mode, repo):
+    """The concrete per-level workflow checklist and limitations. Only the
+    maintained status comment is automated (the preview and apply above);
+    every other operation is named as a manual step, never claimed as
+    automated support."""
+    if mode == "off":
+        checklist = [
+            "remote track operations (preview and apply) are blocked inside "
+            "this project while off is configured",
+            "to enable tracking, set a level with an explicit destination: "
+            "unio track mode lightweight --repo OWNER/REPO (or standard/full)",
+            "outside a configured project the one-shot preview and apply keep "
+            "their original unconfigured behavior",
+        ]
+        limitations = [
+            "configured off blocks every remote track operation inside this "
+            "project",
+            "no tracking ever starts automatically; a missing configuration "
+            "also means off",
+        ]
+        return checklist, limitations
+    checklist = [
+        f"link the release work to existing issues on {repo}: confirm each "
+        "issue number by hand in GitHub first",
+        f"unio track preview --repo {repo} --release TAG --issue NUMBER: "
+        "read-only check of the published release, the exact tag commit and "
+        "the issue",
+        f"unio track preview --comment --repo {repo} --release TAG --issue "
+        "NUMBER: read-only preview of the one maintained status comment",
+        f"unio track apply --comment --repo {repo} --release TAG --issue "
+        "NUMBER --confirm DIGEST --receipt PATH: the single confirmed "
+        "comment write",
+    ]
+    limitations = [
+        f"only the configured destination {repo} is permitted for preview "
+        "and apply; any other repository is refused before any request",
+        "exactly one maintained status comment per issue; the issue "
+        "description marker edit stays a manual action",
+        "no issue is ever closed automatically, no permission is ever "
+        "granted and no gate count is treated as native proof",
+        "other issue and pull request actions are not implemented here; a "
+        "future 'unio track work' subcommand may cover them - until then "
+        "they stay manual",
+    ]
+    if mode in ("standard", "full"):
+        checklist += [
+            f"planning issues: manual - create and maintain them by hand "
+            f"on {repo}",
+            "draft pull requests: manual - open, update and merge drafts by "
+            "hand; Unio never opens, merges or publishes anything",
+            f"labels and milestones: manual - assign them by hand on {repo}",
+        ]
+        limitations.append(
+            "planning issues, draft pull requests, labels and milestones "
+            "are not automated at this level; they are manual actions")
+    if mode == "full":
+        checklist += [
+            "project board: manual - manage the GitHub project board by hand",
+            "blockers: manual - record them by hand on the tracked issues",
+            "review outcomes, handoffs and decision summaries: manual - "
+            "write them by hand; Unio records none automatically",
+        ]
+        limitations.append(
+            "project board, blockers, review outcomes, handoffs and "
+            "decision summaries are not automated at this level; they are "
+            "manual actions")
+    return checklist, limitations
+
+
+def render_mode(report):
+    configured = report["configured"]
+    state = "configured" if configured \
+        else "unconfigured (local default; no automatic tracking)"
+    lines = [f"tracking mode      : {report['mode']} ({state})",
+             f"destination        : {report['repo'] if report['repo'] is not None else 'none'}",
+             f"configuration      : {TRACKING_DIRNAME}/{TRACKING_FILENAME} "
+             f"(schema_version {SCHEMA_VERSION})"
+             + ("" if configured else "; absent"),
+             "workflow checklist:"]
+    for item in report["checklist"]:
+        lines.append(f"  - {item}")
+    lines.append("limitations        :")
+    for item in report["limitations"]:
+        lines.append(f"  - {item}")
+    return "\n".join(lines)
+
+
+def mode_command(root, options):
+    """Show or set the project tracking mode. Show never writes; a set is
+    validated completely before the one atomic replacement, and off always
+    clears the destination."""
+    if root is None:
+        raise UsageError(
+            "unio track mode needs a Unio project; no project root was found")
+    parsed = parse_mode_args(options)
+    level = parsed["level"]
+    current = read_tracking_config(root)
+    if level is None:
+        mode = "off" if current is None else current[0]
+        repo = None if current is None else current[1]
+        return show_mode(mode, repo, current is not None, parsed["json"])
+    if level == "off":
+        if parsed["repo"] is not None:
+            raise UsageError(
+                "--repo is not valid with 'off'; an explicit off clears the "
+                "destination")
+        repo = None
+    else:
+        repo_arg = parsed["repo"]
+        if repo_arg is not None:
+            repo_arg = validate_repo(repo_arg)
+        if current is not None and current[0] != "off":
+            if repo_arg is not None and repo_arg != current[1]:
+                raise TrackingError(
+                    f"the tracking destination is already configured as "
+                    f"{current[1]}; changing it is refused and nothing was "
+                    "written")
+            repo = current[1]
+        else:
+            if repo_arg is None:
+                raise UsageError(
+                    "the first non-off mode requires an explicit --repo "
+                    "OWNER/REPO destination")
+            repo = repo_arg
+    write_tracking_config(root, level, repo)
+    return show_mode(level, repo, True, parsed["json"])
+
+
+def show_mode(mode, repo, configured, as_json):
+    checklist, limitations = mode_guidance(mode, repo)
+    report = {"schema_version": SCHEMA_VERSION, "mode": mode, "repo": repo,
+              "configured": configured, "checklist": checklist,
+              "limitations": limitations}
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=True, sort_keys=True))
+    else:
+        print(render_mode(report))
+    return 0
+
+
+def enforce_tracking_destination(root, repo):
+    """Refuse a remote track operation that conflicts with the project's
+    explicit tracking configuration, always before any gh request. No
+    project root or no configuration keeps the original unconfigured
+    one-shot behavior; configured off blocks everything and a non-off mode
+    permits only its exact destination."""
+    if root is None:
+        return
+    current = read_tracking_config(root)
+    if current is None:
+        return
+    mode, dest = current
+    if mode == "off":
+        raise TrackingError(
+            "tracking is configured off for this project; every remote "
+            "track operation is blocked (re-enable with 'unio track mode "
+            "lightweight --repo OWNER/REPO' or a higher level)")
+    if repo != dest:
+        raise TrackingError(
+            f"the tracking destination is configured as {dest}; refusing to "
+            f"operate on '{repo}' before any request")
+
+
+def parse_internal_root(value):
+    """The shell wrapper passes its own find_root result here; '-' means no
+    surrounding project. A root is never guessed from the working
+    directory and no user-facing option can choose it."""
+    if value == "-":
+        return None
+    if (not isinstance(value, str) or not value.startswith("/")
+            or value.endswith("/") or "\0" in value
+            or value != os.path.normpath(value)):
+        raise UsageError(
+            "the internal project root must be one absolute normalized "
+            "path or '-'")
+    return value
 
 
 def _refuse_child(child, message, kind=TrackingError):
@@ -58647,11 +59125,13 @@ def render_text(report):
     return "\n".join(lines)
 
 
-def preview(argv):
-    args = parse_args(argv)
+def preview(root, sub, options):
+    args = parse_args(sub, options)
+    repo = validate_repo(args["repo"])
+    enforce_tracking_destination(root, repo)
     if not args["comment"]:
         return preview_plain(args)
-    if args["sub"] == "preview":
+    if sub == "preview":
         return comment_preview(args)
     return comment_apply(args)
 
@@ -58712,9 +59192,15 @@ def preview_plain(args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    label = argv[0] if argv and argv[0] in ("preview", "apply") else "preview"
+    label = argv[0] if argv and argv[0] in ("preview", "apply", "mode") \
+        else "preview"
     try:
-        return preview(argv)
+        if len(argv) < 2 or argv[0] not in ("preview", "apply", "mode"):
+            raise UsageError(USAGE_INTERNAL)
+        root = parse_internal_root(argv[1])
+        if argv[0] == "mode":
+            return mode_command(root, argv[2:])
+        return preview(root, argv[0], argv[2:])
     except UsageError as exc:
         print(f"unio track {label}: {exc}", file=sys.stderr)
         return 2
@@ -58728,9 +59214,13 @@ if __name__ == "__main__":
 UNIO_TRACKING_PREVIEW_PY
 }
 
-# Read-only GitHub issue status preview plus the optional, explicitly
-# confirmed status-comment workflow (issue #30). Preview GETs are
-# read-only; apply performs at most one confirmed POST or PATCH.
+# Read-only GitHub issue status preview, the optional, explicitly
+# confirmed status-comment workflow and the project tracking mode
+# (issue #30). Preview GETs are read-only; apply performs at most
+# one confirmed POST or PATCH; mode manages only coord/tracking.json.
+# The project root is resolved here with find_root and passed to the
+# helper internally ('-' when no project surrounds the caller); the
+# helper never guesses a root and no option can choose one.
 tracking_preview() {
   python3 -B -c 'import sys
 preview_ns = {"__name__": "unio_tracking_preview"}
@@ -58740,16 +59230,21 @@ sys.exit(preview_ns["main"]())' \
 }
 
 cmd_track() {
-  if [ "${1:-}" = preview ]; then
+  if [ "${1:-}" = preview ] || [ "${1:-}" = apply ]; then
+    local sub="$1" root
     shift
-    tracking_preview preview "$@"
-  elif [ "${1:-}" = apply ]; then
+    root=$(find_root 2>/dev/null) || root=""
+    tracking_preview "$sub" "${root:--}" "$@"
+  elif [ "${1:-}" = mode ]; then
+    local root
     shift
-    tracking_preview apply "$@"
+    root=$(find_root) || { echo "unio track mode: not inside a Unio project" >&2; return 2; }
+    tracking_preview mode "$root" "$@"
   else
     echo "usage: unio track preview --repo OWNER/REPO --release TAG --issue NUMBER [--gate-revision FULL_SHA --passed N --total N] [--json]" >&2
     echo "   or:  unio track preview --comment --repo OWNER/REPO --release TAG --issue NUMBER [--gate-revision FULL_SHA --passed N --total N] [--json]" >&2
     echo "   or:  unio track apply --comment --repo OWNER/REPO --release TAG --issue NUMBER [--gate-revision FULL_SHA --passed N --total N] --confirm SHA256 --receipt PATH [--json]" >&2
+    echo "   or:  unio track mode [off|lightweight|standard|full] [--repo OWNER/REPO] [--json]" >&2
     [ $# -eq 0 ] || echo "unknown track subcommand '${1}'" >&2
     return 2
   fi
@@ -59059,6 +59554,13 @@ track apply --comment      explicit status-comment apply: requires the
                                      preview confirmation digest and a new
                                      receipt file; at most one confirmed
                                      write, never replayed
+track mode                 show or set the project tracking mode
+                                     (off|lightweight|standard|full); first
+                                     non-off set needs --repo, off clears it;
+                                     persisted only in coord/tracking.json; no automatic
+                                     tracking at any level; configured off
+                                     blocks remote track work, non-off permits
+                                     only its exact destination
 
 work saving (private local snapshots under coord/saves, unverified)
   unio save create <w> <task>   save w's actual committed, staged, unstaged,
@@ -66691,7 +67193,7 @@ cat > "$COMP_DIR/unio" <<'COMPLETION_EOF'
 _unio() {
   local cur cmd root d cmds
   cur="${COMP_WORDS[COMP_CWORD]}"
-  cmds="new init run verify result handoff save wip diff sync review reviews review-packet reviews-bind review-set race sabotage score doctor update tail kill report status mode tier lead account onboard policy agents integrations watch browser dashboard fleet plan cache experience dispatch schedule capacity readiness off on smoke selftest stop resume allow-retry close-run version license help supervisor"
+  cmds="new init run verify result handoff save wip diff sync review reviews review-packet reviews-bind review-set race sabotage score doctor update tail kill report status mode tier lead account onboard policy agents integrations watch browser dashboard fleet plan cache experience dispatch schedule capacity readiness off on smoke selftest stop resume allow-retry close-run track version license help supervisor"
   if [ "$COMP_CWORD" -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") ); return
   fi
@@ -66756,6 +67258,10 @@ _unio() {
         *) COMPREPLY=( $(compgen -W "--project record show refresh --help" -- "$cur") );;
       esac;;
     allow-retry) COMPREPLY=( $(compgen -W "$tasks" -- "$cur") );;
+    track)
+      if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "mode preview apply" -- "$cur") )
+      elif [ "${COMP_WORDS[2]}" = mode ] && [ "$COMP_CWORD" -eq 3 ]; then COMPREPLY=( $(compgen -W "off lightweight standard full --repo --json" -- "$cur") )
+      else COMPREPLY=( $(compgen -W "--repo --release --issue --gate-revision --passed --total --comment --confirm --receipt --json" -- "$cur") ); fi;;
     close-run)
       if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "$workers" -- "$cur") )
       elif [ "$COMP_CWORD" -eq 3 ]; then COMPREPLY=( $(compgen -W "$tasks" -- "$cur") )
