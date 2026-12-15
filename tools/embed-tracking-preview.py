@@ -5,8 +5,8 @@
 
 Embeds tools/tracking-preview.py into unio-install.sh as a TRACKING PREVIEW
 block: a tracking_preview_source heredoc, a thin runner, and the compact
-`unio track preview`/`unio track apply` dispatch. Also adds the case arm
-and the help lines.
+`unio track preview`/`unio track apply`/`unio track mode` dispatch. Also
+adds the case arm and the help lines.
 
 Run without arguments to refresh; --check verifies byte identity.
 """
@@ -34,14 +34,20 @@ USAGE_APPLY = ('   or:  unio track apply --comment --repo OWNER/REPO --release T
                '--issue NUMBER '
                '[--gate-revision FULL_SHA --passed N --total N] '
                '--confirm SHA256 --receipt PATH [--json]')
+USAGE_MODE = ('   or:  unio track mode [off|lightweight|standard|full] '
+              '[--repo OWNER/REPO] [--json]')
 block = (
     "tracking_preview_source() {\n"
     "  cat <<'" + DELIM + "'\n"
     + source + DELIM + "\n}\n"
     "\n"
-    "# Read-only GitHub issue status preview plus the optional, explicitly\n"
-    "# confirmed status-comment workflow (issue #30). Preview GETs are\n"
-    "# read-only; apply performs at most one confirmed POST or PATCH.\n"
+    "# Read-only GitHub issue status preview, the optional, explicitly\n"
+    "# confirmed status-comment workflow and the project tracking mode\n"
+    "# (issue #30). Preview GETs are read-only; apply performs at most\n"
+    "# one confirmed POST or PATCH; mode manages only coord/tracking.json.\n"
+    "# The project root is resolved here with find_root and passed to the\n"
+    "# helper internally ('-' when no project surrounds the caller); the\n"
+    "# helper never guesses a root and no option can choose one.\n"
     "tracking_preview() {\n"
     "  python3 -B -c 'import sys\n"
     "preview_ns = {\"__name__\": \"unio_tracking_preview\"}\n"
@@ -51,16 +57,21 @@ block = (
     "}\n"
     "\n"
     "cmd_track() {\n"
-    "  if [ \"${1:-}\" = preview ]; then\n"
+    "  if [ \"${1:-}\" = preview ] || [ \"${1:-}\" = apply ]; then\n"
+    "    local sub=\"$1\" root\n"
     "    shift\n"
-    "    tracking_preview preview \"$@\"\n"
-    "  elif [ \"${1:-}\" = apply ]; then\n"
+    "    root=$(find_root 2>/dev/null) || root=\"\"\n"
+    "    tracking_preview \"$sub\" \"${root:--}\" \"$@\"\n"
+    "  elif [ \"${1:-}\" = mode ]; then\n"
+    "    local root\n"
     "    shift\n"
-    "    tracking_preview apply \"$@\"\n"
+    "    root=$(find_root) || { echo \"unio track mode: not inside a Unio project\" >&2; return 2; }\n"
+    "    tracking_preview mode \"$root\" \"$@\"\n"
     "  else\n"
     "    echo \"" + USAGE + "\" >&2\n"
     "    echo \"" + USAGE_COMMENT + "\" >&2\n"
     "    echo \"" + USAGE_APPLY + "\" >&2\n"
+    "    echo \"" + USAGE_MODE + "\" >&2\n"
     "    [ $# -eq 0 ] || echo \"unknown track subcommand '${1}'\" >&2\n"
     "    return 2\n"
     "  fi\n"
@@ -103,16 +114,29 @@ help_extra = ('track preview --comment    optional status-comment preview: the s
               'track apply --comment      explicit status-comment apply: requires the\n'
               '                                     preview confirmation digest and a new\n'
               '                                     receipt file; at most one confirmed\n'
-              '                                     write, never replayed\n')
+              '                                     write, never replayed\n'
+              'track mode                 show or set the project tracking mode\n'
+              '                                     (off|lightweight|standard|full); first\n'
+              '                                     non-off set needs --repo, off clears it;\n'
+              '                                     persisted only in coord/tracking.json;\n'
+              '                                     unconfigured keeps the one-shot release\n'
+              '                                     preview/apply, project work needs a\n'
+              '                                     configured level; lightweight offers the\n'
+              '                                     status work action, standard also issue,\n'
+              '                                     draft, label, milestone, full also board\n'
+              '                                     and the blocker, review, handoff, decision\n'
+              '                                     comments; each work action runs only on\n'
+              '                                     its matching explicit confirmation, never\n'
+              '                                     in the background\n')
 
 
 def strip_comment_help(text):
-    'Remove the comment-workflow help entries from the block that directly '\
-    'follows the unique track preview help line, consuming only those known '\
-    'entries and their own continuation lines.'
+    'Remove the comment-workflow and mode help entries from the block that '\
+    'directly follows the unique track preview help line, consuming only '\
+    'those known entries and their own continuation lines.'
     lines = text.split('\n')
     head = help_line.splitlines()
-    starts = ('track preview --comment', 'track apply --comment')
+    starts = ('track preview --comment', 'track apply --comment', 'track mode')
     for i in range(len(lines) - len(head) + 1):
         if lines[i:i + len(head)] != head:
             continue
