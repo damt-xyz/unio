@@ -22,7 +22,15 @@
     "test-unio-external-evidence": "python3 -B tests/unio-external-evidence.py",
     "test-unio-review-context": "python3 -B tests/unio-review-context.py",
     "test-unio-ledger-writers": "python3 -B tests/unio-ledger-writers.py",
-    "embed-run-wait-check": "python3 -B tools/embed-run-wait.py --check"
+    "embed-run-wait-check": "python3 -B tools/embed-run-wait.py --check",
+    "embed-upgrade-check": "python3 -B tools/embed-upgrade.py --check",
+    "embed-track-work-check": "python3 -B tools/embed-track-work.py --check",
+    "test-unio-upgrade-fetch": "python3 -B tests/unio-upgrade-fetch.py",
+    "test-unio-upgrade-files": "python3 -B tests/unio-upgrade-files.py",
+    "test-unio-upgrade-wiring": "python3 -B tests/unio-upgrade-wiring.py",
+    "test-unio-track-mode": "python3 -B tests/unio-track-mode.py",
+    "test-unio-track-work": "python3 -B tests/unio-track-work.py",
+    "test-unio-track-board": "python3 -B tests/unio-track-board.py"
   },
   "commands": [
     "bash -n unio-install.sh",
