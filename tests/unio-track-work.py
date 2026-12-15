@@ -532,6 +532,85 @@ class StatusFlowTests(TrackWorkCase):
         records = read_receipt(receipt)
         self.assertEqual([r["state"] for r in records], ["pending", "unknown"])
 
+    def test_write_transport_error_is_unknown(self):
+        stubs = GhStubs()
+        self.script_status(stubs)
+        ns = self.fresh_project(stubs=stubs)
+        code, out, _ = run_work(
+            ns, ["preview", "status", "--issue", "5", "--text", "hi",
+                 "--json"], self.root)
+        confirm = json.loads(out)["plan_sha256"]
+        # No write is scripted: the stub raises a transport-like
+        # TrackingError once the write is attempted.
+        receipt = self.receipt_path()
+        code, out, err = run_work(
+            ns, ["apply", "status", "--issue", "5", "--text", "hi",
+                 "--confirm", confirm, "--receipt", receipt], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("Unknown", err)
+        self.assertIn("recheck", err)
+        self.assertIn("never replay", err)
+        self.assertNotIn("nothing was written", err)
+        self.assertNotIn("stub", err)
+        records = read_receipt(receipt)
+        self.assertEqual([r["state"] for r in records], ["pending", "unknown"])
+
+    def test_write_oserror_is_unknown(self):
+        stubs = GhStubs()
+        self.script_status(stubs)
+        ns = self.fresh_project(stubs=stubs)
+        code, out, _ = run_work(
+            ns, ["preview", "status", "--issue", "5", "--text", "hi",
+                 "--json"], self.root)
+        confirm = json.loads(out)["plan_sha256"]
+
+        def boom(endpoint, method, payload, timeout):
+            raise OSError("transport broke")
+        ns["gh_api_input"] = boom
+        receipt = self.receipt_path()
+        code, out, err = run_work(
+            ns, ["apply", "status", "--issue", "5", "--text", "hi",
+                 "--confirm", confirm, "--receipt", receipt], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("Unknown", err)
+        self.assertIn("recheck", err)
+        self.assertNotIn("nothing was written", err)
+        records = read_receipt(receipt)
+        self.assertEqual([r["state"] for r in records], ["pending", "unknown"])
+
+    def test_failed_terminal_persistence_is_unknown(self):
+        stubs = GhStubs()
+        self.script_status(stubs)
+        ns = self.fresh_project(stubs=stubs)
+        code, out, _ = run_work(
+            ns, ["preview", "status", "--issue", "5", "--text", "hi",
+                 "--json"], self.root)
+        confirm = json.loads(out)["plan_sha256"]
+        stubs.expect_write(f"repos/{REPO}/issues/5/comments", "POST",
+                           lambda payload: {
+                               "id": 9001, "user": {"id": 7},
+                               "issue_url": f"{API_REPO}/issues/5",
+                               "body": payload["body"]})
+        real_append = ns["receipt_append"]
+
+        def flaky_append(fd, record):
+            if record.get("state") == "applied":
+                raise OSError("sync failed")
+            return real_append(fd, record)
+        ns["receipt_append"] = flaky_append
+        receipt = self.receipt_path()
+        code, out, err = run_work(
+            ns, ["apply", "status", "--issue", "5", "--text", "hi",
+                 "--confirm", confirm, "--receipt", receipt], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("Unknown", err)
+        self.assertIn("receipt could not be synced", err)
+        self.assertIn("recheck", err)
+        self.assertIn("never replay", err)
+        self.assertNotIn("nothing was written", err)
+        records = read_receipt(receipt)
+        self.assertEqual([r["state"] for r in records], ["pending", "unknown"])
+
     def test_edited_comment_refused(self):
         stubs = GhStubs()
         ns = self.fresh_project(stubs=stubs)
@@ -637,6 +716,8 @@ class TextValidationTests(TrackWorkCase):
         ns = self.fresh_project()
         bad = ["", " ", "line\nbreak", "has\ttab", "call @owner now",
                "fixes #12", "Resolved: #3", "see https://secrets.example/x",
+               "Fixes owner/repo#12", "Resolves: user/repo#1",
+               "closes other/thing #30",
                "<!-- unio:work-status v1 digest=x -->", "x" * 201]
         for text in bad:
             with self.subTest(text=text):
@@ -715,6 +796,8 @@ class IssueOpTests(TrackWorkCase):
         self.script_issue(stubs, [{
             "number": 12, "id": 1200, "state": "open",
             "updated_at": "2026-02-01T00:00:00Z",
+            "user": {"id": 7}, "title": "Whatever",
+            "repository_url": API_REPO,
             "body": "<!-- unio:work-issue v1 key=my-key -->\n"
                     "Tracked work issue for key my-key (Unio track work)."}])
         ns = self.fresh_project(stubs=stubs)
@@ -749,7 +832,10 @@ class IssueOpTests(TrackWorkCase):
     def test_ambiguous_records_refused(self):
         entry = {"number": 12, "id": 1200, "state": "open",
                  "updated_at": "2026-02-01T00:00:00Z",
-                 "body": "<!-- unio:work-issue v1 key=my-key -->"}
+                 "user": {"id": 7}, "title": "T", "repository_url": API_REPO,
+                 "body": "<!-- unio:work-issue v1 key=my-key -->\n"
+                         "Tracked work issue for key my-key (Unio track "
+                         "work)."}
         stubs = GhStubs()
         self.script_issue(stubs, [entry, dict(entry, number=13, id=1300)])
         ns = self.fresh_project(stubs=stubs)
@@ -804,6 +890,59 @@ class IssueOpTests(TrackWorkCase):
             self.root)
         self.assertEqual(code, 1)
         self.assertIn("canonical full name", err)
+
+    def keyed_entry(self, ns, **overrides):
+        entry = {"number": 12, "id": 1200, "state": "open",
+                 "updated_at": "2026-02-01T00:00:00Z",
+                 "user": {"id": 7}, "title": "T", "repository_url": API_REPO,
+                 "body": ns["work_issue_body"]("my-key")}
+        entry.update(overrides)
+        return entry
+
+    def test_copied_marker_other_author_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        self.script_issue(stubs, [self.keyed_entry(
+            ns, user={"id": 8})])
+        code, _, err = run_work(
+            ns, ["preview", "issue", "--key", "my-key", "--title", "T"],
+            self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("different author", err)
+
+    def test_edited_issue_body_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        self.script_issue(stubs, [self.keyed_entry(
+            ns, body=ns["work_issue_body"]("my-key") + "\nextra prose")])
+        code, _, err = run_work(
+            ns, ["preview", "issue", "--key", "my-key", "--title", "T"],
+            self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("canonical Unio body", err)
+        self.assertIn("never touched", err)
+
+    def test_issue_title_mismatch_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        self.script_issue(stubs, [self.keyed_entry(ns, title="Different")])
+        code, _, err = run_work(
+            ns, ["preview", "issue", "--key", "my-key", "--title", "T"],
+            self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("different title", err)
+        self.assertIn("never touched", err)
+
+    def test_issue_wrong_repository_url_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        self.script_issue(stubs, [self.keyed_entry(
+            ns, repository_url="https://api.github.com/repos/other/thing")])
+        code, _, err = run_work(
+            ns, ["preview", "issue", "--key", "my-key", "--title", "T"],
+            self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("canonical repository url", err)
 
 
 class DraftOpTests(TrackWorkCase):
@@ -863,6 +1002,42 @@ class DraftOpTests(TrackWorkCase):
             self.root)
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["action"], "none")
+
+    def test_existing_draft_title_mismatch_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        body = ns["work_draft_body"](5)
+        self.script_draft(stubs, [pull_doc(body=body, title="Another title")])
+        code, _, err = run_work(
+            ns, ["preview", "draft", "--issue", "5", "--head", "feature",
+                 "--base", "main", "--title", "Draft fix"], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("different title", err)
+        self.assertIn("never touched", err)
+
+    def test_existing_draft_edited_body_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        body = ns["work_draft_body"](5) + "\nextra prose"
+        self.script_draft(stubs, [pull_doc(body=body)])
+        code, _, err = run_work(
+            ns, ["preview", "draft", "--issue", "5", "--head", "feature",
+                 "--base", "main", "--title", "Draft fix"], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("canonical Unio body", err)
+        self.assertIn("never touched", err)
+
+    def test_existing_draft_base_repo_mismatch_refused(self):
+        stubs = GhStubs()
+        ns = self.fresh_project(stubs=stubs)
+        pull = pull_doc(body=ns["work_draft_body"](5))
+        pull["base"]["repo"]["full_name"] = "other/base"
+        self.script_draft(stubs, [pull])
+        code, _, err = run_work(
+            ns, ["preview", "draft", "--issue", "5", "--head", "feature",
+                 "--base", "main", "--title", "Draft fix"], self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("different base repository", err)
 
     def test_collision_other_author(self):
         stubs = GhStubs()
@@ -1015,6 +1190,22 @@ class LabelOpTests(TrackWorkCase):
             self.root)
         self.assertEqual(code, 1)
         self.assertIn("only existing labels", err)
+        self.assertNotIn("may not exist", err)
+
+    def test_dot_and_pathlike_labels_refused_pre_get(self):
+        stubs = GhStubs()
+        self.script_label(stubs, ["bug"])
+        stubs.json_get(f"repos/{REPO}/labels/enhancement",
+                       {"name": "enhancement"})
+        ns = self.fresh_project(stubs=stubs)
+        for name in (".", "..", "a/b", "a\\b", "../evil"):
+            with self.subTest(name=name):
+                code, _, err = run_work(
+                    ns, ["preview", "label", "--issue", "5", "--label", name],
+                    self.root)
+                self.assertEqual(code, 1)
+                self.assertIn("path-like", err)
+                self.assertEqual(stubs.get_calls, [])
 
     def test_dropped_label_is_unknown(self):
         stubs = GhStubs()

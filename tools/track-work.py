@@ -136,6 +136,7 @@ WORK_SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 WORK_REF = re.compile(r"[A-Za-z0-9._/-]{1,200}")
 WORK_CLOSE_DIRECTIVE = re.compile(
     r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b[^A-Za-z0-9]*"
+    r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?[^A-Za-z0-9]*"
     r"(?:#[0-9]+|issues?)", re.IGNORECASE)
 WORK_COMMENT_MARKER = re.compile(
     r"^<!-- unio:work-(status|blocker|review|handoff|decision) v1 "
@@ -301,6 +302,9 @@ def work_label_name(value):
         raise TrackingError("--label must not contain control characters")
     if value != value.strip():
         raise TrackingError("--label must not start or end with whitespace")
+    if value in (".", "..") or "/" in value or "\\" in value:
+        raise TrackingError("--label must not be '.', '..' or a path-like "
+                            "name")
     return value
 
 
@@ -547,9 +551,12 @@ def work_issue_body(key):
     ])
 
 
-def work_scan_issues(repo, key, timeout):
+def work_scan_issues(repo, key, title, actor_id, timeout):
     """One single page; full pages and ambiguous, closed or changed records
-    are refused. Returns (match or None, all entry ids)."""
+    are refused. An existing keyed issue only matches when its canonical
+    body, repository, author and exact title all equal the request;
+    anything else is an explicit refusal, never an overwrite or a silent
+    unchanged. Returns (match or None, all entry ids)."""
     endpoint = f"repos/{repo}/issues?state=all&per_page=100"
     doc = gh_json_list(endpoint, timeout)
     if len(doc) >= WORK_PAGE:
@@ -597,11 +604,36 @@ def work_scan_issues(repo, key, timeout):
         if state == "closed":
             raise TrackingError("the tracked work issue for this key is "
                                 "closed; closed records are refused")
+        if body != work_issue_body(key):
+            raise TrackingError("the tracked work issue for this key no "
+                                "longer carries the exact canonical Unio "
+                                "body; edited records are never touched")
+        author = entry.get("user")
+        entry_author = _positive_int(author.get("id")) \
+            if isinstance(author, dict) else None
+        if entry_author != actor_id:
+            raise TrackingError("the tracked work issue for this key "
+                                "belongs to a different author; it is never "
+                                "touched")
+        if entry.get("repository_url") != API_BASE + repo:
+            raise TrackingError("the tracked work issue for this key does "
+                                "not carry the canonical repository url of "
+                                "the tracked repository; mismatched "
+                                "responses are refused")
+        existing_title = entry.get("title")
+        if not isinstance(existing_title, str):
+            raise TrackingError("the issue page response is malformed: no "
+                                "issue title")
+        if existing_title != title:
+            raise TrackingError("the tracked work issue for this key "
+                                "carries a different title; it is never "
+                                "touched or overwritten")
         updated = entry.get("updated_at")
         if not isinstance(updated, str) or not updated:
             raise TrackingError("the issue page response is malformed: no "
                                 "updated_at timestamp")
-        matches.append({"number": num, "id": iid, "updated_at": updated})
+        matches.append({"number": num, "id": iid, "updated_at": updated,
+                        "title": existing_title})
     if len(matches) > 1:
         raise TrackingError(f"the repository carries {len(matches)} tracked "
                             "work issues for this key; ambiguous records are "
@@ -612,8 +644,8 @@ def work_scan_issues(repo, key, timeout):
 def work_issue_facts(op, setting, key, title, timeout):
     repo = setting["repo"]
     full_name = work_fetch_repo(repo, timeout)
-    found, ids = work_scan_issues(repo, key, timeout)
     actor_id = fetch_user(timeout)
+    found, ids = work_scan_issues(repo, key, title, actor_id, timeout)
     body = work_issue_body(key)
     freshness = [
         f"repo_full_name={full_name}",
@@ -656,9 +688,12 @@ def work_draft_body(number):
     ])
 
 
-def work_scan_pulls(repo, head, base, number, actor_id, timeout):
+def work_scan_pulls(repo, head, base, number, title, actor_id, timeout):
     """One single page of open pull requests; collisions with other authors,
-    forks, other bases or unrelated issues are refused."""
+    forks, other bases or unrelated issues are refused, and an existing
+    tracked draft only matches when its canonical body, title, head, base
+    and same-repository base all equal the request - never a silent
+    unchanged on a different title or body."""
     endpoint = f"repos/{repo}/pulls?state=open&per_page=100"
     doc = gh_json_list(endpoint, timeout)
     if len(doc) >= WORK_PAGE:
@@ -724,6 +759,21 @@ def work_scan_pulls(repo, head, base, number, actor_id, timeout):
             raise TrackingError("an open pull request already uses the head "
                                 "branch for a different tracked issue; "
                                 "collisions are refused")
+        if body != work_draft_body(number):
+            raise TrackingError("the tracked draft pull request for this "
+                                "head branch no longer carries the exact "
+                                "canonical Unio body; edited records are "
+                                "never touched")
+        existing_title = entry.get("title")
+        if not isinstance(existing_title, str) or existing_title != title:
+            raise TrackingError("the tracked draft pull request for this "
+                                "head branch carries a different title; it "
+                                "is never touched or overwritten")
+        if base_doc["repo"]["full_name"] != repo:
+            raise TrackingError("the tracked draft pull request for this "
+                                "head branch carries a different base "
+                                "repository; cross-repository bases are "
+                                "refused")
         if base_doc["ref"] != base:
             raise TrackingError("an open pull request already uses the head "
                                 "branch with a different base; collisions "
@@ -747,8 +797,8 @@ def work_draft_facts(op, setting, number, head, base, title, timeout):
     actor_id = fetch_user(timeout)
     head_sha = work_resolve_commit(repo, head, timeout)
     base_sha = work_resolve_commit(repo, base, timeout)
-    existing, ids = work_scan_pulls(repo, head, base, number, actor_id,
-                                    timeout)
+    existing, ids = work_scan_pulls(repo, head, base, number, title,
+                                    actor_id, timeout)
     body = work_draft_body(number)
     freshness = [
         f"issue={number}:{issue['id']}",
@@ -841,9 +891,10 @@ def work_fetch_label(repo, name, timeout):
     try:
         doc = gh_json(endpoint, timeout)
     except TrackingError:
-        raise TrackingError(f"the label could not be read from {repo}; only "
-                            "existing labels are added and the label may not "
-                            "exist") from None
+        raise TrackingError(f"the label could not be verified as an existing "
+                            f"label in {repo}; only existing labels are "
+                            "added and it is unknown whether this label "
+                            "exists") from None
     if not isinstance(doc.get("name"), str) or doc["name"] != name:
         raise TrackingError("the label response does not carry the exact "
                             "requested label name; mismatched responses are "
@@ -1221,6 +1272,15 @@ def work_preview(args, setting, board_plan):
     return 0
 
 
+def work_receipt_unknown(fd, record):
+    """Best-effort terminal unknown line; the sync itself may fail and is
+    never allowed to mask the unknown report."""
+    try:
+        receipt_append(fd, dict(record, state="unknown", reason=WORK_UNKNOWN))
+    except Exception:
+        pass
+
+
 def work_apply(args, setting, board_plan):
     confirm = validate_confirm(args["confirm"])
     receipt_path = work_receipt_path(args["receipt"])
@@ -1249,25 +1309,32 @@ def work_apply(args, setting, board_plan):
             work_print(work_report("unchanged", facts), args["json"],
                        work_render_apply)
             return 0
+        # Past this point a write is attempted: any exception at all - a
+        # transport failure, an OSError, a malformed or mismatched reply,
+        # even a bug - is an unknown outcome with a manual recheck, never
+        # a refusal and never a "nothing was written" claim.
         try:
             result = work_write(facts, timeout)
-        except UnknownOutcome:
-            try:
-                receipt_append(fd, dict(base_record, state="unknown",
-                                        reason=WORK_UNKNOWN))
-            except OSError:
-                pass
+        except Exception:
+            work_receipt_unknown(fd, base_record)
             print(f"unio track work: {WORK_UNKNOWN}", file=sys.stderr)
             return 1
         try:
             receipt_append(fd, dict(base_record, state="applied", **result))
         except OSError:
+            work_receipt_unknown(fd, base_record)
             print("unio track work: Unknown: the write happened but the "
                   "receipt could not be synced; recheck the target manually "
                   "and never replay this apply", file=sys.stderr)
             return 1
-        work_print(work_report("applied", facts, result), args["json"],
-                   work_render_apply)
+        try:
+            work_print(work_report("applied", facts, result), args["json"],
+                       work_render_apply)
+        except Exception:
+            print("unio track work: Unknown: the write happened but the "
+                  "outcome report could not be printed; recheck the target "
+                  "manually and never replay this apply", file=sys.stderr)
+            return 1
         return 0
     finally:
         try:
