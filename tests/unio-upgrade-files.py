@@ -8,9 +8,12 @@ temporary HOME/BIN/CONF/COMPLETION overrides and throwaway conf homes; no
 network, real installation, user file, auth, template, project, provider or
 session is touched, started or stopped. Covers the update->rollback cycle,
 failure and staging refusals, partial-install undo, changed-file and
-backup-integrity refusals, symlink and path safety, maintenance-lock and
-project-busy refusals, and custom configuration preservation. The real
-unio-install.sh is never executed here.
+backup-integrity refusals, injected backup-publication and manifest-write
+failures, recovery-directory preservation when an undo fails, preservation
+of prior staging leftovers, symlink and path safety, maintenance-lock and
+project-busy (lock-only, never STOP) refusals, installed-release rechecks
+under the lock, mode enforcement on rollback, and custom configuration
+preservation. The real unio-install.sh is never executed here.
 """
 import hashlib
 import importlib.util
@@ -374,17 +377,35 @@ class UpgradeRollbackTests(unittest.TestCase):
                 call_rollback(layout, root=project)
         finally:
             holder.stop()
-        # An active project STOP refuses as well.
-        stop = os.path.join(project, 'coord', 'STOP')
-        write(stop, 'stop\n')
+        # An unusual lock file is ambiguous and refuses read-only.
+        evil = os.path.join(project, 'coord', '.locks', 'evil.lock')
+        os.symlink('/etc/hosts', evil)
         with self.assertRaises(RuntimeError) as caught:
             call_upgrade(layout, installer, root=project)
-        self.assertIn('STOP', str(caught.exception))
+        self.assertIn('unsafe project lock file', str(caught.exception))
+        os.unlink(evil)
+        # A directory squatting on a lock name is ambiguous as well,
+        # exactly like the engine's lock probe treats it.
+        squat = os.path.join(project, 'coord', '.locks', 'squat.lock')
+        os.mkdir(squat)
+        with self.assertRaises(RuntimeError) as caught:
+            call_upgrade(layout, installer, root=project)
+        self.assertIn('unsafe project lock file', str(caught.exception))
+        with self.assertRaises(RuntimeError):
+            call_rollback(layout, root=project)
+        os.rmdir(squat)
+        # A project STOP only blocks new project work: maintenance
+        # proceeds and the marker is left untouched.
+        stop = write(os.path.join(project, 'coord', 'STOP'), 'stop\n')
+        self.assertEqual(call_upgrade(layout, installer, root=project), NEW)
+        self.assertEqual(read(stop), 'stop\n')
+        self.assertEqual(call_rollback(layout, root=project), OLD)
+        self.assertTrue(os.path.exists(stop))
         os.unlink(stop)
         # Outside-project use (no root) and a bogus root are handled.
         self.assertEqual(call_upgrade(layout, installer), NEW)
         with self.assertRaises(RuntimeError) as caught:
-            call_upgrade(layout, installer, target='0.5.40',
+            call_upgrade(layout, installer, current=NEW, target='0.5.40',
                          root=os.path.join(self.work, 'nope'))
         self.assertIn('project root', str(caught.exception))
         self.assertEqual(call_rollback(layout), OLD)
@@ -416,7 +437,7 @@ class UpgradeRollbackTests(unittest.TestCase):
     def test_rollback_refuses_without_backup_or_for_other_install(self):
         layout = seed_install(self.work)
         with self.assertRaises(RuntimeError) as caught:
-            call_rollback(layout)
+            call_rollback(layout, current=OLD)
         self.assertIn('no rollback backup', str(caught.exception))
         installer = fake_installer(self.work, NEW)
         self.assertEqual(call_upgrade(layout, installer), NEW)
@@ -469,6 +490,249 @@ class UpgradeRollbackTests(unittest.TestCase):
                       binary=Path(layout['binary']),
                       completion=Path(layout['completion']),
                       current=OLD, target=NEW, root=None)
+
+    def test_publication_failure_restores_install_and_prior_backup(self):
+        layout = seed_install(self.work)
+        installer = fake_installer(self.work, NEW)
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        watched = (layout['binary'], layout['completion'],
+                   os.path.join(layout['conf'], 'lib', 'core.py'),
+                   os.path.join(layout['conf'], 'lib', 'toolset',
+                                'helper.py'),
+                   os.path.join(layout['conf'], 'legal', 'LICENSE'))
+        before = {path: (sha256(path), stat.S_IMODE(os.stat(path).st_mode))
+                  for path in watched}
+        installer2 = fake_installer(self.work, '0.5.39')
+        real_rename = os.rename
+
+        def flaky_rename(src, dst):
+            # Fail only the final staging-to-slot rename of publication.
+            if os.path.basename(str(src)).startswith(M.NEXT_PREFIX):
+                raise OSError('injected publication failure')
+            return real_rename(src, dst)
+
+        os.rename = flaky_rename
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                call_upgrade(layout, installer2, current=NEW,
+                             target='0.5.39')
+        finally:
+            os.rename = real_rename
+        self.assertIn('cannot replace the rollback backup',
+                      str(caught.exception))
+        for path, (digest, mode) in before.items():
+            self.assertEqual(sha256(path), digest, path)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode,
+                             path)
+        conf = layout['conf']
+        self.assertEqual(sorted(name for name in os.listdir(conf)
+                                if name.startswith('.unio-rollback')),
+                         ['.unio-rollback'])
+        # The prior successful backup still rolls the first upgrade back.
+        self.assertEqual(call_rollback(layout), OLD)
+        out = subprocess.run([layout['binary'], 'version'],
+                             capture_output=True, text=True)
+        self.assertIn('Unio %s' % OLD, out.stdout)
+
+    def test_manifest_write_failure_installs_nothing_and_keeps_backup(self):
+        layout = seed_install(self.work)
+        installer = fake_installer(self.work, NEW)
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        watched = (layout['binary'], layout['completion'],
+                   os.path.join(layout['conf'], 'lib', 'core.py'))
+        before = {path: sha256(path) for path in watched}
+        installer2 = fake_installer(self.work, '0.5.39')
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            # Fail only the prewritten-manifest publication step.
+            if os.path.basename(str(src)).startswith('.manifest-'):
+                raise OSError('injected manifest failure')
+            return real_replace(src, dst)
+
+        os.replace = flaky_replace
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                call_upgrade(layout, installer2, current=NEW,
+                             target='0.5.39')
+        finally:
+            os.replace = real_replace
+        self.assertIn('cannot write rollback backup manifest',
+                      str(caught.exception))
+        for path, digest in before.items():
+            self.assertEqual(sha256(path), digest, path)
+        conf = layout['conf']
+        self.assertEqual(sorted(name for name in os.listdir(conf)
+                                if name.startswith('.unio-rollback')),
+                         ['.unio-rollback'])
+        self.assertEqual(call_rollback(layout), OLD)
+
+    def test_undo_incomplete_preserves_recovery_directory(self):
+        layout = seed_install(self.work)
+        installer = fake_installer(self.work, NEW)
+        real_replace_file = M._replace_file
+        calls = {'count': 0}
+
+        def flaky_replace_file(src, dest, mode, label):
+            calls['count'] += 1
+            # Six install writes; fail the bin install (6) and the first
+            # undo write (7) so the automatic undo is incomplete.
+            if calls['count'] in (6, 7):
+                raise RuntimeError('injected')
+            return real_replace_file(src, dest, mode, label)
+
+        M._replace_file = flaky_replace_file
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                call_upgrade(layout, installer)
+        finally:
+            M._replace_file = real_replace_file
+        message = str(caught.exception)
+        self.assertIn('undo incomplete', message)
+        self.assertIn('manual recovery', message)
+        conf = layout['conf']
+        leftovers = [name for name in os.listdir(conf)
+                     if name.startswith(M.NEXT_PREFIX)]
+        self.assertEqual(len(leftovers), 1)
+        recovery = os.path.join(conf, leftovers[0])
+        self.assertIn(recovery, message)
+        self.assertTrue(os.path.isfile(
+            os.path.join(recovery, 'manifest.json')))
+        self.assertTrue(os.path.isdir(os.path.join(recovery, 'files')))
+        # The live backup slot was never created by the failed attempt.
+        self.assertFalse(os.path.exists(
+            os.path.join(conf, '.unio-rollback')))
+        # The unrestored file keeps the new content; the operator is told.
+        self.assertEqual(read(layout['completion']),
+                         'completion %s\n' % NEW)
+
+    def test_prior_staging_leftovers_are_never_deleted(self):
+        layout = seed_install(self.work)
+        conf = layout['conf']
+        stale_next = os.path.join(conf, M.NEXT_PREFIX + 'oldattempt')
+        stale_retired = os.path.join(conf, M.RETIRED_PREFIX + 'oldattempt')
+        stale_note = os.path.join(conf, M.NEXT_PREFIX + 'note')
+        os.mkdir(stale_next)
+        write(os.path.join(stale_next, 'evidence.txt'), 'evidence\n')
+        os.mkdir(stale_retired)
+        write(os.path.join(stale_retired, 'evidence.txt'), 'evidence\n')
+        write(stale_note, 'note\n')
+        installer = fake_installer(self.work, NEW)
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        self.assertEqual(read(os.path.join(stale_next, 'evidence.txt')),
+                         'evidence\n')
+        self.assertEqual(read(os.path.join(stale_retired, 'evidence.txt')),
+                         'evidence\n')
+        self.assertEqual(read(stale_note), 'note\n')
+        self.assertEqual(call_rollback(layout), OLD)
+        self.assertTrue(os.path.isdir(stale_next))
+        self.assertTrue(os.path.isdir(stale_retired))
+        self.assertTrue(os.path.isfile(stale_note))
+
+    def test_rollback_enforces_current_target_and_modes(self):
+        layout = seed_install(self.work)
+        installer = fake_installer(self.work, NEW)
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        # A stale invocation reporting the wrong installed release refuses.
+        with self.assertRaises(RuntimeError) as caught:
+            call_rollback(layout, current=OLD)
+        self.assertIn('installed release is', str(caught.exception))
+        # current must equal the manifest target exactly.
+        manifest = os.path.join(layout['conf'], '.unio-rollback',
+                                'manifest.json')
+        doc = json.loads(read(manifest))
+        doc['to'] = '0.5.39'
+        write(manifest, json.dumps(doc))
+        with self.assertRaises(RuntimeError) as caught:
+            call_rollback(layout)
+        self.assertIn('does not match the backup', str(caught.exception))
+        doc['to'] = NEW
+        write(manifest, json.dumps(doc))
+        # A mode change on an installed file blocks rollback read-only.
+        os.chmod(layout['binary'], 0o700)
+        with self.assertRaises(RuntimeError) as caught:
+            call_rollback(layout)
+        self.assertIn('changed since the upgrade', str(caught.exception))
+        os.chmod(layout['binary'], 0o750)
+        self.assertEqual(call_rollback(layout), OLD)
+        self.assertEqual(stat.S_IMODE(os.stat(layout['binary']).st_mode),
+                         0o750)
+
+    def test_stale_upgrade_rechecks_installed_release(self):
+        layout = seed_install(self.work)
+        installer = fake_installer(self.work, NEW)
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        before = sha256(layout['binary'])
+        manifest = read(os.path.join(layout['conf'], '.unio-rollback',
+                                     'manifest.json'))
+        installer2 = fake_installer(self.work, '0.5.39')
+        with self.assertRaises(RuntimeError) as caught:
+            call_upgrade(layout, installer2, current=OLD, target='0.5.39')
+        self.assertIn('installed release is', str(caught.exception))
+        self.assertIn(NEW, str(caught.exception))
+        self.assertEqual(sha256(layout['binary']), before)
+        self.assertEqual(read(os.path.join(layout['conf'], '.unio-rollback',
+                                           'manifest.json')), manifest)
+        # The good backup still rolls the first upgrade back.
+        self.assertEqual(call_rollback(layout), OLD)
+
+    def test_mid_restore_failure_is_undone_or_preserved(self):
+        layout = seed_install(self.work)
+        installer = fake_installer(self.work, NEW)
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        conf = layout['conf']
+        watched = {path: sha256(path) for path in
+                   (layout['binary'], layout['completion'],
+                    os.path.join(conf, 'lib', 'core.py'),
+                    os.path.join(conf, 'legal', 'LICENSE'))}
+        real_replace_file = M._replace_file
+        calls = {'count': 0}
+
+        def flaky_replace_file(src, dest, mode, label):
+            calls['count'] += 1
+            # Restore writes core(1), LICENSE(2), completion(3), bin(4);
+            # failing call 2 aborts the restore after core was restored.
+            if calls['count'] == 2:
+                raise RuntimeError('injected')
+            return real_replace_file(src, dest, mode, label)
+
+        M._replace_file = flaky_replace_file
+        try:
+            with self.assertRaises(RuntimeError):
+                call_rollback(layout)
+        finally:
+            M._replace_file = real_replace_file
+        # The undo restored the already-replaced file; nothing else moved.
+        for path, digest in watched.items():
+            self.assertEqual(sha256(path), digest, path)
+        self.assertTrue(os.path.exists(os.path.join(conf,
+                                                   '.unio-rollback')))
+        self.assertEqual(call_rollback(layout), OLD)
+
+        # When the undo itself fails, the backup is preserved for manual
+        # recovery instead of being discarded.
+        self.assertEqual(call_upgrade(layout, installer), NEW)
+        calls['count'] = 0
+
+        def flakier_replace_file(src, dest, mode, label):
+            calls['count'] += 1
+            # Fail the LICENSE restore (2) and the first undo write (3).
+            if calls['count'] in (2, 3):
+                raise RuntimeError('injected')
+            return real_replace_file(src, dest, mode, label)
+
+        M._replace_file = flakier_replace_file
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                call_rollback(layout)
+        finally:
+            M._replace_file = real_replace_file
+        message = str(caught.exception)
+        self.assertIn('undo incomplete', message)
+        self.assertIn('manual recovery', message)
+        self.assertIn(os.path.join(conf, '.unio-rollback'), message)
+        self.assertTrue(os.path.isfile(os.path.join(
+            conf, '.unio-rollback', 'manifest.json')))
 
 
 if __name__ == '__main__':
