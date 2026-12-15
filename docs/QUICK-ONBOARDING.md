@@ -6,12 +6,13 @@ corrections) over the V2 lead disposition and QUICK-ONBOARDING-V1.md
 for the authoritative behavioral contract; this guide explains how to
 use the command.
 
-`unio onboard [--answers FILE] [--json]` asks four basic questions in
-owner order and prints a read-only current-versus-proposed workflow
-plan: exact native commands and a copyable starter prompt. It is a plan
-only. Nothing is applied, written or launched: no settings, grants,
-tier, registration, auth or provider calls. Applying the plan is a
-future explicit feature; this command never fakes it.
+`unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]`
+asks four basic questions in owner order and prints a read-only
+current-versus-proposed workflow plan: exact native commands and a
+copyable starter prompt. It is a plan only. Nothing is applied,
+written or launched: no settings, grants, tier, registration, auth or
+provider calls. Applying the plan is a future explicit feature; this
+command never fakes it.
 
 It works outside projects (new-project defaults) and inside an existing
 project (current choices are read and preserved when unspecified).
@@ -19,7 +20,7 @@ project (current choices are read and preserved when unspecified).
 ## Command
 
 ```text
-unio onboard [--answers FILE] [--json]
+unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
 ```
 
 - On a TTY without `--answers`, the four basic questions are asked
@@ -135,6 +136,56 @@ worker-only routes (for example `copilot`, `perplexity`, `*-free` or
   model/effort (never claimed from CLI version or helper presence),
   reviewer availability and unresolved project review policy.
 
+## Optional Superpowers request
+
+`--superpowers off|plan|task` is a prompt preference only. `off` (the
+default when omitted) keeps the plan byte-identical to the plain
+command and nothing is saved between runs. `plan` or `task` adds one
+short request to the copyable starter prompt — in both the text and
+the `--json` view — and changes nothing else. The value is one of the
+three known choices, not an arbitrary skill name or path.
+
+- With `--superpowers plan` the request asks the lead to use the
+  [Superpowers](https://github.com/obra/superpowers) brainstorming and
+  writing-plans skills for planning if available, then follow existing
+  Unio approvals and instructions. The request is not passed to
+  workers.
+- With `--superpowers task` the request asks for one fitting skill,
+  for example systematic-debugging for a bug, for the single task named
+  in the goal. For delegated work the request is included once in that
+  assignment and is not carried to other tasks.
+
+Both wordings are honest. This is a request, not an activation.
+Availability and use are unverified, skills are used only if already
+present, missing ones are reported, and the normal Unio workflow
+applies otherwise. Nothing is installed, no nested agents are started
+and no permissions change. The skill request ends with planning or
+that one task and adds no pause, no new approval step and no second
+team, so authorized work continues under the ordinary Unio gates and
+STOP. The original owner goal stays separate and verbatim.
+
+```text
+# planning phase: ask for brainstorming + writing-plans in the prompt
+unio onboard --answers plan.json --json --superpowers plan
+
+# one named task: ask for one fitting skill (for example
+# systematic-debugging) in the prompt
+unio onboard --answers task.json --superpowers task
+
+# identical to no flag at all
+unio onboard --answers plan.json --superpowers off
+```
+
+In an existing session you can make the same request yourself in plain
+language, without rerunning the command. For example:
+
+> Use Superpowers for planning only if available. Use brainstorming
+> and writing-plans to compare options and propose scoped tasks with
+> checks. Then follow existing Unio approvals and instructions. Do not
+> pass this request to workers. Skill availability and use are
+> unverified. If missing, say so and follow normal Unio workflow. No
+> installation, nested agents or permission changes.
+
 ## One shared subscription
 
 When the selected routes resolve to one shared budget, the default is
@@ -217,12 +268,15 @@ same guided flow before admission.
 | Exit | Meaning |
 | --- | --- |
 | 0 | A plan was produced (it is still not applied; an unreadable existing work-policy yields a read-only diagnostic plan) |
-| 2 | Invalid usage, unreadable/malformed answers, a worker-only lead choice, an explicit lead outside the selected tools, or ended interactive input; no plan and no writes |
+| 2 | Invalid usage (including an invalid, missing or repeated `--superpowers` value), unreadable/malformed answers, a worker-only lead choice, an explicit lead outside the selected tools, or ended interactive input; no plan and no writes |
 
 ## What it does not do
 
 - Apply, write or launch anything; change mode, tier, lead, accounts,
   grants, registration, auth or provider configuration
+- Activate, install, load, copy, execute or search for any skill or
+  plugin. `--superpowers` only adds one clearly-unverified request to
+  the starter prompt
 - Turn an unreadable or malformed existing work-policy (or project
   agents.conf) into invented defaults, setter commands or a silent
   fallback to global metadata

@@ -56,7 +56,7 @@ DISPATCH = '''  onboard)
 '''
 DISPATCH_ANCHOR = '  policy)   shift; cmd_policy "$@";;\n'
 
-HELP = '''  unio onboard [--answers FILE] [--json]
+HELP = '''  unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
                                      read-only quick-onboarding plan: four
                                      basic questions in owner order (tools,
                                      lead, goal, preferred pace), then a
@@ -67,14 +67,61 @@ HELP = '''  unio onboard [--answers FILE] [--json]
                                      agent/model/auth/quota probes; works
                                      outside projects; noninteractive use
                                      needs --answers FILE (docs/QUICK-ONBOARDING.md)
+                                     --superpowers off|plan|task is a prompt
+                                     preference only (no saved preference,
+                                     no download or probe); the detailed
+                                     explanation and source link live in
+                                     docs/QUICK-ONBOARDING.md and in
+                                     unio onboard --help
 '''
 HELP_ANCHOR = ('  unio policy [--json]          current mode/tier/lead/'
                'accounts, per-group\n')
 
+
+def replace_onboarding_help(text):
+    """Normalize the onboard help region before the policy help entry.
+
+    The region is the run of whole `unio onboard` help entries directly
+    before the unique policy anchor: the original single entry, a wording
+    change or consecutive stale duplicates all become exactly one current
+    HELP, so a duplicate can never survive a regeneration or --check.
+    The backward walk stops at the first unrelated line, including an
+    indented command, and ambiguous anchors fail clearly instead of
+    inserting into a foreign entry.
+    """
+    if text.count(HELP_ANCHOR) != 1:
+        raise SystemExit('policy help anchor missing or ambiguous: '
+                         'expected exactly one unio policy help entry')
+    end = text.index(HELP_ANCHOR)
+    lines = text[:end].splitlines(keepends=True)
+    start = len(lines)
+    while start > 0:
+        line = lines[start - 1]
+        stripped = line.lstrip()
+        if line.strip() and line[0] == ' ' \
+                and not stripped.startswith('unio '):
+            start -= 1  # wrapped explanation line of a help entry
+        elif stripped.startswith('unio onboard '):
+            start -= 1  # an onboard help entry synopsis at any indent
+        else:
+            break  # unrelated help entry or section boundary
+    if start == len(lines) or \
+            not lines[start].lstrip().startswith('unio onboard '):
+        raise SystemExit('no unio onboard help entry found directly '
+                         'before the policy help anchor')
+    return ''.join(lines[:start]) + HELP + text[end:]
+
 COMPLETION_CMDS_OLD = 'status mode tier lead account policy agents'
 COMPLETION_CMDS_NEW = 'status mode tier lead account onboard policy agents'
-COMPLETION_ARM = ('    onboard) COMPREPLY=( $(compgen -W '
-                  '"--answers --json --help" -- "$cur") );;\n')
+COMPLETION_ARM = ('''    onboard)
+      if [ "${COMP_WORDS[COMP_CWORD-1]}" = "--superpowers" ]; then
+        COMPREPLY=( $(compgen -W "off plan task" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "--answers --json --superpowers --help" -- "$cur") )
+      fi;;
+''')
+COMPLETION_ARM_OLD = ('    onboard) COMPREPLY=( $(compgen -W '
+                      '"--answers --json --help" -- "$cur") );;\n')
 COMPLETION_ANCHOR = ('    policy) COMPREPLY=( $(compgen -W "--json" '
                      '-- "$cur") );;\n')
 
@@ -98,17 +145,22 @@ def main():
         updated = updated.replace(DISPATCH_ANCHOR,
                                   DISPATCH + DISPATCH_ANCHOR, 1)
 
-    if HELP not in updated:
-        assert updated.count(HELP_ANCHOR) == 1, 'help anchor missing'
-        updated = updated.replace(HELP_ANCHOR, HELP + HELP_ANCHOR, 1)
+    updated = replace_onboarding_help(updated)
 
     if COMPLETION_CMDS_NEW not in updated:
         assert updated.count(COMPLETION_CMDS_OLD) == 1, 'completion cmds missing'
         updated = updated.replace(COMPLETION_CMDS_OLD, COMPLETION_CMDS_NEW, 1)
     if COMPLETION_ARM not in updated:
-        assert updated.count(COMPLETION_ANCHOR) == 1, 'completion anchor missing'
-        updated = updated.replace(COMPLETION_ANCHOR,
-                                  COMPLETION_ARM + COMPLETION_ANCHOR, 1)
+        if COMPLETION_ARM_OLD in updated:
+            assert updated.count(COMPLETION_ARM_OLD) == 1, \
+                'old onboard completion duplicate'
+            updated = updated.replace(COMPLETION_ARM_OLD,
+                                      COMPLETION_ARM, 1)
+        else:
+            assert updated.count(COMPLETION_ANCHOR) == 1, \
+                'completion anchor missing'
+            updated = updated.replace(COMPLETION_ANCHOR,
+                                      COMPLETION_ARM + COMPLETION_ANCHOR, 1)
 
     if sys.argv[1:] == ['--check']:
         if old != updated:

@@ -20,7 +20,13 @@ sequential handoff on one subscription, worker-only lead refusal, a
 read-only diagnostic (no setter commands) for unreadable work-policy
 or project agents.conf state, Unknowns without invention, opaque goal
 text, zero writes/provider calls, deterministic output and installer
-embedding parity.
+embedding parity. The `--superpowers off|plan|task` option is a prompt
+preference only: omitted or off is byte-identical to the baseline,
+plan/task add one short unverified request to the starter prompt
+(brainstorming and writing-plans for planning, or one fitting skill
+such as systematic-debugging for the single task) without touching
+the goal, commands or any other field, adding no pause and asking
+for no reapproval, with strict argument errors and Bash completion.
 """
 import json
 import os
@@ -130,10 +136,13 @@ class Onboarding(unittest.TestCase):
             path.write_text(doc, encoding='utf-8')
         return str(path)
 
-    def plan(self, doc, code=0, as_json=True, name='answers.json', **kwargs):
+    def plan(self, doc, code=0, as_json=True, name='answers.json',
+             superpowers=None, **kwargs):
         args = ['onboard', '--answers', self.answers(doc, name)]
         if as_json:
             args.append('--json')
+        if superpowers is not None:
+            args += ['--superpowers', superpowers]
         p = self.unio(*args, code=code, **kwargs)
         return (json.loads(p.stdout) if as_json and code == 0 else p)
 
@@ -161,9 +170,12 @@ class Onboarding(unittest.TestCase):
 
     def test_completion_registers_onboard(self):
         self.assertEqual(self.complete(['unio', 'onboard', '']),
-                         ['--answers', '--json', '--help'])
+                         ['--answers', '--json', '--superpowers', '--help'])
         self.assertEqual(self.complete(['unio', 'onboard', '--json', '']),
-                         ['--answers', '--json', '--help'])
+                         ['--answers', '--json', '--superpowers', '--help'])
+        self.assertEqual(
+            self.complete(['unio', 'onboard', '--superpowers', '']),
+            ['off', 'plan', 'task'])
 
     def complete(self, words):
         script = (self.install / 'completion' / 'unio').read_text(encoding='utf-8')
@@ -189,6 +201,195 @@ class Onboarding(unittest.TestCase):
                     ['onboard', '--answers'], ['onboard', '--bogus']):
             p = self.unio(*bad, code=2)
             self.assertIn('unio onboard:', p.stderr)
+
+    # ------------------------------------------------- superpowers option
+
+    def test_superpowers_help_is_discoverable(self):
+        # Earlier usage substrings are preserved and the new option is
+        # explained in both the helper's --help and the native help.
+        p = self.unio('onboard', '--help')
+        self.assertIn('usage: unio onboard [--answers FILE] [--json] '
+                      '[--superpowers off|plan|task]', p.stdout)
+        self.assertIn('--superpowers off|plan|task is a prompt preference '
+                      'only', p.stdout)
+        self.assertIn('https://github.com/obra/superpowers', p.stdout)
+        self.assertIn('systematic-debugging', p.stdout)
+        self.assertIn('requests, not activation', p.stdout)
+        help_text = self.unio('help').stdout
+        self.assertIn('unio onboard [--answers FILE] [--json] '
+                      '[--superpowers off|plan|task]', help_text)
+        self.assertIn('--superpowers off|plan|task is a prompt', help_text)
+        self.assertIn('preference only (no saved preference,', help_text)
+
+    def test_main_help_has_one_onboard_synopsis(self):
+        # Regression: a stale regeneration once left a second, outdated
+        # `unio onboard` entry in the installed main help even though
+        # embed-onboarding.py --check exited 0.
+        help_text = self.unio('help').stdout
+        synopsis = ('  unio onboard [--answers FILE] [--json] '
+                    '[--superpowers off|plan|task]')
+        self.assertEqual([line for line in help_text.splitlines()
+                          if line.startswith('  unio onboard ')], [synopsis])
+        # The main help stays scannable: the detailed explanation and the
+        # source link live in the docs and in unio onboard --help.
+        self.assertNotIn('https://github.com/obra/superpowers', help_text)
+        installer = (ROOT / 'unio-install.sh').read_text(encoding='utf-8')
+        self.assertEqual([line for line in installer.splitlines()
+                          if line.startswith('  unio onboard ')], [synopsis])
+
+    def test_superpowers_omitted_equals_off(self):
+        # Omitted and explicit off are byte-identical to each other (and
+        # to the pre-option baseline output shape): no new keys, no
+        # Superpowers text anywhere.
+        doc = self.basic()
+        for extra in (None, ['--superpowers', 'off'],
+                     ['--superpowers=off']):
+            args = ['onboard', '--answers', self.answers(doc, 'a.json'),
+                    '--json']
+            if extra:
+                args += extra
+            p = self.unio(*args, code=0)
+            self.assertNotIn('Superpowers', p.stdout)
+            self.assertNotIn('superpowers', p.stdout)
+            if extra is None:
+                baseline_json = p.stdout
+                baseline_text = self.unio(
+                    'onboard', '--answers', self.answers(doc, 'b.json')
+                ).stdout
+            else:
+                self.assertEqual(p.stdout, baseline_json)
+        off_text = self.unio('onboard', '--answers',
+                              self.answers(doc, 'c.json'), '--superpowers=off'
+                              ).stdout
+        self.assertEqual(off_text, baseline_text)
+        plan = json.loads(baseline_json)
+        self.assertEqual(sorted(plan), sorted(
+            ['schema_version', 'kind', 'diagnostic', 'plan_only', 'applied',
+             'writes', 'provider_calls', 'note', 'project', 'detected',
+             'current', 'answers', 'proposed', 'commands', 'starter_prompt',
+             'unknowns', 'notes']))
+
+    def request_line(self, off_prompt, prompt):
+        # The one line present only with the option is the request.
+        extra = [line for line in prompt.splitlines()
+                 if line not in off_prompt.splitlines()]
+        self.assertEqual(len(extra), 1, extra)
+        return extra[0]
+
+    def test_superpowers_plan_request_in_starter_prompt(self):
+        # Behavior: one optional, unverified, planning-only request that
+        # keeps existing approvals in force and adds no pause.
+        doc = self.basic()
+        off = self.plan(doc)['starter_prompt']
+        plan = self.plan(doc, superpowers='plan')['starter_prompt']
+        self.assertLessEqual(len(plan) - len(off), 450)
+        request = self.request_line(off, plan)
+        for needle in ('Superpowers', 'brainstorming', 'writing-plans',
+                       'unverified', 'normal Unio workflow'):
+            self.assertIn(needle, request)
+        self.assertIn('Unio approvals and instructions', request)
+        self.assertIn('Do not pass this request to workers', request)
+        self.assertNotIn('http', request)
+        self.assertNotIn('wait', request.lower())
+        self.assertNotIn('stop', request.lower())
+        # The request is distinct from the task variant and absent there.
+        self.assertNotIn('systematic-debugging', request)
+
+    def test_superpowers_task_request_in_starter_prompt(self):
+        # Behavior: one optional, unverified request for one fitting
+        # skill for the single task, delegated at most once.
+        doc = self.basic(goal='fix the flaky worker-attach test')
+        off = self.plan(doc)['starter_prompt']
+        task = self.plan(doc, superpowers='task')['starter_prompt']
+        self.assertLessEqual(len(task) - len(off), 450)
+        request = self.request_line(off, task)
+        for needle in ('Superpowers', 'systematic-debugging', 'unverified',
+                       'normal Unio workflow'):
+            self.assertIn(needle, request)
+        self.assertIn('single task in the goal', request)
+        self.assertIn('once in its assignment', request)
+        self.assertIn('Do not carry it to other tasks', request)
+        self.assertNotIn('http', request)
+        self.assertNotIn('wait', request.lower())
+        self.assertNotIn('stop', request.lower())
+        self.assertNotIn('brainstorming', request)
+        self.assertNotIn('writing-plans', request)
+
+    def test_superpowers_plan_and_task_prompts_are_distinct(self):
+        doc = self.basic()
+        off = self.plan(doc)['starter_prompt']
+        planned = self.plan(doc, name='p.json', superpowers='plan')
+        tasked = self.plan(doc, name='t.json', superpowers='task')
+        self.assertNotEqual(off, planned['starter_prompt'])
+        self.assertNotEqual(off, tasked['starter_prompt'])
+        self.assertNotEqual(planned['starter_prompt'],
+                            tasked['starter_prompt'])
+        # The request is the only difference: goal stays verbatim and
+        # separate, native commands and the rest of the plan are equal.
+        self.assertIn('Goal (owner text, verbatim):\n' + doc['goal'],
+                      planned['starter_prompt'])
+        self.assertIn('Goal (owner text, verbatim):\n' + doc['goal'],
+                      tasked['starter_prompt'])
+        for variant in (planned, tasked):
+            self.assertEqual(variant['commands'], self.plan(doc)['commands'])
+            self.assertEqual(variant['answers'], self.plan(doc)['answers'])
+            self.assertEqual(variant['unknowns'], self.plan(doc)['unknowns'])
+            self.assertEqual(variant['notes'], self.plan(doc)['notes'])
+            self.assertEqual(variant['proposed'], self.plan(doc)['proposed'])
+
+    def test_superpowers_request_in_text_and_json_views(self):
+        doc = self.basic()
+        plan = self.plan(doc, superpowers='plan')
+        text = self.unio('onboard', '--answers', self.answers(doc),
+                         '--superpowers', 'plan').stdout
+        self.assertIn('-----BEGIN STARTER PROMPT-----', text)
+        for line in plan['starter_prompt'].splitlines():
+            self.assertIn(line, text)
+
+    def test_superpowers_argument_errors(self):
+        doc = self.basic()
+        for bad in (['onboard', '--answers', self.answers(doc),
+                     '--superpowers'],
+                    ['onboard', '--answers', self.answers(doc),
+                     '--superpowers', 'bogus'],
+                    ['onboard', '--answers', self.answers(doc),
+                     '--superpowers', ''],
+                    ['onboard', '--answers', self.answers(doc),
+                     '--superpowers', 'PLAN'],
+                    ['onboard', '--answers', self.answers(doc),
+                     '--superpowers=maybe'],
+                    ['onboard', '--answers', self.answers(doc),
+                     '--superpowers', 'plan', '--superpowers', 'task'],
+                    ['onboard', '--answers', self.answers(doc),
+                     '--superpowers=plan', '--superpowers=off']):
+            p = self.unio(*bad, code=2)
+            self.assertIn('unio onboard:', p.stderr)
+            self.assertIn('--superpowers', p.stderr)
+            self.assertEqual(p.stdout, '')
+        missing = self.unio('onboard', '--answers', self.answers(doc),
+                            '--superpowers', code=2)
+        self.assertIn('requires a value (off, plan or task)', missing.stderr)
+        invalid = self.unio('onboard', '--answers', self.answers(doc),
+                            '--superpowers', 'bogus', code=2)
+        self.assertIn('invalid --superpowers value: bogus', invalid.stderr)
+        self.assertIn('choose off, plan or task', invalid.stderr)
+        self.assertIn('usage: unio onboard', invalid.stderr)
+        # Both accepted spellings produce the same plan.
+        first = self.unio('onboard', '--answers', self.answers(doc, 'a.json'),
+                          '--superpowers', 'task', '--json', code=0)
+        second = self.unio('onboard', '--answers', self.answers(doc, 'b.json'),
+                           '--superpowers=task', '--json', code=0)
+        self.assertEqual(first.stdout, second.stdout)
+
+    def test_superpowers_interactive_uses_same_builder(self):
+        feed = ['codex claude\n', 'recommend\n', 'build a demo site\n',
+                '2\n', 'unknown\n', 'n\n']
+        output, status = self.run_pty(['onboard', '--superpowers', 'plan'],
+                                      feed, self.case)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('brainstorming and writing-plans', output)
+        filed = self.plan(self.basic(), superpowers='plan')
+        self.assertIn(filed['starter_prompt'].splitlines()[-1], output)
 
     # ------------------------------------------------------ answers bounds
 
@@ -874,6 +1075,44 @@ class Onboarding(unittest.TestCase):
         completion = (self.install / 'completion' / 'unio').read_text(
             encoding='utf-8')
         self.assertIn('onboard', completion)
+
+    def test_embedding_repairs_stale_onboard_help(self):
+        # The onboard help region directly before the policy entry is
+        # replaced as a whole: consecutive duplicates and an older
+        # wording (also mixed) normalize to exactly one current entry,
+        # --check detects the drift first, and rerunning the repair is
+        # idempotent and byte-exact.
+        clean = (ROOT / 'unio-install.sh').read_text(encoding='utf-8')
+        start = clean.index('  unio onboard ')
+        end = clean.index('  unio policy [--json]')
+        current = clean[start:end]
+        stale = ('  unio onboard [--answers FILE] [--json]\n'
+                 '                                     read-only '
+                 'quick-onboarding plan: older reviewed wording\n')
+        for region in (current + current, stale, stale + current):
+            with tempfile.TemporaryDirectory(prefix='embed repair ',
+                                              dir=self.case) as tmp:
+                root = Path(tmp)
+                (root / 'tools').mkdir()
+                shutil.copy2(ROOT / 'tools' / 'embed-onboarding.py',
+                             root / 'tools' / 'embed-onboarding.py')
+                shutil.copy2(ROOT / 'tools' / 'onboarding.py',
+                             root / 'tools' / 'onboarding.py')
+                (root / 'unio-install.sh').write_text(
+                    clean[:start] + region + clean[end:], encoding='utf-8')
+                script = str(root / 'tools' / 'embed-onboarding.py')
+                check = subprocess.run(['python3', '-B', script, '--check'],
+                                       cwd=root, capture_output=True,
+                                       text=True, timeout=60)
+                self.assertNotEqual(check.returncode, 0,
+                                    'stale region passed --check')
+                for _ in range(2):
+                    p = subprocess.run(['python3', '-B', script],
+                                       cwd=root, capture_output=True,
+                                       text=True, timeout=60)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual((root / 'unio-install.sh').read_text(
+                    encoding='utf-8'), clean)
 
     # --------------------------------------------------- post-0.5.34 fixes
 
