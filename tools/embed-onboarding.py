@@ -69,56 +69,47 @@ HELP = '''  unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
                                      needs --answers FILE (docs/QUICK-ONBOARDING.md)
                                      --superpowers off|plan|task is a prompt
                                      preference only (no saved preference,
-                                     no download or probe). off or omitted
-                                     changes nothing. plan asks the lead to
-                                     use the Superpowers brainstorming and
-                                     writing-plans skills
-                                     (https://github.com/obra/superpowers)
-                                     for planning if available, then follow
-                                     existing Unio approvals and
-                                     instructions. task asks for one fitting
-                                     skill (for example
-                                     systematic-debugging) for the single
-                                     task named in the goal. Both are
-                                     requests, not activation
-'''
-HELP_OLD = '''  unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
-                                     read-only quick-onboarding plan: four
-                                     basic questions in owner order (tools,
-                                     lead, goal, preferred pace), then a
-                                     current-versus-proposed workflow,
-                                     exact native commands and a copyable
-                                     starter prompt. Plan only: nothing is
-                                     applied, written or launched; no
-                                     agent/model/auth/quota probes; works
-                                     outside projects; noninteractive use
-                                     needs --answers FILE (docs/QUICK-ONBOARDING.md)
-                                     --superpowers off|plan|task is a prompt
-                                     preference only (no saved preference,
-                                     no download or probe): off or omitted
-                                     changes nothing; plan asks the lead for
-                                     the Superpowers brainstorming and
-                                     writing-plans skills
-                                     (https://github.com/obra/superpowers),
-                                     task asks for one fitting skill (for
-                                     example systematic-debugging) for the
-                                     single task named in the goal; both
-                                     are requests, not activation
-'''
-HELP_OLD = '''  unio onboard [--answers FILE] [--json]
-                                     read-only quick-onboarding plan: four
-                                     basic questions in owner order (tools,
-                                     lead, goal, preferred pace), then a
-                                     current-versus-proposed workflow,
-                                     exact native commands and a copyable
-                                     starter prompt. Plan only: nothing is
-                                     applied, written or launched; no
-                                     agent/model/auth/quota probes; works
-                                     outside projects; noninteractive use
-                                     needs --answers FILE (docs/QUICK-ONBOARDING.md)
+                                     no download or probe); the detailed
+                                     explanation and source link live in
+                                     docs/QUICK-ONBOARDING.md and in
+                                     unio onboard --help
 '''
 HELP_ANCHOR = ('  unio policy [--json]          current mode/tier/lead/'
                'accounts, per-group\n')
+
+
+def replace_onboarding_help(text):
+    """Normalize the onboard help region before the policy help entry.
+
+    The region is the run of whole `unio onboard` help entries directly
+    before the unique policy anchor: the original single entry, a wording
+    change or consecutive stale duplicates all become exactly one current
+    HELP, so a duplicate can never survive a regeneration or --check.
+    The backward walk stops at the first unrelated line, including an
+    indented command, and ambiguous anchors fail clearly instead of
+    inserting into a foreign entry.
+    """
+    if text.count(HELP_ANCHOR) != 1:
+        raise SystemExit('policy help anchor missing or ambiguous: '
+                         'expected exactly one unio policy help entry')
+    end = text.index(HELP_ANCHOR)
+    lines = text[:end].splitlines(keepends=True)
+    start = len(lines)
+    while start > 0:
+        line = lines[start - 1]
+        stripped = line.lstrip()
+        if line.strip() and line[0] == ' ' \
+                and not stripped.startswith('unio '):
+            start -= 1  # wrapped explanation line of a help entry
+        elif stripped.startswith('unio onboard '):
+            start -= 1  # an onboard help entry synopsis at any indent
+        else:
+            break  # unrelated help entry or section boundary
+    if start == len(lines) or \
+            not lines[start].lstrip().startswith('unio onboard '):
+        raise SystemExit('no unio onboard help entry found directly '
+                         'before the policy help anchor')
+    return ''.join(lines[:start]) + HELP + text[end:]
 
 COMPLETION_CMDS_OLD = 'status mode tier lead account policy agents'
 COMPLETION_CMDS_NEW = 'status mode tier lead account onboard policy agents'
@@ -154,13 +145,7 @@ def main():
         updated = updated.replace(DISPATCH_ANCHOR,
                                   DISPATCH + DISPATCH_ANCHOR, 1)
 
-    if HELP not in updated:
-        if HELP_OLD in updated:
-            assert updated.count(HELP_OLD) == 1, 'old onboard help duplicate'
-            updated = updated.replace(HELP_OLD, HELP, 1)
-        else:
-            assert updated.count(HELP_ANCHOR) == 1, 'help anchor missing'
-            updated = updated.replace(HELP_ANCHOR, HELP + HELP_ANCHOR, 1)
+    updated = replace_onboarding_help(updated)
 
     if COMPLETION_CMDS_NEW not in updated:
         assert updated.count(COMPLETION_CMDS_OLD) == 1, 'completion cmds missing'

@@ -221,6 +221,22 @@ class Onboarding(unittest.TestCase):
         self.assertIn('--superpowers off|plan|task is a prompt', help_text)
         self.assertIn('preference only (no saved preference,', help_text)
 
+    def test_main_help_has_one_onboard_synopsis(self):
+        # Regression: a stale regeneration once left a second, outdated
+        # `unio onboard` entry in the installed main help even though
+        # embed-onboarding.py --check exited 0.
+        help_text = self.unio('help').stdout
+        synopsis = ('  unio onboard [--answers FILE] [--json] '
+                    '[--superpowers off|plan|task]')
+        self.assertEqual([line for line in help_text.splitlines()
+                          if line.startswith('  unio onboard ')], [synopsis])
+        # The main help stays scannable: the detailed explanation and the
+        # source link live in the docs and in unio onboard --help.
+        self.assertNotIn('https://github.com/obra/superpowers', help_text)
+        installer = (ROOT / 'unio-install.sh').read_text(encoding='utf-8')
+        self.assertEqual([line for line in installer.splitlines()
+                          if line.startswith('  unio onboard ')], [synopsis])
+
     def test_superpowers_omitted_equals_off(self):
         # Omitted and explicit off are byte-identical to each other (and
         # to the pre-option baseline output shape): no new keys, no
@@ -1059,6 +1075,44 @@ class Onboarding(unittest.TestCase):
         completion = (self.install / 'completion' / 'unio').read_text(
             encoding='utf-8')
         self.assertIn('onboard', completion)
+
+    def test_embedding_repairs_stale_onboard_help(self):
+        # The onboard help region directly before the policy entry is
+        # replaced as a whole: consecutive duplicates and an older
+        # wording (also mixed) normalize to exactly one current entry,
+        # --check detects the drift first, and rerunning the repair is
+        # idempotent and byte-exact.
+        clean = (ROOT / 'unio-install.sh').read_text(encoding='utf-8')
+        start = clean.index('  unio onboard ')
+        end = clean.index('  unio policy [--json]')
+        current = clean[start:end]
+        stale = ('  unio onboard [--answers FILE] [--json]\n'
+                 '                                     read-only '
+                 'quick-onboarding plan: older reviewed wording\n')
+        for region in (current + current, stale, stale + current):
+            with tempfile.TemporaryDirectory(prefix='embed repair ',
+                                              dir=self.case) as tmp:
+                root = Path(tmp)
+                (root / 'tools').mkdir()
+                shutil.copy2(ROOT / 'tools' / 'embed-onboarding.py',
+                             root / 'tools' / 'embed-onboarding.py')
+                shutil.copy2(ROOT / 'tools' / 'onboarding.py',
+                             root / 'tools' / 'onboarding.py')
+                (root / 'unio-install.sh').write_text(
+                    clean[:start] + region + clean[end:], encoding='utf-8')
+                script = str(root / 'tools' / 'embed-onboarding.py')
+                check = subprocess.run(['python3', '-B', script, '--check'],
+                                       cwd=root, capture_output=True,
+                                       text=True, timeout=60)
+                self.assertNotEqual(check.returncode, 0,
+                                    'stale region passed --check')
+                for _ in range(2):
+                    p = subprocess.run(['python3', '-B', script],
+                                       cwd=root, capture_output=True,
+                                       text=True, timeout=60)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual((root / 'unio-install.sh').read_text(
+                    encoding='utf-8'), clean)
 
     # --------------------------------------------------- post-0.5.34 fixes
 

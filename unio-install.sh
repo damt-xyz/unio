@@ -58460,40 +58460,10 @@ work policy (native per-group slots; workflow_enforcement=native_workflows)
                                      needs --answers FILE (docs/QUICK-ONBOARDING.md)
                                      --superpowers off|plan|task is a prompt
                                      preference only (no saved preference,
-                                     no download or probe): off or omitted
-                                     changes nothing; plan asks the lead for
-                                     the Superpowers brainstorming and
-                                     writing-plans skills
-                                     (https://github.com/obra/superpowers),
-                                     task asks for one fitting skill (for
-                                     example systematic-debugging) for the
-                                     single task named in the goal; both
-                                     are requests, not activation
-  unio onboard [--answers FILE] [--json] [--superpowers off|plan|task]
-                                     read-only quick-onboarding plan: four
-                                     basic questions in owner order (tools,
-                                     lead, goal, preferred pace), then a
-                                     current-versus-proposed workflow,
-                                     exact native commands and a copyable
-                                     starter prompt. Plan only: nothing is
-                                     applied, written or launched; no
-                                     agent/model/auth/quota probes; works
-                                     outside projects; noninteractive use
-                                     needs --answers FILE (docs/QUICK-ONBOARDING.md)
-                                     --superpowers off|plan|task is a prompt
-                                     preference only (no saved preference,
-                                     no download or probe). off or omitted
-                                     changes nothing. plan asks the lead to
-                                     use the Superpowers brainstorming and
-                                     writing-plans skills
-                                     (https://github.com/obra/superpowers)
-                                     for planning if available, then follow
-                                     existing Unio approvals and
-                                     instructions. task asks for one fitting
-                                     skill (for example
-                                     systematic-debugging) for the single
-                                     task named in the goal. Both are
-                                     requests, not activation
+                                     no download or probe); the detailed
+                                     explanation and source link live in
+                                     docs/QUICK-ONBOARDING.md and in
+                                     unio onboard --help
   unio policy [--json]          current mode/tier/lead/accounts, per-group
                                       limits and live native slot counts
                                       (details in coord/docs/WORK-MODES.md)
