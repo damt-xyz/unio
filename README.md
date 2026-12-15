@@ -62,6 +62,8 @@ Then open your AI coding tool in your project and paste the [lead prompt](docs/u
 `unio onboard` for a guided setup. [Install Unio](docs/user/install.md) covers the first real task, where files live
 and updates.
 
+Moving between releases later is covered by the [upgrade and rollback guide](docs/user/install.md#upgrade-and-rollback).
+
 ## Good to know
 
 Unio does not get around usage limits or pool subscriptions; each tool keeps its own plan and terms. Helper AIs run

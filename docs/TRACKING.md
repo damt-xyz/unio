@@ -1,3 +1,77 @@
+## Project tracking
+
+Project tracking is a separate workflow from the release marker preview
+documented below. The release flow previews one release tag and leaves the
+issue edit to you or posts one opt-in comment. Project tracking
+handles day-to-day GitHub issues instead and every change needs an explicit
+confirmed action. Nothing runs automatically, there is no ongoing sync and
+GitHub is the only provider.
+
+### Levels
+
+| Level | What it allows |
+| --- | --- |
+| off | No remote tracking, which blocks every project action |
+| lightweight | One replaceable status comment on an existing issue |
+| standard | Planning issues, draft pull requests, labels and milestones |
+| full | Project board, blockers, review outcomes, handoffs and decisions |
+
+### Setting a level
+
+`unio track mode` with no positional shows the current level, the
+configured repository and whether it is configured. The first non-off
+level requires an explicit repository and later changes reuse it. An
+explicit off clears it.
+
+```text
+unio track mode lightweight --repo OWNER/REPO
+```
+
+A missing setting means an unconfigured local default of off with no
+automatic tracking. Once configured, off blocks all remote track
+operations and each non-off level only permits its exact repository.
+
+### Status preview then confirmation
+
+Preview one short public status update on existing issue 42 first.
+
+```text
+unio track work preview status --issue 42 --text "Release notes drafted" --json
+```
+
+The preview prints the repository, the type, the destination and the
+public proposed fields together with a confirmation digest of 64 lowercase
+hex characters such as
+`0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`.
+It writes nothing. Confirmation is a separate command that repeats the
+same options and adds that digest plus a new private receipt file under
+HOME.
+
+```text
+unio track work apply status --issue 42 --text "Release notes drafted" \
+  --confirm 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --receipt "$HOME/unio-status-42-receipt.jsonl"
+```
+
+A stale digest is refused with zero writes, so preview again after any
+change.
+
+### Action reference
+
+Lightweight allows `status`. Standard adds `issue`, `draft`, `label` and
+`milestone`. Full adds `blocker`, `review`, `handoff`, `decision` and
+`board`. Each action pairs one preview with one apply.
+
+### Privacy, recheck and limits
+
+Text and titles are short single-line operator summaries with no close
+directives, no mentions, no raw logs and no links to secrets. Account ids,
+private paths and authentication output are never printed. The receipt
+records applied, unchanged or unknown. A lone pending line or an unknown
+result means the remote outcome is not known, so check the issue on GitHub
+by hand before acting. Writes are never replayed automatically. Unio never
+closes issues and never grants permission. GitLab is not supported yet.
+
 # Unio tracking preview
 
 `unio track preview` shows what a lightweight Unio status update for an
