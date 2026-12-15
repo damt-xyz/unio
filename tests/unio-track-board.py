@@ -12,10 +12,21 @@ replaced with in-memory stubs before any board call, so no test ever
 issues a live call and no network is reached. The installer generator is
 exercised only inside a temporary copy of the tree; nothing real is
 installed and the repository's unio-install.sh is never touched here.
-The generator regressions inject synthetic mode help lines immediately
-after the apply help lines and competing track completion arms, the way
-the complementary mode work and a bad merge would leave them, and check
-that regeneration stays byte-stable next to embed-tracking-preview.py.
+The installer tests run against two fixtures. The real fixture is the
+repository's unio-install.sh exactly as shipped - bare before the
+release, already populated with the embedded work block and the real
+track mode entry after it - and every real-fixture assertion holds in
+either state. The stripped baseline fixture is normalized inside the
+temporary copy only: the embedded work block, the work help entry, any
+track mode entry, every track completion arm and the track completion
+command word are removed, reproducing the bare installer as it looked
+before either track work landed. Synthetic mode help lines and stale
+duplicated entries are injected only into that baseline, which holds no
+mode entry of its own, never in front of a real one. A reproduction
+test populates the fixture with a first generation and asserts that a
+second generation against the populated installer is byte-identical,
+keeps the block separate, leaves --check green and still dispatches
+through to the engine.
 """
 import contextlib
 import copy
@@ -623,6 +634,29 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("byte-identical", proc.stdout)
 
+    def test_second_generation_with_populated_installer(self):
+        """Reproduction of the release replay: the first generation
+        populates the fixture exactly like the release does - and is a
+        refresh in a base whose installer already shipped populated -
+        and a second generation against that populated installer must be
+        byte-identical, keep the block separate, leave --check green and
+        still run the real dispatch through to the engine."""
+        first = self.generate()
+        self.assert_block_structure(first)
+        second = self.generate()
+        self.assertEqual(second, first)
+        proc = self.run_generator("--check")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        script = self.block_harness("echo /tmp/unio-fake-root")
+        proc = self.run_bash(script, "track", "work", "preview", "board",
+                            "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("dispatch-reached", proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["argv"], ["preview", "board", "--json"])
+        self.assertEqual(report["root"], "/tmp/unio-fake-root")
+        self.assertTrue(report["board_plan"])
+
     def test_check_detects_drift(self):
         self.generate()
         path = os.path.join(self.tmp, "unio-install.sh")
@@ -640,23 +674,42 @@ class InstallerWiringTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("track-work.py", proc.stderr)
 
-    def test_block_is_separate_and_dispatch_untouched(self):
-        original = read_source(INSTALLER_PATH)
-        generated = self.generate()
+    def assert_block_structure(self, generated):
+        """The work block is separate from the tracking preview block,
+        stays outside onboarding and never touches the existing track
+        dispatch."""
         self.assertEqual(generated.count(self.BEGIN), 1)
+        self.assertEqual(generated.count(self.END), 1)
         self.assertLess(generated.index(self.TP_END), generated.index(self.BEGIN))
         self.assertLess(generated.index(self.END),
                         generated.index('# BEGIN EMBEDDED ONBOARDING\n'))
         self.assertEqual(generated.count('  track)    shift; cmd_track "$@";;\n'), 1)
         self.assertEqual(generated.count('cmd_track() {\n'), 1)
+
+    def test_block_is_separate_and_dispatch_untouched(self):
+        original = read_source(INSTALLER_PATH)
+        generated = self.generate()
+        self.assert_block_structure(generated)
         tp = slice(original.index(self.TP_BEGIN),
                    original.index(self.TP_END) + len(self.TP_END))
-        self.assertEqual(original[tp], generated[tp])
+        placed = slice(generated.index(self.TP_BEGIN),
+                       generated.index(self.TP_END) + len(self.TP_END))
+        self.assertEqual(original[tp], generated[placed])
+        # The text between the work block and the apply help entry is
+        # untouched original text. Whatever the repository shipped - the
+        # bare installer, or one already carrying the populated work
+        # block - the original's own block is never mistaken for such
+        # text: the untouched span starts past it.
+        if self.BEGIN in original:
+            original_tail = original.index(self.END) + len(self.END)
+        else:
+            original_tail = original.index(self.TP_END) + len(self.TP_END)
         tail_start = generated.index(self.END) + len(self.END)
         help_anchor = ('track apply --comment      explicit status-comment '
                        'apply: requires the\n')
-        span = original.index(help_anchor) - tp.stop
-        self.assertEqual(original[tp.stop:tp.stop + span],
+        span = original.index(help_anchor) - original_tail
+        self.assertGreater(span, 0)
+        self.assertEqual(original[original_tail:original_tail + span],
                          generated[tail_start:tail_start + span])
 
     def test_help_and_completion_added(self):
@@ -691,34 +744,163 @@ class InstallerWiringTests(unittest.TestCase):
         return [line.split()[:2] for line in generated[begin:stop].split("\n")
                 if line.startswith("track ")]
 
-    def test_mode_help_present_places_work_help_after_mode(self):
-        self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
-        generated = self.generate()
-        at = generated.index(APPLY_HELP) + len(APPLY_HELP)
-        self.assertTrue(generated.startswith(SYNTHETIC_MODE_HELP, at),
-                        "the mode lines must sit right after the apply entry")
-        self.assertEqual(generated.count(SYNTHETIC_MODE_HELP), 1)
-        self.assertEqual(self.help_entries(generated),
-                         [["track", "mode"], ["track", "work"]])
-        window = generated[at + len(SYNTHETIC_MODE_HELP):
-                            generated.index(HELP_BOUND)]
+    def reset_to_real(self):
+        """Put the repository's unio-install.sh back into the temporary
+        copy, exactly as shipped."""
+        shutil.copy2(INSTALLER_PATH, os.path.join(self.tmp, "unio-install.sh"))
+
+    def strip_to_baseline(self):
+        """Normalize the temporary installer into the stripped baseline
+        fixture: the embedded work block, the work help entry, any track
+        mode entry, every track completion arm and the track word in the
+        completion command list are removed, reproducing the bare
+        installer as it looked before either track work landed. Only
+        this temporary copy is ever normalized; real-installer tests use
+        the repository's unio-install.sh exactly as shipped."""
+        path = os.path.join(self.tmp, "unio-install.sh")
+        text = read_source(path)
+        if self.BEGIN in text:
+            left, rest = text.split(self.BEGIN, 1)
+            _, right = rest.split(self.END, 1)
+            text = left + right
+        lines = text.split("\n")
+        anchor = APPLY_HELP.splitlines()
+        starts = [i for i in range(len(lines) - len(anchor) + 1)
+                  if lines[i:i + len(anchor)] == anchor]
+        self.assertEqual(len(starts), 1)
+        bound = HELP_BOUND.rstrip("\n")
+        self.assertIn(bound, lines)
+        begin = starts[0] + len(anchor)
+        stop = lines.index(bound)
+        self.assertGreater(stop, begin)
+        kept = []
+        i = begin
+        while i < stop:
+            if lines[i].startswith(("track work", "track mode")):
+                i += 1
+                while i < stop and lines[i].startswith(" "):
+                    i += 1
+                continue
+            kept.append(lines[i])
+            i += 1
+        lines[begin:stop] = kept
+        kept = []
+        i = 0
+        while i < len(lines):
+            if lines[i].startswith("    track)"):
+                end = i
+                while end < len(lines) and end - i < 32 \
+                        and not lines[end].rstrip().endswith(";;"):
+                    end += 1
+                self.assertLess(end, len(lines))
+                self.assertLess(end - i, 32)
+                i = end + 1
+                continue
+            kept.append(lines[i])
+            i += 1
+        text = "\n".join(kept).replace(
+            'close-run version license help supervisor track"',
+            'close-run version license help supervisor"', 1)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return text
+
+    def mode_entry_text(self, text):
+        """The real `track mode` help entry inside the help window - the
+        entry line plus its continuation lines - or None when the
+        fixture carries no mode entry; the synthetic lines are injected
+        only into such a fixture, never in front of a real one."""
+        begin = text.index(APPLY_HELP) + len(APPLY_HELP)
+        stop = text.index(HELP_BOUND)
+        lines = text[begin:stop].split("\n")
+        for i, line in enumerate(lines):
+            if line.startswith("track mode"):
+                end = i + 1
+                while end < len(lines) and lines[end].startswith(" "):
+                    end += 1
+                return "\n".join(lines[i:end]) + "\n"
+        return None
+
+    def assert_work_help_window(self, generated, start):
+        """The work help entry carries the public example and the apply
+        requirements between start and the next help section."""
+        window = generated[start:generated.index(HELP_BOUND)]
         self.assertIn("'unio track work preview status --issue N --text ...'",
                       window)
         self.assertIn("--confirm HEX --receipt FILE", window)
+
+    def assert_refresh_is_stable(self, generated):
+        """A repeated generation is byte-identical and --check is
+        green."""
         self.assertEqual(self.generate(), generated)
         proc = self.run_generator("--check")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_mode_help_present_places_work_help_after_mode(self):
+        # The synthetic regression runs on the stripped baseline, which
+        # holds no mode entry of its own; the real fixture is asserted
+        # as shipped - with its real mode entry once the release
+        # carries one, and with the work help directly after the apply
+        # entry before that.
+        with self.subTest(fixture="stripped baseline with synthetic mode"):
+            self.strip_to_baseline()
+            self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
+            generated = self.generate()
+            at = generated.index(APPLY_HELP) + len(APPLY_HELP)
+            self.assertTrue(generated.startswith(SYNTHETIC_MODE_HELP, at),
+                            "the mode lines must sit right after the apply entry")
+            self.assertEqual(generated.count(SYNTHETIC_MODE_HELP), 1)
+            self.assertEqual(self.help_entries(generated),
+                             [["track", "mode"], ["track", "work"]])
+            self.assert_work_help_window(
+                generated, at + len(SYNTHETIC_MODE_HELP))
+            self.assert_refresh_is_stable(generated)
+        with self.subTest(fixture="real installer"):
+            self.reset_to_real()
+            original = read_source(INSTALLER_PATH)
+            mode = self.mode_entry_text(original)
+            generated = self.generate()
+            at = generated.index(APPLY_HELP) + len(APPLY_HELP)
+            if mode is not None:
+                self.assertTrue(generated.startswith(mode, at),
+                                "the real mode entry must stay right after "
+                                "the apply entry")
+                self.assertEqual(generated.count(mode), 1)
+                self.assertEqual(self.help_entries(generated),
+                                 [["track", "mode"], ["track", "work"]])
+                self.assert_work_help_window(generated, at + len(mode))
+            else:
+                self.assertTrue(generated.startswith("track work", at))
+                self.assertEqual(self.help_entries(generated),
+                                 [["track", "work"]])
+                self.assert_work_help_window(generated, at)
+            self.assert_refresh_is_stable(generated)
+
     def test_stale_work_help_is_removed_and_repositioned(self):
-        self.inject_after(APPLY_HELP, STALE_WORK_HELP + SYNTHETIC_MODE_HELP)
-        generated = self.generate()
-        self.assertNotIn(STALE_WORK_HELP, generated)
-        self.assertEqual(self.help_entries(generated),
-                         [["track", "mode"], ["track", "work"]])
-        self.assertEqual(generated.count(SYNTHETIC_MODE_HELP), 1)
-        self.assertEqual(self.generate(), generated)
-        proc = self.run_generator("--check")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with self.subTest(fixture="stripped baseline with synthetic mode"):
+            self.strip_to_baseline()
+            self.inject_after(APPLY_HELP, STALE_WORK_HELP + SYNTHETIC_MODE_HELP)
+            generated = self.generate()
+            self.assertNotIn(STALE_WORK_HELP, generated)
+            self.assertEqual(self.help_entries(generated),
+                             [["track", "mode"], ["track", "work"]])
+            self.assertEqual(generated.count(SYNTHETIC_MODE_HELP), 1)
+            self.assert_refresh_is_stable(generated)
+        with self.subTest(fixture="real installer"):
+            self.reset_to_real()
+            original = read_source(INSTALLER_PATH)
+            mode = self.mode_entry_text(original)
+            self.inject_after(APPLY_HELP, STALE_WORK_HELP)
+            generated = self.generate()
+            self.assertNotIn(STALE_WORK_HELP, generated)
+            if mode is not None:
+                self.assertEqual(self.help_entries(generated),
+                                 [["track", "mode"], ["track", "work"]])
+                self.assertEqual(generated.count(mode), 1)
+            else:
+                self.assertEqual(self.help_entries(generated),
+                                 [["track", "work"]])
+            self.assert_refresh_is_stable(generated)
 
     def test_competing_track_completion_arms_are_replaced(self):
         self.inject_after(DASHBOARD_ARM, STALE_TRACK_ARM + OLD_TRACK_ARM)
@@ -745,14 +927,29 @@ class InstallerWiringTests(unittest.TestCase):
                          proc.stderr + proc.stdout)
 
     def test_mode_merge_keeps_both_generators_stable(self):
-        self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
-        first = self.generate()
-        proc = self.run_tracking_generator()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.installer_text(), first)
-        for check in (self.run_tracking_generator("--check"),
-                      self.run_generator("--check")):
-            self.assertEqual(check.returncode, 0, check.stderr)
+        # On the real fixture the real mode entry - the complementary
+        # mode work's, preserved byte for byte - survives a refresh of
+        # both generators; the stripped baseline carries the synthetic
+        # bad-merge regression instead.
+        with self.subTest(fixture="stripped baseline with synthetic mode"):
+            self.strip_to_baseline()
+            self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
+            first = self.generate()
+            proc = self.run_tracking_generator()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(self.installer_text(), first)
+            for check in (self.run_tracking_generator("--check"),
+                          self.run_generator("--check")):
+                self.assertEqual(check.returncode, 0, check.stderr)
+        with self.subTest(fixture="real installer"):
+            self.reset_to_real()
+            first = self.generate()
+            proc = self.run_tracking_generator()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(self.installer_text(), first)
+            for check in (self.run_tracking_generator("--check"),
+                          self.run_generator("--check")):
+                self.assertEqual(check.returncode, 0, check.stderr)
 
     def completion_probe(self):
         """The generated bash completion function plus a probe that

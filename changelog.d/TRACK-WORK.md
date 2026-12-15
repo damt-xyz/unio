@@ -82,3 +82,24 @@
   engineering internals are printed there. Offline regressions inject
   synthetic mode lines immediately after the apply lines and competing
   completion arms into a temporary installer copy only.
+- Test-fixture correction for the installer wiring (issue #30): the
+  offline installer tests no longer assume a bare installer. Each
+  generator regression now runs against two fixtures: the
+  repository's unio-install.sh exactly as shipped - bare before the
+  release, already populated with the embedded work block and the
+  real `track mode` entry after it - and a stripped temporary
+  baseline normalized back inside the temporary copy only (the
+  embedded work block, the work help entry, any track mode entry,
+  every track completion arm and the track completion command word
+  removed). Synthetic mode help lines and stale duplicated entries
+  are injected only into that baseline, which holds no mode entry of
+  its own, never in front of the real one; on the real fixture the
+  actual shipped mode entry is asserted directly and preserved byte
+  for byte through a refresh of both generators. The block test no
+  longer mistakes the original's own populated work block for
+  untouched original text, and a new reproduction populates the
+  fixture with a first generation and asserts that a second
+  generation against the populated installer is byte-identical,
+  keeps the block separate, leaves `--check` green and still
+  dispatches through to the engine. No failure is masked: every
+  real-fixture assertion holds in either shipped state.
