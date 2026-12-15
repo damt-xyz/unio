@@ -16,6 +16,24 @@ tracking_preview_source function; each embedded source travels as its own
 distinct safely quoted argv entry below the Linux per-argument cap
 (128 KiB). Interactive help and bash completion are added alongside.
 
+This generator owns the one track slice of the interactive help and of
+the bash completion, and it keeps both stable whether or not the
+complementary `track mode` work is merged. Every refresh first removes
+the earlier work help entry and any track completion arm - its own or a
+stale competing arm left by a bad merge - and then re-adds them, so
+repeated regeneration and --check are byte-identical, never duplicate
+stale blocks and never disturb tools/embed-tracking-preview.py --check.
+The work help is placed after the `track mode` entry and its
+continuation lines - preserved byte for byte - whenever that entry sits
+right after the complete `track apply --comment` entry, and directly
+after that apply entry otherwise. The one completion arm offers
+mode/preview/apply/work: `track mode` completes off, lightweight,
+standard and full; `track work` completes preview/apply and then the
+action types; the legacy release option suggestions for
+`track preview`/`track apply` are preserved. The public help carries a
+usable example, the action list and the apply requirements; engineering
+internals are never printed there.
+
 Run without arguments to refresh; --check verifies byte identity.
 """
 from pathlib import Path
@@ -106,32 +124,120 @@ help_anchor = ('track apply --comment      explicit status-comment apply: requir
                '                                     preview confirmation digest and a new\n'
                '                                     receipt file; at most one confirmed\n'
                '                                     write, never replayed\n')
-help_line = ('track work                 bounded GitHub project work for the project set\n'
-             '                                     in coord/tracking.json: preview shows the\n'
-             '                                     exact plan; apply needs the printed digest\n'
-             '                                     and a new receipt file; never creates or\n'
-             '                                     deletes boards\n')
-if help_line not in updated:
-    assert help_anchor in updated, 'track help anchor missing'
-    updated = updated.replace(help_anchor, help_anchor + help_line, 1)
-assert updated.count(help_line) == 1, 'track work help line missing'
+help_bound = ('work saving (private local snapshots under coord/saves, '
+              'unverified)\n')
+work_help = (
+    'track work                 bounded GitHub project work for the project set\n'
+    '                                     in coord/tracking.json; actions: status,\n'
+    '                                     board; preview shows the exact plan, e.g.\n'
+    "                                     'unio track work preview status --issue N --text ...';\n"
+    '                                     apply needs the printed digest plus\n'
+    '                                     --confirm HEX --receipt FILE and is\n'
+    '                                     never replayed\n')
 
-cmds_old = 'close-run version license help supervisor"'
-cmds_new = 'close-run version license help supervisor track"'
-if cmds_new not in updated:
-    assert cmds_old in updated, 'completion commands anchor missing'
-    updated = updated.replace(cmds_old, cmds_new, 1)
+
+def _entry_end(lines, start):
+    """Index just past one column-zero help entry: its own entry line plus
+    the indented continuation lines that belong to it."""
+    end = start + 1
+    while end < len(lines) and lines[end].startswith(' '):
+        end += 1
+    return end
+
+
+def _place_work_help(text):
+    """One work help entry, after the mode section when one is present.
+
+    Earlier work help entries between the complete apply entry and the
+    next help section are removed first, so a stale entry from a bad
+    merge never duplicates or survives a refresh. When a `track mode`
+    entry sits right after the apply entry, the work help is placed
+    after that mode entry and its continuation lines, which are kept
+    byte for byte; otherwise it follows the apply entry directly.
+    """
+    lines = text.split('\n')
+    anchor = help_anchor.splitlines()
+    starts = [i for i in range(len(lines) - len(anchor) + 1)
+              if lines[i:i + len(anchor)] == anchor]
+    assert len(starts) == 1, 'the track apply help anchor must occur once'
+    bound = help_bound.rstrip('\n')
+    assert bound in lines, 'the help section bound is missing'
+    begin = starts[0] + len(anchor)
+    stop = lines.index(bound)
+    assert stop > begin, 'the help section bound must follow the apply entry'
+    window = lines[begin:stop]
+    kept = []
+    i = 0
+    while i < len(window):
+        if window[i].startswith('track work'):
+            i = _entry_end(window, i)
+            continue
+        kept.append(window[i])
+        i += 1
+    i = 0
+    while i < len(kept) and kept[i].startswith('track mode'):
+        i = _entry_end(kept, i)
+    kept[i:i] = work_help.splitlines()
+    lines[begin:stop] = kept
+    placed = '\n'.join(lines)
+    first = work_help.splitlines()[0]
+    assert placed.count(first) == 1, 'the work help entry must occur once'
+    assert placed.count(help_anchor) == 1, \
+        'the apply help entry must stay unique'
+    return placed
+
+
+updated = _place_work_help(updated)
 
 completion_anchor = ('    dashboard) COMPREPLY=( $(compgen -W "ensure status stop '
                      '--project --open-browser --json --help" -- "$cur") );;\n')
-completion_line = (
+completion_arm = (
     '    track)\n'
-    '      if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "preview apply work" -- "$cur") )\n'
-    '      elif [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[2]}" = work ]; then COMPREPLY=( $(compgen -W "preview apply" -- "$cur") ); fi;;\n'
-)
-if completion_line not in updated:
-    assert completion_anchor in updated, 'completion anchor missing'
-    updated = updated.replace(completion_anchor, completion_anchor + completion_line, 1)
+    '      if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=( $(compgen -W "mode preview apply work" -- "$cur") )\n'
+    '      elif [ "$COMP_CWORD" -eq 3 ]; then\n'
+    '        if [ "${COMP_WORDS[2]}" = mode ]; then COMPREPLY=( $(compgen -W "off lightweight standard full" -- "$cur") )\n'
+    '        elif [ "${COMP_WORDS[2]}" = work ]; then COMPREPLY=( $(compgen -W "preview apply" -- "$cur") )\n'
+    '        else COMPREPLY=( $(compgen -W "--repo --release --issue --gate-revision --passed --total --comment --confirm --receipt --json" -- "$cur") ); fi\n'
+    '      elif [ "$COMP_CWORD" -eq 4 ] && [ "${COMP_WORDS[2]}" = work ]; then COMPREPLY=( $(compgen -W "status board" -- "$cur") ); fi;;\n')
+MAX_COMPLETION_ARM_LINES = 32
+
+
+def _strip_track_arms(text):
+    """Remove every existing track completion arm: this generator owns the
+    only one, and a stale competing arm from a bad merge is consumed
+    through its own ';;' terminator so it never survives a refresh."""
+    lines = text.split('\n')
+    kept = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith('    track)'):
+            kept.append(lines[i])
+            i += 1
+            continue
+        end = i
+        while end < len(lines) and end - i < MAX_COMPLETION_ARM_LINES \
+                and not lines[end].rstrip().endswith(';;'):
+            end += 1
+        assert end < len(lines) and end - i < MAX_COMPLETION_ARM_LINES, \
+            'a track completion arm has no terminator'
+        i = end + 1
+    return '\n'.join(kept)
+
+
+updated = _strip_track_arms(updated)
+assert completion_anchor in updated, 'completion anchor missing'
+updated = updated.replace(completion_anchor,
+                          completion_anchor + completion_arm, 1)
+assert updated.count('    track)\n') == 1, \
+    'the track completion arm must occur once'
+
+cmds_old = 'close-run version license help supervisor"'
+cmds_new = 'close-run version license help supervisor track"'
+assert cmds_old in updated or cmds_new in updated, \
+    'completion commands anchor missing'
+updated = updated.replace(cmds_old, cmds_new)
+assert updated.count(cmds_new) == 1, \
+    'the track main command must occur once'
 
 if sys.argv[1:] == ['--check']:
     if old != updated:

@@ -12,6 +12,10 @@ replaced with in-memory stubs before any board call, so no test ever
 issues a live call and no network is reached. The installer generator is
 exercised only inside a temporary copy of the tree; nothing real is
 installed and the repository's unio-install.sh is never touched here.
+The generator regressions inject synthetic mode help lines immediately
+after the apply help lines and competing track completion arms, the way
+the complementary mode work and a bad merge would leave them, and check
+that regeneration stays byte-stable next to embed-tracking-preview.py.
 """
 import contextlib
 import copy
@@ -88,6 +92,44 @@ STUB_WORK = (
 )
 
 MISSING = object()
+
+# Anchors inside the generated installer, pinned byte for byte.
+APPLY_HELP = (
+    "track apply --comment      explicit status-comment apply: requires the\n"
+    "                                     preview confirmation digest and a new\n"
+    "                                     receipt file; at most one confirmed\n"
+    "                                     write, never replayed\n"
+)
+HELP_BOUND = ("work saving (private local snapshots under coord/saves, "
+              "unverified)\n")
+DASHBOARD_ARM = (
+    "    dashboard) COMPREPLY=( $(compgen -W \"ensure status stop "
+    "--project --open-browser --json --help\" -- \"$cur\") );;\n"
+)
+# Synthetic mode help lines that sit immediately after the apply lines the
+# way the complementary mode work places them; the generator must keep
+# them byte for byte and place the work help after them.
+SYNTHETIC_MODE_HELP = (
+    "track mode                 synthetic mode entry for the merge test\n"
+    "                                     with continuation lines that must\n"
+    "                                     survive byte for byte\n"
+)
+# A stale duplicated work help entry as a bad merge could leave behind.
+STALE_WORK_HELP = (
+    "track work                 stale duplicated work help from a bad merge\n"
+    "                                     with its own continuation line\n"
+)
+# Competing track completion arms: the complementary mode work's removed
+# completion edit and this checkpoint's own earlier arm.
+STALE_TRACK_ARM = (
+    "    track)\n"
+    "      if [ \"$COMP_CWORD\" -eq 2 ]; then COMPREPLY=( $(compgen -W \"mode preview apply\" -- \"$cur\") ); fi;;\n"
+)
+OLD_TRACK_ARM = (
+    "    track)\n"
+    "      if [ \"$COMP_CWORD\" -eq 2 ]; then COMPREPLY=( $(compgen -W \"preview apply work\" -- \"$cur\") )\n"
+    "      elif [ \"$COMP_CWORD\" -eq 3 ] && [ \"${COMP_WORDS[2]}\" = work ]; then COMPREPLY=( $(compgen -W \"preview apply\" -- \"$cur\") ); fi;;\n"
+)
 
 
 def read_source(path):
@@ -384,7 +426,38 @@ class BoardPlanTests(BoardCase):
         with self.assertRaises(ns["TrackingError"]) as caught:
             ns["board_plan"](REPO, ISSUE, PROJECT, 30)
         self.assertNotIsInstance(caught.exception, ns["UnknownOutcome"])
-        self.assertIn("refused and nothing was attempted", str(caught.exception))
+        message = str(caught.exception)
+        self.assertIn("refused and nothing was attempted", message)
+        self.assertIn("one possible reason", message)
+        self.assertIn("read the repository", message)
+        self.assertIn("project", message)
+        self.assertNotIn("gh auth refresh", message)
+        self.assertNotIn("INSUFFICIENT_SCOPES", message)
+        self.assertEqual(len(stubs.read_calls), 1)
+        self.assertEqual(stubs.mutation_calls, [])
+
+    def test_gh_nonzero_scope_failure_hides_the_reply_as_transport(self):
+        # Real gh exits nonzero whenever the GraphQL reply carries errors,
+        # an INSUFFICIENT_SCOPES reply included, so gh_api_input raises
+        # UnknownOutcome and the reply never reaches this module. The
+        # refusal is the static transport message: permissions are named
+        # as one possible reason, never assumed to be the cause, and no
+        # permission is requested just to preview.
+        stubs = BoardGh()
+        ns = load_namespace(stubs)
+        stubs.read_reply = ns["UnknownOutcome"](
+            "gh: GraphQL: INSUFFICIENT_SCOPES raw upstream token detail")
+        with self.assertRaises(ns["TrackingError"]) as caught:
+            ns["board_plan"](REPO, ISSUE, PROJECT, 30)
+        self.assertNotIsInstance(caught.exception, ns["UnknownOutcome"])
+        message = str(caught.exception)
+        self.assertIn("refused and nothing was attempted", message)
+        self.assertIn("one possible reason", message)
+        self.assertNotIn("INSUFFICIENT_SCOPES", message)
+        self.assertNotIn("raw upstream token detail", message)
+        self.assertNotIn("gh auth refresh", message)
+        self.assertEqual(len(stubs.read_calls), 1)
+        self.assertEqual(stubs.mutation_calls, [])
 
     def test_invalid_inputs_refused_without_any_call(self):
         ns = load_namespace()
@@ -520,7 +593,8 @@ class InstallerWiringTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.makedirs(os.path.join(self.tmp, "tools"))
         for rel in ("unio-install.sh", "tools/tracking-preview.py",
-                    "tools/track-board.py", "tools/embed-track-work.py"):
+                    "tools/track-board.py", "tools/embed-track-work.py",
+                    "tools/embed-tracking-preview.py"):
             shutil.copy2(os.path.join(REPO_ROOT, rel),
                          os.path.join(self.tmp, rel))
         with open(os.path.join(self.tmp, "tools", "track-work.py"), "w",
@@ -589,9 +663,146 @@ class InstallerWiringTests(unittest.TestCase):
         generated = self.generate()
         self.assertIn("track work                 bounded GitHub project work",
                       generated)
+        self.assertIn("'unio track work preview status --issue N --text ...'",
+                      generated)
+        self.assertIn("--confirm HEX --receipt FILE", generated)
         self.assertIn('license help supervisor track"', generated)
-        self.assertIn('    track)\n', generated)
-        self.assertIn('"preview apply work"', generated)
+        self.assertEqual(generated.count("    track)\n"), 1)
+        self.assertIn('"mode preview apply work"', generated)
+        self.assertIn('"off lightweight standard full"', generated)
+        self.assertIn('"status board"', generated)
+        self.assertIn('"--repo --release --issue', generated)
+
+    def inject_after(self, anchor, addition):
+        """Place addition right after the anchor inside the temporary
+        installer, the way the complementary mode work lands its lines."""
+        self.assertIn(anchor, self.installer_text())
+        path = os.path.join(self.tmp, "unio-install.sh")
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(anchor, anchor + addition, 1))
+
+    def help_entries(self, generated):
+        """The column-zero entries between the apply entry and the next
+        help section, in order."""
+        begin = generated.index(APPLY_HELP) + len(APPLY_HELP)
+        stop = generated.index(HELP_BOUND)
+        return [line.split()[:2] for line in generated[begin:stop].split("\n")
+                if line.startswith("track ")]
+
+    def test_mode_help_present_places_work_help_after_mode(self):
+        self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
+        generated = self.generate()
+        at = generated.index(APPLY_HELP) + len(APPLY_HELP)
+        self.assertTrue(generated.startswith(SYNTHETIC_MODE_HELP, at),
+                        "the mode lines must sit right after the apply entry")
+        self.assertEqual(generated.count(SYNTHETIC_MODE_HELP), 1)
+        self.assertEqual(self.help_entries(generated),
+                         [["track", "mode"], ["track", "work"]])
+        window = generated[at + len(SYNTHETIC_MODE_HELP):
+                            generated.index(HELP_BOUND)]
+        self.assertIn("'unio track work preview status --issue N --text ...'",
+                      window)
+        self.assertIn("--confirm HEX --receipt FILE", window)
+        self.assertEqual(self.generate(), generated)
+        proc = self.run_generator("--check")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_stale_work_help_is_removed_and_repositioned(self):
+        self.inject_after(APPLY_HELP, STALE_WORK_HELP + SYNTHETIC_MODE_HELP)
+        generated = self.generate()
+        self.assertNotIn(STALE_WORK_HELP, generated)
+        self.assertEqual(self.help_entries(generated),
+                         [["track", "mode"], ["track", "work"]])
+        self.assertEqual(generated.count(SYNTHETIC_MODE_HELP), 1)
+        self.assertEqual(self.generate(), generated)
+        proc = self.run_generator("--check")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_competing_track_completion_arms_are_replaced(self):
+        self.inject_after(DASHBOARD_ARM, STALE_TRACK_ARM + OLD_TRACK_ARM)
+        generated = self.generate()
+        self.assertNotIn(STALE_TRACK_ARM, generated)
+        self.assertNotIn(OLD_TRACK_ARM, generated)
+        self.assertEqual(generated.count("    track)\n"), 1)
+        self.assertIn('"mode preview apply work"', generated)
+        self.assertEqual(self.generate(), generated)
+        proc = self.run_generator("--check")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def run_tracking_generator(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B",
+             os.path.join(self.tmp, "tools", "embed-tracking-preview.py"),
+             *args],
+            capture_output=True, text=True)
+
+    def test_tracking_generator_check_is_untouched(self):
+        self.generate()
+        proc = self.run_tracking_generator("--check")
+        self.assertEqual(proc.returncode, 0,
+                         proc.stderr + proc.stdout)
+
+    def test_mode_merge_keeps_both_generators_stable(self):
+        self.inject_after(APPLY_HELP, SYNTHETIC_MODE_HELP)
+        first = self.generate()
+        proc = self.run_tracking_generator()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.installer_text(), first)
+        for check in (self.run_tracking_generator("--check"),
+                      self.run_generator("--check")):
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+    def completion_probe(self):
+        """The generated bash completion function plus a probe that
+        records what _unio offers for one command line."""
+        generated = self.generate()
+        start = generated.index("# bash completion for unio")
+        stop = generated.index("\nCOMPLETION_EOF\n")
+        return (
+            generated[start:stop]
+            + "\nprobe() {\n"
+            + "  COMP_WORDS=(\"$@\")\n"
+            + "  COMP_CWORD=$(( $# - 1 ))\n"
+            + "  COMPREPLY=()\n"
+            + "  _unio\n"
+            + "  printf '%s\\n' \"${COMPREPLY[@]}\"\n"
+            + "}\n"
+        )
+
+    def run_probe(self, script, *words):
+        proc = subprocess.run(
+            ["bash", "-c", script + '\nprobe "$@"', "unio-probe", *words],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_generated_completion_offers_mode_preview_apply_work(self):
+        script = self.completion_probe()
+        for words, expected in (
+                (("unio", "track", ""),
+                 {"mode", "preview", "apply", "work"}),
+                (("unio", "track", "mode", ""),
+                 {"off", "lightweight", "standard", "full"}),
+                (("unio", "track", "work", ""), {"preview", "apply"}),
+                (("unio", "track", "work", "preview", ""),
+                 {"status", "board"}),
+                (("unio", "track", "work", "apply", ""),
+                 {"status", "board"})):
+            out = self.run_probe(script, *words)
+            self.assertEqual(set(out.split()), expected, f"{words}: {out}")
+
+    def test_generated_completion_preserves_release_options(self):
+        script = self.completion_probe()
+        out = self.run_probe(script, "unio", "track", "preview", "")
+        self.assertIn("--repo", out.split())
+        self.assertIn("--release", out.split())
+        self.assertIn("--issue", out.split())
+        out = self.run_probe(script, "unio", "track", "apply", "")
+        self.assertIn("--confirm", out.split())
+        self.assertIn("--receipt", out.split())
+        self.assertIn("--release", out.split())
 
     def test_installed_runtime_passes_bash_syntax(self):
         generated = self.generate()

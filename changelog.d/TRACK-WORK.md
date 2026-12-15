@@ -50,3 +50,35 @@
   unreadable project is refused before any write with a pointer to the
   manual refresh; no credentials, account login, private path or raw
   upstream error text is ever printed or stored.
+- Read transport honesty (real gh behavior): gh exits nonzero whenever a
+  GraphQL reply carries errors - an INSUFFICIENT_SCOPES reply included -
+  so the pinned gh_api_input raises its uncertain outcome and the reply
+  itself never reaches the board module. The static read refusal for
+  that path now advises checking that the account can read the
+  repository, the issue and the project as one possible reason: it
+  assumes no particular cause, never echoes upstream text, requests no
+  permission just to preview and never retries. The explicit
+  INSUFFICIENT_SCOPES reply branch stays as defense in depth for any
+  path that does surface the error document.
+- Mode-work coexistence for the installer wiring: the generator owns the
+  single track slice of the interactive help and of the bash
+  completion. Every refresh first removes the earlier work help entry
+  and any track completion arm (its own or a stale competing arm left
+  by a bad merge) and then re-adds them, so repeated regeneration and
+  `--check` are byte-identical whether or not the complementary
+  `unio track mode` work is merged, and
+  `tools/embed-tracking-preview.py --check` is never disturbed. The work
+  help is placed after the `track mode` entry and its continuation
+  lines - preserved byte for byte - whenever that entry sits right
+  after the complete `track apply --comment` entry, and directly after
+  the apply entry otherwise. The one completion arm offers
+  `mode preview apply work` (`track mode` completes
+  off/lightweight/standard/full; `track work` completes preview/apply
+  and then the action types; the legacy release option suggestions for
+  `track preview`/`track apply` are preserved), and the `track` main
+  command occurs exactly once. The public help shows the action list,
+  a usable example (`unio track work preview status --issue N --text
+  ...`) and that apply needs `--confirm HEX --receipt FILE`; no
+  engineering internals are printed there. Offline regressions inject
+  synthetic mode lines immediately after the apply lines and competing
+  completion arms into a temporary installer copy only.

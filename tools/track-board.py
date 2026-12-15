@@ -32,11 +32,14 @@ equal the requested one, and the issue must be open with the same number.
 Anything malformed, ambiguous or partial is refused: GraphQL errors (an
 INSUFFICIENT_SCOPES error reply is refused with a clear owner-facing
 manual-refresh message; no scope is ever refreshed here and no raw error
-text is echoed), a
-missing or unreadable project (refusing a missing scope rather than
-guessing), a page that cannot prove completeness (hasNextPage), malformed
-nodes, an archived match (archived items are never re-added) and multiple
-live matches. The issue's status is never edited and no comment, board or
+text is echoed - though real gh exits nonzero whenever the reply carries
+errors, an INSUFFICIENT_SCOPES reply included, so a live read usually
+arrives as the uncertain outcome below and the reply itself stays
+hidden), a
+missing or unreadable project (refusing rather than guessing), a page
+that cannot prove completeness (hasNextPage), malformed nodes, an
+archived match (archived items are never re-added) and multiple live
+matches. The issue's status is never edited and no comment, board or
 item is ever created or deleted here.
 
 apply is the only mutation and is called by the engine only on an
@@ -50,8 +53,11 @@ Issue id, returns True on verified success and raises UnknownOutcome for
 any transport anomaly, error reply, mismatched identifier or reply in
 the previously wrong payload-level shape, never a success claim; a
 failed read before it is a plain refusal because a GraphQL query changes
-nothing. A read whose transport fails is refused without echo of
-any upstream error text.
+nothing. A read whose transport fails is refused with the static
+transport message and without echo of any upstream error text: it
+advises checking that the account can read the repository, the issue and
+the project as one possible reason, assumes no particular cause,
+requests no permission just to preview and never retries.
 
 This module is embedded into the standalone installer by
 tools/embed-track-work.py together with the work engine.
@@ -79,7 +85,12 @@ BOARD_MISSING_PROJECT = ("the GitHub project cannot be read with this "
                          "project'; it is never refreshed here); the board "
                          "action is refused")
 BOARD_TRANSPORT = ("the GitHub GraphQL query could not be completed; the "
-                   "board action is refused and nothing was attempted")
+                   "board action is refused and nothing was attempted; "
+                   "checking that this account can read the repository, "
+                   "the issue and the project is one possible reason (no "
+                   "particular cause is assumed, no permission is "
+                   "requested just to preview, and the query is never "
+                   "retried here)")
 BOARD_INSUFFICIENT_SCOPES = (
     "the GitHub account's token does not hold the scopes GitHub requires "
     "to read the project (GitHub reports INSUFFICIENT_SCOPES); the "
