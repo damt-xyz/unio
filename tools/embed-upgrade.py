@@ -13,7 +13,20 @@ build, so a hand-edited or half-merged installer is always detectable:
   symlink/hardlink-checked destinations, like the CLI updates region;
 - EMBEDDED UPGRADE WIRING — runtime functions that exec the frozen helper
   interface with the actual running executable, conf dir, completion file,
-  UNIO_VERSION and project root, plus the interactive-tty-only `notice` gate;
+  UNIO_VERSION and project root, plus the interactive-tty-only `notice` gate
+  (the helper prints the notice on stderr: it passes through only while
+  stderr is a tty, and stays silenced anywhere else) and the public
+  `unio upgrade [--check]` / `unio rollback` usage texts, written in bash —
+  `--help` is never forwarded to the helper's private flags;
+- EMBEDDED UPGRADE WORK LOCK — before dispatch, every command that starts
+  real work takes a nonblocking SHARED flock on
+  $CONF_DIR/.unio-maintenance.lock — the exact file the helper's
+  transaction locks EXCLUSIVE — and keeps the fd open for the whole work
+  lifetime, inherited by every child (background workers included), so an
+  upgrade or rollback can never replace a working install while work runs;
+  a command that cannot take the lock refuses before anything starts;
+  read-only commands never touch the lock and the STOP file is not
+  consulted;
 - EMBEDDED UPGRADE AWARENESS — the one `unio_upgrade_notice` call inside
   cli_updates_awareness (after its UNIO_CLI_UPDATES_OFF short-circuit, so
   the notice never changes the CLI-updates behavior itself);
@@ -23,12 +36,16 @@ build, so a hand-edited or half-merged installer is always detectable:
 - EMBEDDED UPGRADE COMPLETION CMDS / OPTIONS — the completion entries.
 
 Run without arguments to refresh; --check verifies byte identity and names
-the first stale or missing region. Regions replace between their own
-markers, so re-running is idempotent; a missing region is rebuilt from its
-anchor, and an anchor that is absent or not unique fails before any write.
-The canonical module sources are read from exactly one of tools/runtime/ or
-tools/ (same basename as the installed file); zero or multiple candidates is
-an error, so a tree without both merged source modules never generates.
+every stale, missing, misplaced or duplicated region. Each region is
+(re)built at its own anchor: a region with intact content found elsewhere
+is misplaced and run mode moves it back, while two copies of a marked
+region are a duplicate that run mode refuses to guess between. Regions
+replace between their own markers, so re-running is idempotent; a missing
+region is rebuilt from its anchor, and an anchor that is absent or not
+unique fails before any write. The canonical module sources are read from
+exactly one of tools/runtime/ or tools/ (same basename as the installed
+file); zero or multiple candidates is an error, so a tree without both
+merged source modules never generates.
 """
 from pathlib import Path
 import sys
@@ -47,7 +64,7 @@ WIRING = '''# BEGIN EMBEDDED UPGRADE WIRING
 # exec the installed helper with the actual running paths; nothing here ever
 # upgrades automatically. `unio upgrade` is an explicit operator action and
 # `unio upgrade --check` is read-only.
-unio_upgrade_run() { # $@ = helper arguments (upgrade|rollback [--check] | --help)
+unio_upgrade_run() { # $@ = helper arguments (upgrade|rollback [--check])
   command -v python3 >/dev/null 2>&1 || { echo "unio upgrade: Python 3 required" >&2; return 2; }
   local helper="$CONF_DIR/lib/unio_upgrade.py"
   if [ ! -f "$helper" ]; then
@@ -62,12 +79,32 @@ unio_upgrade_run() { # $@ = helper arguments (upgrade|rollback [--check] | --hel
     --completion "$completion" --current "$UNIO_VERSION" --root "$root" "$@"
 }
 
+unio_upgrade_usage() { # public help in bash: never the updater's private flags
+  cat <<'UNIO_UPGRADE_HELP'
+usage: unio upgrade [--check]
+
+Update this unio installation to the newest release. Upgrading is an
+explicit operator action: unio never upgrades itself automatically.
+--check only reports what an upgrade would do; it changes nothing.
+UNIO_UPGRADE_HELP
+}
+
+unio_rollback_usage() { # public help in bash: never the updater's private flags
+  cat <<'UNIO_ROLLBACK_HELP'
+usage: unio rollback
+
+Restore the release that was installed before the last `unio upgrade`.
+Rolling back is an explicit operator action: unio never rolls back
+automatically.
+UNIO_ROLLBACK_HELP
+}
+
 cmd_upgrade() { # `unio upgrade [--check]`: explicit self-update, never automatic
-  local check= arg
+  local check='' arg
   for arg in "$@"; do
     case "$arg" in
       --check) check=--check;;
-      --help|-h) unio_upgrade_run --help; return;;
+      --help|-h) unio_upgrade_usage; return;;
       *) echo "usage: unio upgrade [--check] (unio upgrade --help)" >&2; return 2;;
     esac
   done
@@ -78,7 +115,7 @@ cmd_rollback() { # `unio rollback`: restore the previously installed release
   local arg
   for arg in "$@"; do
     case "$arg" in
-      --help|-h) unio_upgrade_run --help; return;;
+      --help|-h) unio_rollback_usage; return;;
       *) echo "usage: unio rollback (unio rollback --help)" >&2; return 2;;
     esac
   done
@@ -94,10 +131,60 @@ unio_upgrade_notice() { # internal `notice` arm: interactive tty only, never in 
   self=$(realpath -- "${BASH_SOURCE[0]}" 2>/dev/null) || self="${BASH_SOURCE[0]}"
   ''' + COMPLETION_DEFAULT + '''
   root=$(find_root 2>/dev/null) || root=""
-  python3 -I -S -B "$helper" --conf "$CONF_DIR" --bin "$self" \\
-    --completion "$completion" --current "$UNIO_VERSION" --root "$root" notice 2>/dev/null || true
+  # The helper prints the available-version notice only on stderr: pass
+  # stderr through exactly while it is a tty; anywhere else keep it
+  # silenced, retaining every helper switch.
+  if [ -t 2 ]; then
+    python3 -I -S -B "$helper" --conf "$CONF_DIR" --bin "$self" \\
+      --completion "$completion" --current "$UNIO_VERSION" --root "$root" notice || true
+  else
+    python3 -I -S -B "$helper" --conf "$CONF_DIR" --bin "$self" \\
+      --completion "$completion" --current "$UNIO_VERSION" --root "$root" notice 2>/dev/null || true
+  fi
 }
 # END EMBEDDED UPGRADE WIRING
+'''
+
+WORK_LOCK = '''# BEGIN EMBEDDED UPGRADE WORK LOCK
+# Real work holds a nonblocking SHARED flock on $CONF_DIR/.unio-maintenance.lock
+# — the exact file the upgrade transaction locks EXCLUSIVE (generated by
+# tools/embed-upgrade.py). fd 8 stays open in this shell for the command's
+# whole lifetime and is inherited by every child, background workers
+# included, so `unio upgrade`/`unio rollback` can never replace a working
+# install while work runs; a command that cannot take the lock refuses
+# before anything starts. Read-only commands never reach this path, the
+# STOP file is not consulted, and a re-invoked child (`run -b`, `race`)
+# keeps the inherited locked fd instead of taking a second lock.
+unio_work_lock() { # take fd 8 SHARED, nonblocking, on the maintenance lock
+  local lock="$CONF_DIR/.unio-maintenance.lock"
+  if [ -L /proc/self/fd/8 ] && [ "$(readlink -- /proc/self/fd/8 2>/dev/null)" = "$lock" ]; then
+    return 0
+  fi
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+    die "refusing unsafe maintenance lock path: $lock"
+  fi
+  [ -d "$CONF_DIR" ] || die "missing configuration directory: $CONF_DIR"
+  exec 8>>"$lock"
+  if ! flock -s -n 8; then
+    die "an upgrade or rollback is in progress; no work was started — try again shortly"
+  fi
+}
+
+unio_work_guard() { # $@ = CLI argv; lock before real work is dispatched
+  case "${1:-}" in
+    run|_continue-run|review|review-set|race|sabotage|dispatch|smoke)
+      unio_work_lock;;
+    save)
+      [ "${2:-}" = continue ] && unio_work_lock;;
+    lead-session)
+      case "${2:-}" in
+        start|run|recover) unio_work_lock;;
+      esac;;
+  esac
+}
+
+unio_work_guard "$@"
+# END EMBEDDED UPGRADE WORK LOCK
 '''
 
 AWARENESS = '''# BEGIN EMBEDDED UPGRADE AWARENESS
@@ -193,6 +280,9 @@ def regions(text):
         {'name': 'EMBEDDED UPGRADE WIRING',
          'block': WIRING,
          'anchor': 'case "${1:-help}" in\n', 'before': True},
+        {'name': 'EMBEDDED UPGRADE WORK LOCK',
+         'block': WORK_LOCK,
+         'anchor': 'case "${1:-help}" in\n', 'before': True},
         {'name': 'EMBEDDED UPGRADE AWARENESS',
          'block': AWARENESS,
          'anchor': '  [ "${UNIO_CLI_UPDATES_OFF:-0}" = "1" ] && return 0\n',
@@ -231,13 +321,15 @@ def apply_region(text, region):
         return text.replace(anchor, block + anchor if region['before'] else anchor + block, 1)
     begin, end = markers(region['name'])
     if text.count(begin) > 1:
-        raise SystemExit('ambiguous generated region: ' + region['name'])
+        raise SystemExit('duplicate generated region: ' + region['name'])
     if begin in text:
         if end not in text.split(begin, 1)[1]:
             raise SystemExit('unterminated generated region: ' + region['name'])
+        # Always rebuild at the anchor: intact content found elsewhere is
+        # misplaced, and run mode moves it back.
         left, rest = text.split(begin, 1)
         _, right = rest.split(end, 1)
-        return left + block + right
+        text = left + right
     if text.count(anchor) != 1:
         raise SystemExit('anchor missing or ambiguous for region %s'
                          % region['name'])
@@ -257,23 +349,44 @@ def generate(old):
     return updated, specs
 
 
-def stale_regions(old, specs):
-    """Name every region whose canonical form is missing or outdated."""
+def block_context(text, block):
+    """Text glued to the block's flanks, for position comparison."""
+    index = text.index(block)
+    return text[max(0, index - 120):index], text[index + len(block):index + len(block) + 120]
+
+
+def stale_regions(old, canonical, specs):
+    """Name every region that is stale, missing, misplaced or duplicated.
+
+    `canonical` is generate(old): regions whose content is intact appear
+    exactly once in both, so comparing the text glued to each occurrence's
+    flanks tells a correctly placed region from a misplaced one without
+    being confused by sibling regions sharing the same anchor.
+    """
     problems = []
     for region in specs:
-        try:
-            canonical = apply_region(old, region)
-        except SystemExit as error:
-            problems.append('%s: %s' % (region['name'], error))
-            continue
-        if canonical == old:
-            continue
+        name = region['name']
+        block = region['block']
+        count = old.count(block)
         if region.get('plain'):
-            state = 'misplaced' if region['block'] in old else 'missing'
-        else:
-            begin, _ = markers(region['name'])
-            state = 'stale' if begin in old else 'missing'
-        problems.append('%s: %s' % (region['name'], state))
+            if count > 1:
+                problems.append('%s: duplicate' % name)
+            elif count == 0:
+                problems.append('%s: missing' % name)
+            elif block_context(old, block) != block_context(canonical, block):
+                problems.append('%s: misplaced' % name)
+            continue
+        begin, end = markers(name)
+        if old.count(begin) > 1:
+            problems.append('%s: duplicate' % name)
+        elif begin not in old:
+            problems.append('%s: missing' % name)
+        elif end not in old.split(begin, 1)[1]:
+            problems.append('%s: unterminated' % name)
+        elif count != 1:
+            problems.append('%s: stale' % name)
+        elif block_context(old, block) != block_context(canonical, block):
+            problems.append('%s: misplaced' % name)
     return problems
 
 
@@ -284,7 +397,7 @@ def main():
     old = installer.read_text()
     updated, specs = generate(old)
     if sys.argv[1:] == ['--check']:
-        problems = stale_regions(old, specs)
+        problems = stale_regions(old, updated, specs)
         if problems or old != updated:
             raise SystemExit('embedded upgrade wiring differs (%s); '
                              'run python3 -B tools/embed-upgrade.py'

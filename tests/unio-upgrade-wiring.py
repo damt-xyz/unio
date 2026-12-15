@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
 # Unio — Copyright (C) 2026 damt.xyz and contributors
 # SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
-"""Generated upgrade wiring: embed helper, dispatch and awareness gate.
+"""Generated upgrade wiring: embed helper, dispatch, awareness, work lock.
 
 Everything runs on synthetic copies: the embed helper regenerates a private
 copy of the real installer inside a temp root whose paths contain spaces,
 driven by two fake sibling modules (never the real upgrade helpers), and the
-generated installer is installed into a private fake HOME. The fake CLI
-module only prints the wiring it received. No network, no global destination,
-no real upgrade, no rollback, no release.
+generated installer is installed into a private fake HOME and shellchecked
+like the quality gate. The fake CLI module only prints the wiring it
+received — including a notice that, like the real helper's, goes only to
+stderr. A synthetic project with a mock provider then proves the shared
+maintenance lock: real-work commands hold a nonblocking SHARED flock on
+$CONF_DIR/.unio-maintenance.lock (an external EXCLUSIVE holder is refused
+at once and no provider starts, a concurrent reader never blocks work, and
+the lock stays held for a background run's whole lifetime), unsafe lock
+paths refuse, and read-only commands never touch the lock. No network, no
+global destination, no real upgrade, no rollback, no release.
 """
 import os
 import pty
 import re
 import select
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,7 +49,9 @@ def main():
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
     if args.command == 'notice':
-        print('upgrade-notice current=%s' % args.current)
+        # Like the real helper: the available-version notice is printed
+        # ONLY to stderr, so the wiring must pass stderr through.
+        print('upgrade-notice current=%s' % args.current, file=sys.stderr)
         return 0
     print('fake-upgrade command=%s check=%s conf=%s bin=%s completion=%s current=%s root=%s'
           % (args.command, args.check, args.conf, args.bin, args.completion,
@@ -68,12 +80,22 @@ def rollback(*, conf: pathlib.Path, binary: pathlib.Path, completion: pathlib.Pa
 '''
 
 REGION_NAMES = ('EMBEDDED UPGRADE', 'EMBEDDED UPGRADE WIRING',
-                'EMBEDDED UPGRADE AWARENESS', 'EMBEDDED UPGRADE DISPATCH',
+                'EMBEDDED UPGRADE WORK LOCK', 'EMBEDDED UPGRADE AWARENESS',
+                'EMBEDDED UPGRADE DISPATCH',
                 'EMBEDDED UPGRADE COMPLETION CMDS',
                 'EMBEDDED UPGRADE COMPLETION OPTIONS')
 DISPATCH_ARM = '  rollback) shift; cmd_rollback "$@";;\n'
 UPDATE_ARM = '  update)   shift; cmd_update "$@";;\n'
+UPDATE_CLIS_ANCHOR = '  unio update clis [--check] [--json] [agents...]\n'
 HELP_FIRST_LINE = '  unio upgrade [--check]\n'
+HELP_BLOCK = ('  unio upgrade [--check]\n'
+              '                                     self-update the unio CLI: explicit,\n'
+              '                                     never automatic; --check is read-only\n'
+              '  unio rollback\n'
+              '                                     restore the previously installed release\n')
+MAINTENANCE_LOCK = '.unio-maintenance.lock'
+CONTENTION = ('an upgrade or rollback is in progress; no work was started')
+UNSAFE_LOCK = 'refusing unsafe maintenance lock path'
 
 
 def run(argv, timeout=300, **kwargs):
@@ -81,12 +103,17 @@ def run(argv, timeout=300, **kwargs):
                           timeout=timeout, **kwargs)
 
 
-def run_tty(argv, env, cwd, timeout=90):
-    """Run with stdin, stdout and stderr on one pty; return (code, merged)."""
+def run_tty(argv, env, cwd, timeout=90, stderr_path=None):
+    """Run on a pty; stderr joins the pty unless stderr_path names a file."""
     master, slave = pty.openpty()
     try:
-        proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
-                                env=env, cwd=str(cwd), close_fds=True)
+        if stderr_path is None:
+            proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
+                                    env=env, cwd=str(cwd), close_fds=True)
+        else:
+            with open(stderr_path, 'wb') as sink:
+                proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=sink,
+                                        env=env, cwd=str(cwd), close_fds=True)
     finally:
         os.close(slave)
     chunks = []
@@ -148,6 +175,12 @@ def main():
             assert text.count('# END ' + name + '\n') == 1, name
         assert text.count(HELP_FIRST_LINE) == 1
         assert 'cmds="$cmds upgrade rollback"' in text
+        assert MAINTENANCE_LOCK in text and 'flock -s -n 8' in text
+        # The guard runs in the real shell dispatch, before the case arms.
+        assert text.index('unio_work_guard "$@"\n') < text.index('case "${1:-help}" in\n')
+        # The notice passes stderr through only while stderr is a tty.
+        assert '[ -t 2 ]; then' in text
+        assert 'notice 2>/dev/null || true' in text
         assert run(['bash', '-n', str(installer)]).returncode == 0
 
         def heals(tampered, expected):
@@ -179,6 +212,34 @@ def main():
         assert run(embed).returncode == 0
         assert run(embed + ['--check']).returncode == 0
         installer.write_bytes(generated)
+
+        # --check also names regions whose content is intact but which sit
+        # in the wrong place, and duplicated regions. Run mode moves a
+        # misplaced region back to its anchor, and refuses to guess between
+        # two copies of a marked region.
+        wiring_block = re.search(r'# BEGIN EMBEDDED UPGRADE WIRING\n.*?'
+                                 r'# END EMBEDDED UPGRADE WIRING\n', text,
+                                 flags=re.S).group(0)
+        moved = (text.replace(wiring_block, '', 1).replace(
+            '# BEGIN EMBEDDED UPGRADE COMPLETION CMDS\n',
+            wiring_block + '# BEGIN EMBEDDED UPGRADE COMPLETION CMDS\n', 1))
+        assert moved != text
+        heals(moved, 'EMBEDDED UPGRADE WIRING: misplaced')
+        heals(text.replace(HELP_BLOCK, '', 1).replace(
+                  UPDATE_CLIS_ANCHOR, UPDATE_CLIS_ANCHOR + HELP_BLOCK, 1),
+              'UPGRADE HELP: misplaced')
+        heals(text.replace(HELP_BLOCK, HELP_BLOCK * 2, 1),
+              'UPGRADE HELP: duplicate')
+        duplicated = text.replace(wiring_block, wiring_block * 2, 1)
+        installer.write_text(duplicated)
+        failed = run(embed + ['--check'])
+        assert failed.returncode != 0, 'a duplicated region must fail --check'
+        assert 'duplicate' in failed.stderr, failed.stderr
+        refused = run(embed)
+        assert refused.returncode != 0, 'run mode must refuse a duplicated region'
+        assert installer.read_bytes() == duplicated.encode('utf-8'), \
+            'a refused generation must not write'
+        installer.write_text(text)
 
         # An ambiguous anchor fails loudly and writes nothing.
         no_dispatch = re.sub(r'# BEGIN EMBEDDED UPGRADE DISPATCH\n.*?'
@@ -219,13 +280,18 @@ def main():
         unio = bin_dir / 'unio'
         version = re.search(r'UNIO_VERSION="([^"]+)"', text).group(1)
         default_completion = 'completion=%s/unio' % completion_dir
+        # The generated engine must stay shellcheck-clean, as the quality
+        # gate requires of an installed engine.
+        assert shutil.which('shellcheck'), 'shellcheck is required (quality gate dependency)'
+        linted = run(['shellcheck', '-S', 'warning', str(unio)], timeout=300)
+        assert linted.returncode == 0, linted.stdout + linted.stderr
 
-        def unio_call(*args, cwd=base, extra=None, tty=False):
+        def unio_call(*args, cwd=base, extra=None, tty=False, stderr_path=None):
             call_env = dict(env)
             call_env.update(extra or {})
             argv = [str(unio)] + list(args)
             if tty:
-                return run_tty(argv, call_env, cwd)
+                return run_tty(argv, call_env, cwd, stderr_path=stderr_path)
             return run(argv, env=call_env, cwd=str(cwd))
 
         # Command wiring: exact flags, real paths, find_root's project fact.
@@ -260,11 +326,19 @@ def main():
         done = unio_call('upgrade', '--check',
                          extra={'UNIO_COMPLETION_FILE': str(override)})
         assert 'completion=%s' % override in done.stdout, done.stdout
-        # --help is forwarded to the helper; anything else is a usage error.
-        done = unio_call('upgrade', '--help')
-        assert done.returncode == 0, done.stderr
-        assert 'usage:' in done.stdout and '--conf' in done.stdout, done.stdout
-        assert 'fake-upgrade' not in done.stdout, done.stdout
+        # --help shows the real public usage in bash — never the helper's
+        # private flags or its internal notice arm.
+        for command, usage_line in (('upgrade', 'usage: unio upgrade [--check]'),
+                                    ('rollback', 'usage: unio rollback')):
+            for help_flag in ('--help', '-h'):
+                done = unio_call(command, help_flag)
+                assert done.returncode == 0, done.stderr
+                assert usage_line in done.stdout, done.stdout
+                for private in ('--conf', '--bin', '--completion', '--root',
+                                'notice'):
+                    assert private not in done.stdout, (private, done.stdout)
+                assert 'fake-upgrade' not in done.stdout, done.stdout
+        # Anything else is still a short usage error.
         done = unio_call('upgrade', '--bogus')
         assert done.returncode == 2 and 'usage: unio upgrade' in done.stderr, done.stdout
         assert 'fake-upgrade' not in done.stdout, done.stdout
@@ -276,19 +350,30 @@ def main():
         helper.rename(hidden)
         done = unio_call('upgrade', '--check')
         assert done.returncode == 2 and 'helper missing' in done.stderr, done.stdout
+        # The public usage texts are plain bash and need no helper at all.
+        done = unio_call('upgrade', '--help')
+        assert done.returncode == 0, done.stderr
+        assert 'usage: unio upgrade [--check]' in done.stdout, done.stdout
+        done = unio_call('rollback', '--help')
+        assert done.returncode == 0, done.stderr
+        assert 'usage: unio rollback' in done.stdout, done.stdout
         hidden.rename(helper)
 
         # Notice gate: interactive tty only, silent in scripts, no effect on
         # the existing CLI-updates awareness line.
         done = unio_call()
         assert done.returncode == 0, done.stderr
-        assert 'upgrade-notice' not in done.stdout, done.stdout
+        assert 'upgrade-notice' not in done.stdout and 'upgrade-notice' not in done.stderr, \
+            done.stdout + done.stderr
         assert len([line for line in done.stdout.splitlines()
                     if line.startswith('cli-updates:')]) == 1, done.stdout
         cli_updates_helper = conf / 'lib' / 'cli-updates.py'
         stashed = conf / 'lib' / 'cli-updates.py.hidden'
         cli_updates_helper.rename(stashed)
         try:
+            # The stub's notice goes only to stderr, like the real helper:
+            # on a real tty (stdin/stdout/stderr all the pty) it must be
+            # passed through and actually visible.
             code, merged = unio_call('help', tty=True)
             assert code == 0, merged
             assert 'upgrade-notice current=%s' % version in merged, merged
@@ -297,6 +382,14 @@ def main():
             assert code == 0, merged
             assert 'upgrade-notice' not in merged, merged
             assert 'cli-updates:' not in merged, merged
+            # stderr not a tty (stdin/stdout still the pty): the notice
+            # stays silenced exactly as before, switches retained.
+            err_sink = base / 'notice stderr.log'
+            code, merged = unio_call('help', tty=True, stderr_path=err_sink)
+            assert code == 0, merged
+            assert 'upgrade-notice' not in merged, merged
+            assert 'upgrade-notice' not in err_sink.read_text(), \
+                err_sink.read_text()
         finally:
             stashed.rename(cli_updates_helper)
 
@@ -338,6 +431,175 @@ echo "ROLLBACK: ${{COMPREPLY[*]}}"
         assert lines[1] == 'PREFIX: upgrade', lines
         assert lines[2] == 'UPGRADE: --check --help', lines
         assert lines[3] == 'ROLLBACK: --help', lines
+
+        # Shared maintenance lock: a synthetic project with a mock provider
+        # proves the guard on the real shell dispatch.
+        assert shutil.which('flock'), 'the lock checks need flock'
+        lock = conf / MAINTENANCE_LOCK
+        project = base / 'lock project area'
+        repo = project / 'repo'
+        repo.mkdir(parents=True)
+        work_env = dict(env)
+        work_env.update(UNIO_AUTO_VERIFY='0', UNIO_AUTO_OFF='0', UNIO_AUTO_SYNC='0',
+                        UNIO_TIMEOUT='30', GIT_AUTHOR_NAME='mock', GIT_COMMITTER_NAME='mock',
+                        GIT_AUTHOR_EMAIL='mock@example.invalid',
+                        GIT_COMMITTER_EMAIL='mock@example.invalid')
+
+        def git_project(*args):
+            subprocess.run(['git', *args], cwd=repo, env=work_env, check=True,
+                           capture_output=True)
+
+        def work_call(*args, timeout=120):
+            return run([str(unio), *args], env=work_env, cwd=str(repo), timeout=timeout)
+
+        def holding(mode, seconds=60):
+            """A background process holding the lock in `mode`; returns it."""
+            holder = subprocess.Popen(['flock', mode, str(lock), 'sleep', str(seconds)],
+                                      start_new_session=True)
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    # An exclusive probe is refused while any holder is active.
+                    if run(['flock', '-e', '-n', str(lock), 'true']).returncode != 0:
+                        break
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError('holder never took the %s lock' % mode)
+            except BaseException:
+                release(holder)
+                raise
+            return holder
+
+        def release(holder):
+            """Kill the holder's whole group (sleep children inherit the
+            locked fd) and wait until the lock is provably free."""
+            try:
+                os.killpg(os.getpgid(holder.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            holder.wait()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if run(['flock', '-e', '-n', str(lock), 'true']).returncode == 0:
+                    return
+                time.sleep(0.05)
+            raise AssertionError('the lock never freed')
+
+        git_project('init', '-q', '-b', 'main')
+        (repo / 'tracked').write_text('base\n')
+        git_project('add', 'tracked')
+        git_project('commit', '-qm', 'base')
+        inited = work_call('init', 'mock-worker', 'mock-again')
+        assert inited.returncode == 0, inited.stderr
+        coord = repo.parent / 'coord'
+        for worker in ('mock-worker', 'mock-again'):
+            (coord / 'tasks' / (worker + '.md')).write_text(
+                '# Maintenance lock fixture\n')
+        calls = base / 'provider calls.log'
+        provider = base / 'lock provider.py'
+        provider.write_text(
+            'from pathlib import Path\n'
+            'import time\n'
+            'Path(%r).open("a").write("called\\n")\n'
+            'print("provider-only")\n'
+            'time.sleep(5)\n'
+            'raise SystemExit(23)\n' % str(calls))
+        (conf / 'agents.conf').write_text(
+            'mock=python3 -B %s\n' % shlex.quote(str(provider)))
+        resumed = work_call('resume')
+        assert resumed.returncode == 0, resumed.stderr
+        assert not lock.exists(), 'setup must not touch the maintenance lock'
+        done = work_call('version')
+        assert done.returncode == 0 and version in done.stdout, done.stderr
+        assert not lock.exists(), 'read-only commands must not touch the lock'
+
+        # Unsafe lock paths (symlink, nonregular) refuse before any work.
+        lock.symlink_to(base / 'missing lock target')
+        refused = work_call('run', 'mock-worker', 'mock-worker')
+        assert refused.returncode == 1 and UNSAFE_LOCK in refused.stderr, refused.stderr
+        lock.unlink()
+        lock.mkdir()
+        refused = work_call('run', 'mock-worker', 'mock-worker')
+        assert refused.returncode == 1 and UNSAFE_LOCK in refused.stderr, refused.stderr
+        done = work_call('version')
+        assert done.returncode == 0 and version in done.stdout, done.stderr
+        lock.rmdir()
+
+        # EXCLUSIVE held: every real-work command refuses at once, no
+        # provider starts, and read-only commands are unaffected.
+        holder = holding('-e')
+        try:
+            started = time.monotonic()
+            for argv in (['run', 'mock-worker', 'mock-worker'],
+                         ['run', '-b', 'mock-worker', 'mock-worker'],
+                         ['race', 'mock-worker', 'mock-worker', 'mock-worker'],
+                         ['sabotage'],
+                         ['review', 'mock-worker'],
+                         ['review-set'],
+                         ['dispatch'],
+                         ['smoke'],
+                         ['save', 'continue', 's1', 'mock-worker', 'mock-worker'],
+                         ['lead-session', 'run'],
+                         ['lead-session', 'start'],
+                         ['lead-session', 'recover'],
+                         ['_continue-run', 's1', 'mock-worker', 'claim']):
+                refused = work_call(*argv, timeout=30)
+                assert refused.returncode == 1, (argv, refused.stdout, refused.stderr)
+                assert CONTENTION in refused.stderr, (argv, refused.stderr)
+            assert time.monotonic() - started < 25, 'refusal must be nonblocking'
+            assert not calls.exists(), 'no provider may start on contention'
+            fine = work_call('version')
+            assert fine.returncode == 0 and version in fine.stdout, fine.stderr
+        finally:
+            release(holder)
+
+        # Another SHARED reader active: the guard takes SHARED too and the
+        # work runs; while it runs an EXCLUSIVE taker is refused.
+        reader = holding('-s')
+        try:
+            active = subprocess.Popen([str(unio), 'run', 'mock-worker', 'mock-worker'],
+                                     env=work_env, cwd=str(repo), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+            started = time.monotonic()
+            while time.monotonic() - started < 60 and not calls.exists():
+                time.sleep(0.05)
+            if not calls.exists():
+                try:
+                    out, err = active.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    active.kill()
+                    out, err = active.communicate()
+                raise AssertionError('provider never started: %r %r' % (out, err))
+            blocked = run(['flock', '-e', '-n', str(lock), 'true'])
+            assert blocked.returncode != 0, 'exclusive must be refused while work runs'
+            allowed = run(['flock', '-s', '-n', str(lock), 'true'])
+            assert allowed.returncode == 0, 'another reader must be allowed'
+            out, err = active.communicate(timeout=60)
+            assert active.returncode == 23, (active.returncode, out, err)
+            assert calls.read_text().count('called') == 1, calls.read_text()
+        finally:
+            release(reader)
+
+        # run -b: the detached child keeps the inherited locked fd for its
+        # whole lifetime; once it ends the lock is free again.
+        started_bg = work_call('run', '-b', 'mock-again', 'mock-again', timeout=90)
+        assert started_bg.returncode == 0, started_bg.stdout + started_bg.stderr
+        assert 'started in background' in started_bg.stdout, started_bg.stdout
+        started = time.monotonic()
+        while time.monotonic() - started < 60 \
+                and calls.read_text().count('called') < 2:
+            time.sleep(0.1)
+        assert calls.read_text().count('called') == 2, \
+            'the background provider never started: %s' % calls.read_text()
+        blocked = run(['flock', '-e', '-n', str(lock), 'true'])
+        assert blocked.returncode != 0, 'background work must hold the shared lock'
+        started = time.monotonic()
+        while time.monotonic() - started < 90:
+            if run(['flock', '-e', '-n', str(lock), 'true']).returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError('the lock never freed after the background run')
 
     print('upgrade wiring: all checks passed')
 
