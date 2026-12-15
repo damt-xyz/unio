@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+# Unio — Copyright (C) 2026 damt.xyz and contributors
+# SPDX-License-Identifier: AGPL-3.0-only; see LICENSE and NOTICE.
+"""Offline synthetic tests for the project-board module and its installer
+wiring (tools/track-board.py, tools/embed-track-work.py).
+
+The modules are loaded exactly like the installer does: the exact source of
+tools/tracking-preview.py is exec'd first with __name__ not "__main__", then
+tools/track-board.py, then a temporary stub standing in for the other
+worker's tools/track-work.py, all into the same namespace. The gh layer is
+replaced with in-memory stubs before any board call, so no test ever
+issues a live call and no network is reached. The installer generator is
+exercised only inside a temporary copy of the tree; nothing real is
+installed and the repository's unio-install.sh is never touched here.
+"""
+import contextlib
+import copy
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
+HELPER_PATH = os.path.join(TOOLS_DIR, "tracking-preview.py")
+BOARD_PATH = os.path.join(TOOLS_DIR, "track-board.py")
+GENERATOR_PATH = os.path.join(TOOLS_DIR, "embed-track-work.py")
+REPO_ROOT = os.path.dirname(TOOLS_DIR)
+INSTALLER_PATH = os.path.join(REPO_ROOT, "unio-install.sh")
+
+REPO = "owner/repo"
+OWNER = "owner"
+ISSUE = 5
+PROJECT = 3
+ISSUE_ID = "I_issue_000005"
+PROJECT_ID = "PVT_project_000003"
+REPOSITORY_ID = "R_repository_000001"
+ITEM_ID = "PVTI_item_000001"
+OTHER_PROJECT_ID = "PVT_project_000099"
+
+# A temporary stub for the other worker's tools/track-work.py: it proves
+# the installed wiring and the shared-namespace contract and performs no
+# write of its own.
+STUB_WORK = (
+    "# temporary stub standing in for the other worker's engine\n"
+    "import json\n"
+    "\n"
+    "\n"
+    "def work_main(argv, root, board_plan):\n"
+    "    \"\"\"Wiring probe only: report how the runner calls the engine and\n"
+    "    optionally delegate one board_plan call; this stub has no write.\"\"\"\n"
+    "    report = {\"argv\": list(argv), \"root\": root,\n"
+    "              \"board_plan\": callable(board_plan)}\n"
+    "    if argv and argv[0] == \"plan\" and callable(board_plan):\n"
+    "        facts, apply_callable = board_plan(argv[1], argv[2], argv[3], 30)\n"
+    "        report[\"facts_keys\"] = sorted(facts)\n"
+    "        report[\"action\"] = facts[\"action\"]\n"
+    "        report[\"apply\"] = callable(apply_callable)\n"
+    "    print(json.dumps(report, ensure_ascii=True, sort_keys=True))\n"
+    "    return 0\n"
+)
+
+MISSING = object()
+
+
+def read_source(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+def load_namespace(stubs=None):
+    """tracking-preview first, then track-board, then the stub engine, in
+    the same namespace, like the installed runner does."""
+    namespace = {"__name__": "unio_tracking_preview_under_test"}
+    exec(compile(read_source(HELPER_PATH), HELPER_PATH, "exec"), namespace)
+    if stubs is not None:
+        stubs.install(namespace)
+    exec(compile(read_source(BOARD_PATH), BOARD_PATH, "exec"), namespace)
+    exec(compile(STUB_WORK, "<stub track-work>", "exec"), namespace)
+    return namespace
+
+
+def node(item_id=ITEM_ID, project_id=PROJECT_ID, archived=False):
+    return {"id": item_id, "isArchived": archived, "project": {"id": project_id}}
+
+
+def board_read_reply(*, nodes=(), has_next=False, issue_state="OPEN",
+                     issue_number=ISSUE, issue_id=ISSUE_ID,
+                     repository_id=REPOSITORY_ID, owner_login=OWNER,
+                     owner_typ="Organization", project=MISSING,
+                     project_id=PROJECT_ID, project_number=PROJECT,
+                     project_owner=OWNER, title="Release board",
+                     errors=None):
+    """One scripted GraphQL query reply; any deviation is built explicitly."""
+    if errors is not None:
+        return {"errors": errors}
+    if project is MISSING:
+        project = {"id": project_id, "number": project_number,
+                   "title": title, "owner": {"login": project_owner}}
+    return {"data": {"repository": {
+        "id": repository_id,
+        "issue": {
+            "id": issue_id, "number": issue_number, "state": issue_state,
+            "projectItems": {
+                "nodes": [copy.deepcopy(n) for n in nodes],
+                "pageInfo": {"hasNextPage": has_next},
+            },
+        },
+        "owner": {"__typename": owner_typ, "login": owner_login,
+                  "projectV2": copy.deepcopy(project)},
+    }}}
+
+
+def mutation_reply(*, item_id=ITEM_ID, project_id=PROJECT_ID,
+                   issue_id=ISSUE_ID, content_typename="Issue", errors=None):
+    if errors is not None:
+        return {"errors": errors}
+    return {"data": {"addProjectV2ItemById": {
+        "item": {"id": item_id},
+        "project": {"id": project_id},
+        "content": {"__typename": content_typename, "id": issue_id},
+    }}}
+
+
+class BoardGh:
+    """In-memory gh layer for the board module: only the bound graphql POST
+    exists; gh_json and gh_json_list are refused to prove the board module
+    never uses them. Read replies and mutation replies are scripted and a
+    scripted value may also be an exception instance to raise."""
+
+    def __init__(self, read_reply=None, mutation_reply=None):
+        self.read_reply = read_reply
+        self.mutation_reply = mutation_reply
+        self.read_calls = []
+        self.mutation_calls = []
+        self.other_calls = []
+
+    def install(self, namespace):
+        stub = self
+
+        def gh_api_input(endpoint, method, payload, timeout):
+            if endpoint != "graphql" or method != "POST":
+                stub.other_calls.append((endpoint, method))
+                raise AssertionError(
+                    f"stub: unexpected gh api call {endpoint} {method}")
+            doc = json.loads(payload.decode("utf-8"))
+            if not isinstance(doc, dict) or not isinstance(doc.get("query"), str) \
+                    or not isinstance(doc.get("variables"), dict):
+                raise AssertionError("stub: unexpected graphql body")
+            if doc["query"].startswith("query"):
+                stub.read_calls.append((doc, timeout))
+                reply = stub.read_reply
+                if isinstance(reply, Exception):
+                    raise reply
+                return copy.deepcopy(reply if reply is not None else {})
+            if doc["query"].startswith("mutation"):
+                stub.mutation_calls.append((doc, timeout))
+                reply = stub.mutation_reply
+                if isinstance(reply, Exception):
+                    raise reply
+                return copy.deepcopy(reply if reply is not None else {})
+            raise AssertionError("stub: unexpected graphql body")
+
+        def gh_json(endpoint, timeout):
+            stub.other_calls.append(("json", endpoint))
+            raise AssertionError(f"stub: unexpected gh json GET {endpoint}")
+
+        def gh_json_list(endpoint, timeout):
+            stub.other_calls.append(("list", endpoint))
+            raise AssertionError(f"stub: unexpected gh list GET {endpoint}")
+
+        namespace["gh_api_input"] = gh_api_input
+        namespace["gh_json"] = gh_json
+        namespace["gh_json_list"] = gh_json_list
+        return namespace
+
+
+class BoardCase(unittest.TestCase):
+    def plan(self, stubs, repo=REPO, issue=ISSUE, project=PROJECT,
+             timeout=30):
+        namespace = load_namespace(stubs)
+        return namespace, namespace["board_plan"](repo, issue, project,
+                                                  timeout)
+
+    def refuse(self, stubs, message_part, **kwargs):
+        namespace = load_namespace(stubs)
+        with self.assertRaises(namespace["TrackingError"]) as caught:
+            namespace["board_plan"](kwargs.pop("repo", REPO),
+                                    kwargs.pop("issue", ISSUE),
+                                    kwargs.pop("project", PROJECT),
+                                    kwargs.pop("timeout", 30))
+        self.assertIn(message_part, str(caught.exception))
+
+
+class BoardPlanTests(BoardCase):
+    def test_add_plan_shape(self):
+        stubs = BoardGh(read_reply=board_read_reply())
+        ns, (facts, apply_callable) = self.plan(stubs)
+        self.assertEqual(set(facts), {"action", "proposed", "binding"})
+        self.assertEqual(facts["action"], "add")
+        self.assertTrue(callable(apply_callable))
+        self.assertEqual(len(stubs.read_calls), 1)
+        self.assertEqual(stubs.mutation_calls, [])
+        query, timeout = stubs.read_calls[0]
+        self.assertEqual(timeout, 30)
+        self.assertIn("projectItems(includeArchived:true,first:100)", query["query"])
+        self.assertEqual(query["variables"],
+                         {"owner": OWNER, "name": "repo", "issueNumber": ISSUE,
+                          "projectNumber": PROJECT})
+
+    def test_add_proposed_fields(self):
+        stubs = BoardGh(read_reply=board_read_reply())
+        ns, (facts, _) = self.plan(stubs)
+        self.assertEqual(facts["proposed"], {
+            "issue": ISSUE, "issue_state": "open", "project": PROJECT,
+            "project_owner": OWNER, "project_title": "Release board",
+        })
+
+    def test_add_binding_is_private_and_serializable(self):
+        stubs = BoardGh(read_reply=board_read_reply(nodes=[node(project_id=OTHER_PROJECT_ID)]))
+        ns, (facts, _) = self.plan(stubs)
+        binding = facts["binding"]
+        self.assertEqual(binding["repo"], REPO)
+        self.assertEqual(binding["issue"], {"number": ISSUE, "id": ISSUE_ID})
+        self.assertEqual(binding["project"]["id"], PROJECT_ID)
+        self.assertEqual(binding["project"]["owner"], OWNER)
+        self.assertEqual(len(binding["membership"]), 1)
+        self.assertEqual(binding["action"], "add")
+        self.assertRegex(binding["mutation_sha256"], r"[0-9a-f]{64}")
+        encoded = json.dumps(binding, ensure_ascii=True, sort_keys=True)
+        self.assertIsInstance(encoded, str)
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["schema_version"], 1)
+        self.assertEqual(decoded["kind"], "board")
+
+    def test_add_apply_mutates_once_and_verifies(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply=mutation_reply())
+        ns, (facts, apply_callable) = self.plan(stubs)
+        self.assertIs(apply_callable(), True)
+        self.assertEqual(len(stubs.mutation_calls), 1)
+        body, timeout = stubs.mutation_calls[0]
+        self.assertIn("addProjectV2ItemById", body["query"])
+        self.assertEqual(body["variables"],
+                         {"input": {"projectId": PROJECT_ID,
+                                    "contentId": ISSUE_ID}})
+
+    def test_none_action_when_already_present(self):
+        stubs = BoardGh(read_reply=board_read_reply(nodes=[node()]))
+        ns, (facts, apply_callable) = self.plan(stubs)
+        self.assertEqual(facts["action"], "none")
+        self.assertEqual(stubs.mutation_calls, [])
+        with self.assertRaises(ns["TrackingError"]):
+            apply_callable()
+        self.assertEqual(stubs.mutation_calls, [])
+
+    def test_archived_match_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(nodes=[node(archived=True)]))
+        self.refuse(stubs, "archived item")
+
+    def test_ambiguous_two_live_matches_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(
+            nodes=[node(item_id=ITEM_ID), node(item_id="PVTI_item_2")]))
+        self.refuse(stubs, "ambiguous")
+
+    def test_closed_issue_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(issue_state="CLOSED"))
+        self.refuse(stubs, "is not open")
+
+    def test_issue_number_mismatch_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(issue_number=6))
+        self.refuse(stubs, "different issue number")
+
+    def test_missing_issue_refused(self):
+        stubs = BoardGh(read_reply={"data": {"repository": {
+            "id": REPOSITORY_ID,
+            "issue": None,
+            "owner": {"__typename": "Organization", "login": OWNER,
+                      "projectV2": None},
+        }}})
+        self.refuse(stubs, "was not found")
+
+    def test_repo_owner_mismatch_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(owner_login="other"))
+        self.refuse(stubs, "does not match the tracked repository owner")
+
+    def test_project_owner_mismatch_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(project_owner="other"))
+        self.refuse(stubs, "is not owned by the owner account")
+
+    def test_project_number_mismatch_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(project_number=4))
+        self.refuse(stubs, "different project number")
+
+    def test_missing_project_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(project=None))
+        self.refuse(stubs, "project scope")
+
+    def test_user_project_supported(self):
+        stubs = BoardGh(read_reply=board_read_reply(owner_typ="User"))
+        ns, (facts, apply_callable) = self.plan(stubs)
+        self.assertEqual(facts["action"], "add")
+
+    def test_graphql_errors_refused(self):
+        stubs = BoardGh(read_reply={"errors": [{"message": "FORBIDDEN"}]})
+        self.refuse(stubs, "refused with errors")
+
+    def test_incomplete_page_refused(self):
+        stubs = BoardGh(read_reply=board_read_reply(nodes=[node()], has_next=True))
+        self.refuse(stubs, "incomplete pages are refused")
+
+    def test_malformed_node_refused(self):
+        raw = node()
+        del raw["isArchived"]
+        stubs = BoardGh(read_reply=board_read_reply(nodes=[raw]))
+        self.refuse(stubs, "malformed")
+
+    def test_malformed_membership_refused(self):
+        reply = board_read_reply()
+        reply["data"]["repository"]["issue"]["projectItems"] = {"nodes": []}
+        stubs = BoardGh(read_reply=reply)
+        self.refuse(stubs, "malformed")
+
+    def test_read_transport_failure_is_a_refusal(self):
+        stubs = BoardGh()
+        ns = load_namespace(stubs)
+        stubs.read_reply = ns["UnknownOutcome"]("transport")
+        with self.assertRaises(ns["TrackingError"]) as caught:
+            ns["board_plan"](REPO, ISSUE, PROJECT, 30)
+        self.assertNotIsInstance(caught.exception, ns["UnknownOutcome"])
+        self.assertIn("refused and nothing was attempted", str(caught.exception))
+
+    def test_invalid_inputs_refused_without_any_call(self):
+        ns = load_namespace()
+        stubs = BoardGh()
+        stubs.install(ns)
+        for repo, issue, project, timeout in (
+                ("no-slash", ISSUE, PROJECT, 30),
+                ("owner/../repo", ISSUE, PROJECT, 30),
+                (REPO, 0, PROJECT, 30),
+                (REPO, -1, PROJECT, 30),
+                (REPO, True, PROJECT, 30),
+                (REPO, "5", PROJECT, 30),
+                (REPO, ISSUE, 0, 30),
+                (REPO, ISSUE, PROJECT, 0),
+                (REPO, ISSUE, PROJECT, 601),
+                (REPO, ISSUE, PROJECT, False),
+        ):
+            with self.assertRaises(ns["TrackingError"], msg=f"{repo} {issue}"):
+                ns["board_plan"](repo, issue, project, timeout)
+        self.assertEqual(stubs.read_calls, [])
+        self.assertEqual(stubs.mutation_calls, [])
+        self.assertEqual(stubs.other_calls, [])
+
+
+class BoardApplyTests(BoardCase):
+    def apply(self, stubs):
+        namespace = load_namespace(stubs)
+        facts, apply_callable = namespace["board_plan"](REPO, ISSUE, PROJECT, 30)
+        return namespace, apply_callable
+
+    def test_bad_content_id_is_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply=mutation_reply(issue_id="I_other"))
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+    def test_wrong_project_id_is_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply=mutation_reply(project_id=OTHER_PROJECT_ID))
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+    def test_mutation_errors_are_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply={"errors": [{"message": "x"}]})
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+    def test_mutation_transport_failure_is_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply())
+        ns = load_namespace(stubs)
+        stubs.mutation_reply = ns["UnknownOutcome"]("transport")
+        facts, apply_callable = ns["board_plan"](REPO, ISSUE, PROJECT, 30)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+    def test_non_issue_content_is_unknown(self):
+        stubs = BoardGh(read_reply=board_read_reply(),
+                        mutation_reply=mutation_reply(content_typename="PullRequest"))
+        ns, apply_callable = self.apply(stubs)
+        with self.assertRaises(ns["UnknownOutcome"]):
+            apply_callable()
+
+
+class SharedNamespaceTests(unittest.TestCase):
+    def test_load_makes_no_gh_call(self):
+        stubs = BoardGh()
+        load_namespace(stubs)
+        self.assertEqual(stubs.read_calls, [])
+        self.assertEqual(stubs.mutation_calls, [])
+        self.assertEqual(stubs.other_calls, [])
+
+    def test_stub_engine_delegates_to_board_plan(self):
+        stubs = BoardGh(read_reply=board_read_reply())
+        ns = load_namespace(stubs)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = ns["work_main"](["plan", REPO, ISSUE, PROJECT], "", ns["board_plan"])
+        self.assertEqual(code, 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["board_plan"])
+        self.assertEqual(report["action"], "add")
+        self.assertEqual(report["facts_keys"], ["action", "binding", "proposed"])
+        self.assertTrue(report["apply"])
+        self.assertEqual(len(stubs.read_calls), 1)
+
+
+class InstallerWiringTests(unittest.TestCase):
+    """The generator is exercised only inside a temporary copy of the tree
+    with a stub work engine; the repository's own unio-install.sh, the real
+    tools and nothing installed are never touched."""
+
+    BEGIN = '# BEGIN EMBEDDED TRACK WORK\n'
+    END = '# END EMBEDDED TRACK WORK\n'
+    TP_BEGIN = '# BEGIN EMBEDDED TRACKING PREVIEW\n'
+    TP_END = '# END EMBEDDED TRACKING PREVIEW\n'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="unio-track-board-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "tools"))
+        for rel in ("unio-install.sh", "tools/tracking-preview.py",
+                    "tools/track-board.py", "tools/embed-track-work.py"):
+            shutil.copy2(os.path.join(REPO_ROOT, rel),
+                         os.path.join(self.tmp, rel))
+        with open(os.path.join(self.tmp, "tools", "track-work.py"), "w",
+                  encoding="utf-8") as handle:
+            handle.write(STUB_WORK)
+
+    def installer_text(self):
+        return read_source(os.path.join(self.tmp, "unio-install.sh"))
+
+    def run_generator(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B",
+             os.path.join(self.tmp, "tools", "embed-track-work.py"), *args],
+            capture_output=True, text=True)
+
+    def generate(self):
+        proc = self.run_generator()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return self.installer_text()
+
+    def test_refresh_then_check_is_byte_identical(self):
+        first = self.generate()
+        second = self.generate()
+        self.assertEqual(first, second)
+        proc = self.run_generator("--check")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("byte-identical", proc.stdout)
+
+    def test_check_detects_drift(self):
+        self.generate()
+        path = os.path.join(self.tmp, "unio-install.sh")
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("track_board_source() {",
+                                      "track_board_source()  {", 1))
+        proc = self.run_generator("--check")
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_generator_refuses_a_missing_engine(self):
+        os.remove(os.path.join(self.tmp, "tools", "track-work.py"))
+        proc = self.run_generator()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("track-work.py", proc.stderr)
+
+    def test_block_is_separate_and_dispatch_untouched(self):
+        original = read_source(INSTALLER_PATH)
+        generated = self.generate()
+        self.assertEqual(generated.count(self.BEGIN), 1)
+        self.assertLess(generated.index(self.TP_END), generated.index(self.BEGIN))
+        self.assertLess(generated.index(self.END),
+                        generated.index('# BEGIN EMBEDDED ONBOARDING\n'))
+        self.assertEqual(generated.count('  track)    shift; cmd_track "$@";;\n'), 1)
+        self.assertEqual(generated.count('cmd_track() {\n'), 1)
+        tp = slice(original.index(self.TP_BEGIN),
+                   original.index(self.TP_END) + len(self.TP_END))
+        self.assertEqual(original[tp], generated[tp])
+        tail_start = generated.index(self.END) + len(self.END)
+        help_anchor = ('track apply --comment      explicit status-comment '
+                       'apply: requires the\n')
+        span = original.index(help_anchor) - tp.stop
+        self.assertEqual(original[tp.stop:tp.stop + span],
+                         generated[tail_start:tail_start + span])
+
+    def test_help_and_completion_added(self):
+        generated = self.generate()
+        self.assertIn("track work                 bounded GitHub project work",
+                      generated)
+        self.assertIn('license help supervisor track"', generated)
+        self.assertIn('    track)\n', generated)
+        self.assertIn('"preview apply work"', generated)
+
+    def test_installed_runtime_passes_bash_syntax(self):
+        generated = self.generate()
+        start = '  cat > "$BIN_DIR/unio" <<\'UNIO_BIN_EOF\'\n'
+        head, _, rest = generated.partition(start)
+        self.assertTrue(_, "runtime heredoc start missing")
+        runtime, _, _ = rest.partition("\nUNIO_BIN_EOF\n")
+        path = os.path.join(self.tmp, "unio-runtime-under-test.sh")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(runtime)
+        proc = subprocess.run(["bash", "-n", path], capture_output=True,
+                              text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def block_harness(self, root_shell):
+        generated = self.generate()
+        tp_start = generated.index(self.TP_BEGIN)
+        tp_end = generated.index(self.TP_END) + len(self.TP_END)
+        start = generated.index(self.BEGIN) + len(self.BEGIN)
+        end = generated.index(self.END)
+        return (
+            "set -euo pipefail\n"
+            "find_root() { %s; }\n" % root_shell
+            + generated[tp_start:tp_end]
+            + "\n" + generated[start:end]
+            + "\necho dispatch-reached\n"
+        )
+
+    def run_bash(self, script, *args):
+        return subprocess.run(["bash", "-c", script, "unio", *args],
+                              capture_output=True, text=True)
+
+    def test_installed_intercept_runs_the_stub_engine(self):
+        script = self.block_harness("echo /tmp/unio-fake-root")
+        proc = self.run_bash(script, "track", "work", "preview", "board",
+                             "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("dispatch-reached", proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["argv"], ["preview", "board", "--json"])
+        self.assertEqual(report["root"], "/tmp/unio-fake-root")
+        self.assertTrue(report["board_plan"])
+
+    def test_installed_intercept_passes_empty_root_without_project(self):
+        script = self.block_harness("return 1")
+        proc = self.run_bash(script, "track", "work", "apply", "board",
+                             "--confirm", "0" * 64)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["root"], "")
+        self.assertEqual(report["argv"][0], "apply")
+
+    def test_installed_intercept_matches_only_exact_words(self):
+        script = self.block_harness("echo /tmp/unio-fake-root")
+        for args in (("track", "preview"), ("work",), ("track", "worker"),
+                     ("tracking", "work")):
+            proc = self.run_bash(script, *args)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "dispatch-reached\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
