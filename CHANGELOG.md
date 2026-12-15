@@ -4,6 +4,17 @@ Release notes for Unio. Between releases, each task writes a short
 fragment in `changelog.d/`; the fragments are rolled into this file when a
 version is released.
 
+## 0.5.38 — CLI upgrades, GitHub tracking and recovery
+
+- Check for stable releases with `unio upgrade --check`, update with `unio upgrade` and return to the previous backed-up installation with `unio rollback`. Older versions need the released installer once.
+- Choose Off, Lightweight, Standard or Full tracking per project. Preview and confirm individual GitHub changes with a fresh receipt, including status comments, issues, draft pull requests, labels, milestones and project membership.
+- Choose tracking during guided setup, type a pace name and optionally request Superpowers planning or task skills in the starter prompt.
+- Apply a reviewed ledger recovery package while stopped. See remaining archive capacity and optionally compress new checkpoints.
+- Keep status useful when a worker folder disappears, follow busy check-in replies across pages and show uncertainty when an archive changes.
+- Refresh adapter descriptions, match packaged AGPL sources, repair documentation links and expand regression coverage.
+
+See the [0.5.38 release notes](docs/RELEASE-0.5.38.md) for examples and limitations.
+
 ## 0.5.37 — live worker check-ins and guided setup
 
 - Use `unio check-in WORKER` to see recent activity and send a status question to a supported managed worker. The command shows live delivery acknowledgement, a correlated reply, and other activity separately.
