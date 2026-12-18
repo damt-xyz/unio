@@ -126,62 +126,57 @@ are separate choices and are not affected by this matrix.
 
 ## Release evidence
 
-Every mode needs complete command coverage of the catalogue at release; the
-modes differ only in how fresh that coverage must be. A blanket rerun is not
-automatic: an isolated test-only failure inside a release batch can, under
-the conditions below, reuse the results that already passed in that batch.
+Every mode needs complete command coverage of the catalogue at
+release, differing only in how fresh that coverage must be.
 
-- Thorough: one uninterrupted complete passing run of
-  `bash tools/quality-check.sh` on the exact final commit. Combined
-  evidence never substitutes for it.
-- Fast: a full gate on the exact candidate or, only after a narrowly
-  isolated, reviewed, test-only correction in the same release batch, reuse
-  of the results that already passed in that batch's run: rerun every
-  affected check and its dependents, and run every previously skipped
-  check, so reused plus fresh results cover the complete catalogue.
-- Balanced: the Fast rule, plus a rerun of the relevant integration lane(s)
-  over that same baseline.
+- Thorough requires one uninterrupted complete passing run of
+  `bash tools/quality-check.sh` on the exact final commit.
+- Fast runs a full gate on the exact candidate. After a reviewed
+  isolated test-only failure in the same release batch it may reuse
+  results that already passed, rerunning the affected commands and
+  their dependents and running every command the stopped gate never
+  reached, so reused plus fresh results cover the catalogue.
+- Balanced adds a rerun of the relevant integration lanes over that
+  same baseline.
 
-Reuse is permitted only while all of the following hold, and stops the
-moment any of them is unclear — a fresh full gate is then the fallback:
+Reuse requires all of the following. A fresh full gate is the fallback
+when the baseline is missing, a product or shared dependency changed,
+coverage is uncertain or any condition below is unclear.
 
-- The original failure was a test-only defect, the correction is narrowly
-  isolated to it and was reviewed; no assertion is weakened and no product
-  defect is masked.
-- The production tree is unchanged between the two commits — source,
-  generated outputs, dependencies and configuration included — and so are
-  the runner (`tools/quality-check.sh`, `tools/quality-gate.py`), the
-  catalogue (`tools/quality-gate-commands.json`), the shared fixtures
-  (`tests/fixtures/quality-gate-baseline.json`) and the environment.
-- The record keeps the original failure, both commit SHAs, the diff proving
-  the correction is the only change, and explicit lists of which results
-  were reused and which are fresh.
+- The original failure was a test-only defect, the reviewed correction
+  is narrowly isolated, no assertion is weakened and no product defect
+  is masked.
+- Production is unchanged between the two commits, including source,
+  generated outputs, dependencies and configuration.
+- The runner, the catalogue, the shared fixtures and the environment
+  stay unchanged and compatible.
+- The record keeps the original failure, both commit SHAs, the diff
+  proving the correction is the only change, and explicit lists of
+  reused and fresh results.
 
-Combined evidence is never a single passing full run: a lane or partial run
-never prints the full-gate success string, the gate's exit code stays what it
-is, and the operator — not the script — makes and owns the release decision
-on the documented record. Stricter external or CI requirements, frozen task
-Validate lines and the risk overrides above always apply. There is no
-caching, no flag and no runner change for this; reuse is an operator
-decision, not a tool behaviour.
+A lane or partial run never prints the full-gate success string, so
+combined evidence never claims a passing full run. The operator makes
+and owns the manual release decision on the documented record, and
+stricter external or CI requirements, frozen task Validate lines and
+the risk overrides above always apply. No caching, flag or runner
+change exists for this.
 
-Worked example (Fast): a release full gate fails inside `evidence-review` on
-a stale fixture expectation; first-failure semantics means the lanes after it
-never ran. The fix touches only that fixture and the diff shows no product
-change. The lead reruns `evidence-review` and runs every previously skipped
-lane, records the original failure, both SHAs, the diff and the reused-lane
-list, and the operator accepts that combined record. Balanced would
-additionally rerun the integration lane(s) touching the changed fixture over
-the same baseline; Thorough runs a fresh full gate on the final commit.
+Worked example (Fast). A release full gate stops at a stale fixture
+expectation, so every later command is unfinished. The fix touches
+only that fixture and the diff shows no product change. The lead
+reruns the failed command and its dependents, runs every unfinished
+command and records the original failure, both SHAs, the diff and the
+reused-command list. The operator accepts the combined record, and
+Balanced adds the integration lanes touching the changed fixture.
 
 ## Limitations and follow-ups
 
 - Serial only. No `--jobs`, no `--changed`, no cache, no retry and no
   automatic skip in this batch; the default run is exactly as before.
 - A lane run is PARTIAL coverage by definition. It never substitutes for the
-  release gate and never prints the full-gate success string; release reuse
-  is an operator decision under the release-evidence rules above, never
-  something a lane exit code claims.
+  release gate and never prints the full-gate success string. Release reuse
+  follows the release-evidence rules above and stays a manual operator
+  decision.
 - Frozen task Validate lines keep their exact meaning; native `unio verify`
   re-runs them and remains the trust boundary.
 - Docs-only evidence reuse must prove the installer, runtime and test bytes

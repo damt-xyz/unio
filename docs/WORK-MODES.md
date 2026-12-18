@@ -17,7 +17,7 @@ names and public labels are the 0.5.13 update.
 
 | Mode | How the lead organizes work | Checks and review |
 | --- | --- | --- |
-| `fast` | Quick delivery with essential checks and accepted follow-up work. Delegate implementation and keep coordination brief. | Focused checks for changed behavior, a real smoke check where relevant, and a brief lead review. Avoid routine extra reviewer calls. Run the full required gate at a release boundary. |
+| `fast` | Quick delivery with essential checks and accepted follow-up work. Delegate implementation and keep coordination brief. | Focused checks for changed behavior, a real smoke check where relevant, and a brief lead review. Avoid routine extra reviewer calls. At a release boundary follow the release rules below, reusing verified unchanged results for isolated test fixes. |
 | `balanced` | Deliver manageable feature batches with more integration attention. | Focused and relevant integration checks; one independent review for substantive implementation batches, a second for sensitive changes or unresolved disagreement, then lead assessment. |
 | `thorough` | Plan risks, interfaces, failure cases and rollback before small reviewable batches. | Broader integration/security checks and the required project gate; two capable independent reviews from different known AI labs, both different from the author, then lead assessment and owner acceptance under existing authority. |
 
@@ -27,17 +27,17 @@ commands. Required checks must actually pass. Repeat or broaden checks only
 when changed code, a failure or an unresolved concern justifies it. Record
 what was checked and what remains unchecked.
 
-A release needs complete command coverage in every mode. Thorough always
-requires one uninterrupted passing full gate on the exact final commit.
-Fast may reuse results that already passed in the same release batch after
-a narrowly isolated, reviewed, test-only correction: rerun the affected
-checks and their dependents and run the previously skipped checks, keeping
-the original failure, both commits, the diff and the reused versus fresh
-results explicit. Balanced additionally reruns the relevant integration
-lanes over that baseline. Reuse requires an unchanged production tree,
-runner, catalogue and shared fixtures, and stops on any product change or
-uncertainty. The [validation matrix](development/VALIDATION-MATRIX.md)
-carries the exact conditions and a worked example.
+Every release needs full catalogue coverage, with the exact rules in the
+[validation matrix](development/VALIDATION-MATRIX.md). Thorough
+requires one uninterrupted complete passing full gate on the exact
+final commit. Fast and Balanced may reuse results that already passed
+in the same release batch after a reviewed isolated test-only fix,
+rerunning the affected tests, their dependents and every unfinished
+check, and Balanced also reruns the relevant integration checks.
+Reuse requires an unchanged production tree, runner, catalogue,
+shared fixtures and a compatible environment, and falls back to a
+fresh full gate when the baseline is missing, a product or shared
+dependency changed, or coverage is uncertain.
 
 Modes do not alter sandbox permissions, authorization, billing, automatic
 retries, worker limit handling or acceptance rules. They do not interpret
@@ -201,9 +201,10 @@ Owner direction on 2026-10-07 is **YOLO + low tier**, with implementation
 delegated through Unio and personal lead review. Complete visible feature
 batches, use focused native validation and reuse still-valid evidence. Do
 not run the whole repository suite after every small source or docs change.
-Run the full repository gate before publishing a release, or earlier when
-actual changes or failures warrant it. Already running frozen checks keep
-their original evidence; historical review and test failures remain recorded.
+Before publishing a release apply the release rules above. Run the full
+repository gate earlier when actual changes or failures warrant it.
+Already running frozen checks keep their original evidence; historical
+review and test failures remain recorded.
 
 The [roadmap](development/ROADMAP.md) and [version plan](VERSION-PLAN.md)
 describe delivery sequencing. Runtime completion is recorded in the command
