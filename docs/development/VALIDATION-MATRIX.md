@@ -116,7 +116,7 @@ command that wants nested timings must set its own path explicitly.
 | --- | --- | --- | --- |
 | Developer loop | The lane(s) touching the changed surface; the task's frozen Validate lines remain mandatory | Same | Touched lanes plus `safety-core` |
 | Batch integration | Touched lanes plus `static` on the composed tree; add `install-smoke` when any installer or embedded byte changed; add `safety-core` when the engine or admission paths changed | Touched lanes plus `static`, `install-smoke` and `safety-core` | Full gate on each runtime-changing batch |
-| Release | One exact-candidate full gate, unchanged policy | Same | Same |
+| Release | One exact-candidate full gate, or same-batch reuse under the release-evidence rules below | Reuse plus a rerun of the relevant integration lanes over the same baseline | One uninterrupted complete passing full gate on the exact final commit |
 | Docs-only change | `check-docs.sh` on the changed files | Same | Same plus one reviewer read |
 
 Risk overrides, in every mode: an engine-section change, an admission, STOP
@@ -124,12 +124,59 @@ or refusal path change, or a change to `tools/quality-check.sh` itself means a
 full gate before integration to main. Reasoning effort and coordination tier
 are separate choices and are not affected by this matrix.
 
+## Release evidence
+
+Every mode needs complete command coverage of the catalogue at
+release, differing only in how fresh that coverage must be.
+
+- Thorough requires one uninterrupted complete passing run of
+  `bash tools/quality-check.sh` on the exact final commit.
+- Fast runs a full gate on the exact candidate. After a reviewed
+  isolated test-only failure in the same release batch it may reuse
+  results that already passed, rerunning the affected commands and
+  their dependents and running every command the stopped gate never
+  reached, so reused plus fresh results cover the catalogue.
+- Balanced adds a rerun of the relevant integration lanes over that
+  same baseline.
+
+Reuse requires all of the following. A fresh full gate is the fallback
+when the baseline is missing, a product or shared dependency changed,
+coverage is uncertain or any condition below is unclear.
+
+- The original failure was a test-only defect, the reviewed correction
+  is narrowly isolated, no assertion is weakened and no product defect
+  is masked.
+- Production is unchanged between the two commits, including source,
+  generated outputs, dependencies and configuration.
+- The runner, the catalogue, the shared fixtures and the environment
+  stay unchanged and compatible.
+- The record keeps the original failure, both commit SHAs, the diff
+  proving the correction is the only change, and explicit lists of
+  reused and fresh results.
+
+A lane or partial run never prints the full-gate success string, so
+combined evidence never claims a passing full run. The operator makes
+and owns the manual release decision on the documented record, and
+stricter external or CI requirements, frozen task Validate lines and
+the risk overrides above always apply. No caching, flag or runner
+change exists for this.
+
+Worked example (Fast). A release full gate stops at a stale fixture
+expectation, so every later command is unfinished. The fix touches
+only that fixture and the diff shows no product change. The lead
+reruns the failed command and its dependents, runs every unfinished
+command and records the original failure, both SHAs, the diff and the
+reused-command list. The operator accepts the combined record, and
+Balanced adds the integration lanes touching the changed fixture.
+
 ## Limitations and follow-ups
 
 - Serial only. No `--jobs`, no `--changed`, no cache, no retry and no
   automatic skip in this batch; the default run is exactly as before.
 - A lane run is PARTIAL coverage by definition. It never substitutes for the
-  release gate and never prints the full-gate success string.
+  release gate and never prints the full-gate success string. Release reuse
+  follows the release-evidence rules above and stays a manual operator
+  decision.
 - Frozen task Validate lines keep their exact meaning; native `unio verify`
   re-runs them and remains the trust boundary.
 - Docs-only evidence reuse must prove the installer, runtime and test bytes
