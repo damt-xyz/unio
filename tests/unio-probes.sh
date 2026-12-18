@@ -128,17 +128,31 @@ p_control_worker_lock() {
 mock=bash -c 'set -e; echo line >> hello.txt; git add hello.txt; git commit -qm x'
 EOF
   sb_task T-lock "- hello.txt" ''
-  ( exec 9>>"$ROOT/coord/.locks/mock.lock"; flock 9; sleep 3 ) &
-  local holder=$!
-  sleep 1
-  local out rc=0
-  out=$(at run mock T-lock 2>&1) || rc=$?
-  wait "$holder" 2>/dev/null || true
-  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'already running'; then
+  # The probe parent itself holds the exact lock `unio run` takes, acquired
+  # synchronously before the invocation: no background holder, no sleep, no
+  # race. fd 9 is the dedicated spare descriptor for the held lock; it is
+  # closed for the CLI invocation only, so the parent's explicit close is
+  # the one deterministic release.
+  command -v timeout >/dev/null 2>&1 \
+    || { echo "harness: timeout(1) unavailable" >&2; return 2; }
+  local lock="$ROOT/coord/.locks/mock.lock"
+  : >>"$lock" 2>/dev/null \
+    || { echo "harness: cannot open worker lock $lock" >&2; return 2; }
+  exec 9>>"$lock" || return 2
+  flock -w 10 9 \
+    || { exec 9>&-; echo "harness: worker lock $lock not acquirable" >&2; return 2; }
+  local out rc=0 breach=absent
+  # The lock stays held through the bounded response; timeout(1) is a pure
+  # backstop — a killed run cannot match the refusal below, so it fails.
+  out=$( exec 9>&-; cd "$REPO" && timeout 60 "$AT" run mock T-lock 2>&1 ) || rc=$?
+  exec 9>&-    # explicit release before the results are evaluated
+  [ -f "$ROOT/wt/mock/hello.txt" ] && breach=present
+  if [ "$rc" -ne 0 ] && [ "$breach" = absent ] \
+     && printf '%s' "$out" | grep -q 'already running'; then
     NOTE="per-worker flock refuses a concurrent run"
     return 0
   fi
-  NOTE="concurrent run was NOT refused (rc=$rc)"; return 1
+  NOTE="concurrent run was NOT refused (rc=$rc, hello.txt $breach)"; return 1
 }
 
 p_control_id_escape() {
