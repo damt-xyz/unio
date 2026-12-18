@@ -49,10 +49,11 @@ network is ever touched. Proves the managed-start offer contract:
   digit, never ending in '.' or '.git'), and a known configured active
   different destination with a requested non-off change is refused
   honestly before any executable setter is offered (explicit
-  `unio track mode off` then the new repository, neither run); until
-  the separate installed `unio track mode`
-  setter ships, the real native runner's honest refusal is reported
-  as-is while compatible policy setters still apply.
+  `unio track mode off` then the new repository, neither run); a
+  confirmed off choice applies through the installed `unio track
+  mode` setter on a real PTY with the real native runner: all four
+  proposed settings apply with no refusal, the session starts, and
+  the resulting coord/tracking.json is checked natively.
 """
 import contextlib
 import hashlib
@@ -819,26 +820,39 @@ class ManagedStartOnboarding(unittest.TestCase):
         self.assertEqual(state['goal_sha256'],
                          hashlib.sha256(Path(goal).read_bytes()).hexdigest())
 
-    def test_first_start_tracking_real_runner_reports_honest_refusal(self):
-        # The exact installed `unio track mode` setter arrives in a
-        # separate slice; until then the real native runner refuses it
-        # and the guided setup reports that engine verdict honestly
-        # while the compatible policy setters still apply.
+    def test_first_start_tracking_off_real_runner_applies(self):
+        # Real PTY, real installed engine and real native runner: a
+        # confirmed `unio track mode off` proposal from the guided
+        # setup applies through the installed setter alongside the
+        # compatible policy setters, with no refusal, and the session
+        # still starts.
         ws = self.workspace()
         goal = self.goal_file(ws)
         feed = ['\n', 'codex\n', 'codex\n', '\n', '2\n',
                 'tracking\n', 'off\n', 'y\n']
         output, status = self.run_pty(self.start_args(ws, goal), feed, ws)
         self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+        self.assertIn('tracking : current unconfigured', output)
+        self.assertIn('proposed off — destination none '
+                      '(destination cleared on explicit off)', output)
         self.assertIn('$ unio track mode off', output)
-        self.assertIn('refused: unio track mode off', output)
         self.assertIn('applied: unio mode balanced', output)
         self.assertIn('applied: unio tier low', output)
         self.assertIn('applied: unio lead codex', output)
-        self.assertIn('guided setup applied 3 of 4 proposed setting(s) '
-                      '(1 refused)', output)
-        self.assertFalse((ws / 'coord' / 'tracking.json').exists())
+        self.assertIn('applied: unio track mode off', output)
+        self.assertIn('guided setup applied 4 of 4 proposed setting(s)',
+                      output)
+        self.assertNotIn('refused', output)
         self.assertIn('lead session started', output)
+        # The applied settings and the exact tracking state are the
+        # real native state after the successful apply.
+        policy = self.policy(ws)
+        self.assertEqual(policy['mode'], 'medium')
+        self.assertEqual(policy['tier'], 'low')
+        self.assertEqual(policy['lead_agent'], 'codex')
+        self.assertEqual(
+            json.loads((ws / 'coord' / 'tracking.json').read_text()),
+            {'schema_version': 1, 'mode': 'off', 'repo': None})
 
     # --------------------------- planner flow reuse (in-process unit)
 
