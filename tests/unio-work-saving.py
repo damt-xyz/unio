@@ -176,6 +176,9 @@ with tempfile.TemporaryDirectory(prefix='work-saving-') as directory:
     git(a, 'add', 'keep/staged.txt')
     write(a / 'keep' / 'staged.txt', 'unstaged v3\n')
     write(a / 'README.md', 'unstaged readme\n')
+    # The worktree checkout mode of data/blob.bin follows the caller's umask;
+    # pin the mode this fixture asserts (index 100755, disk 0644) for this setup.
+    os.chmod(a / 'data' / 'blob.bin', 0o644)
     git(a, 'update-index', '--chmod=+x', 'data/blob.bin')
     git(a, 'rm', '-q', 'docs/old.md')
     os.unlink(a / 'docs' / 'gone.md')
