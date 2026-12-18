@@ -27,6 +27,18 @@ commands. Required checks must actually pass. Repeat or broaden checks only
 when changed code, a failure or an unresolved concern justifies it. Record
 what was checked and what remains unchecked.
 
+A release needs complete command coverage in every mode. Thorough always
+requires one uninterrupted passing full gate on the exact final commit.
+Fast may reuse results that already passed in the same release batch after
+a narrowly isolated, reviewed, test-only correction: rerun the affected
+checks and their dependents and run the previously skipped checks, keeping
+the original failure, both commits, the diff and the reused versus fresh
+results explicit. Balanced additionally reruns the relevant integration
+lanes over that baseline. Reuse requires an unchanged production tree,
+runner, catalogue and shared fixtures, and stops on any product change or
+uncertainty. The [validation matrix](development/VALIDATION-MATRIX.md)
+carries the exact conditions and a worked example.
+
 Modes do not alter sandbox permissions, authorization, billing, automatic
 retries, worker limit handling or acceptance rules. They do not interpret
 an AI's output as an instruction to change policy. Releases still need their
